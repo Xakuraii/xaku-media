@@ -885,13 +885,19 @@ def _infer_media_type(folder_name: str, suffix: str) -> str:
     return "image"
 
 
-def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[str, Any]:
+def _scan_kind_folder(
+    folder: Path,
+    platform_name: str,
+    user_name: str,
+    include_items: bool = True,
+) -> dict[str, Any]:
     """Read one media-kind leaf folder (disk files + xakumedia-library.json)."""
     manifest = load_manifest(folder)
     manifest_items = manifest.get("items") or {}
 
     by_filename: dict[str, dict[str, Any]] = {}
     skipped_entries: list[dict[str, Any]] = []
+    skipped_count = 0
 
     for identity, entry in manifest_items.items():
         if not isinstance(entry, dict):
@@ -899,67 +905,92 @@ def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[
         status = entry.get("status")
         filename = entry.get("filename")
         if status == "skipped":
-            skipped_entries.append(
-                {
-                    "identity": entry.get("identity") or identity,
-                    "status": "skipped",
-                    "media_type": entry.get("media_type")
-                    or _infer_media_type(folder.name, ""),
-                    "filename": None,
-                    "file_path": None,
-                    "size_bytes": None,
-                    "extension": None,
-                    "title": entry.get("title") or entry.get("provider_media_id") or "Skipped item",
-                    "author": entry.get("author") or user_name,
-                    "platform": platform_name,
-                    "provider": entry.get("provider"),
-                    "provider_media_id": entry.get("provider_media_id"),
-                    "attachment_index": entry.get("attachment_index") or 0,
-                    "source_url": entry.get("source_url"),
-                    "original_url": entry.get("original_url"),
-                    "post_url": entry.get("post_url"),
-                    "updated_at": entry.get("updated_at") or entry.get("first_seen_at"),
-                }
-            )
+            skipped_count += 1
+            if include_items:
+                skipped_entries.append(
+                    {
+                        "identity": entry.get("identity") or identity,
+                        "status": "skipped",
+                        "media_type": entry.get("media_type")
+                        or _infer_media_type(folder.name, ""),
+                        "filename": None,
+                        "file_path": None,
+                        "size_bytes": None,
+                        "extension": None,
+                        "title": entry.get("title")
+                        or entry.get("provider_media_id")
+                        or "Skipped item",
+                        "author": entry.get("author") or user_name,
+                        "platform": platform_name,
+                        "provider": entry.get("provider"),
+                        "provider_media_id": entry.get("provider_media_id"),
+                        "attachment_index": entry.get("attachment_index") or 0,
+                        "source_url": entry.get("source_url"),
+                        "original_url": entry.get("original_url"),
+                        "post_url": entry.get("post_url"),
+                        "updated_at": entry.get("updated_at") or entry.get("first_seen_at"),
+                    }
+                )
         elif status == "downloaded" and isinstance(filename, str) and filename:
             by_filename[filename] = entry
 
     disk_entries: list[dict[str, Any]] = []
+    downloaded_count = 0
+    videos = 0
+    images = 0
     size_bytes = 0
     if folder.is_dir():
+        dir_entries: list[os.DirEntry[str]] = []
         try:
-            children = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+            with os.scandir(folder) as it:
+                for de in it:
+                    if de.is_file(follow_symlinks=False):
+                        dir_entries.append(de)
         except OSError:
-            children = []
-        for child in children:
-            if not child.is_file():
-                continue
-            name = child.name
+            dir_entries = []
+        if include_items:
+            dir_entries.sort(key=lambda d: d.name.lower())
+
+        for de in dir_entries:
+            name = de.name
             if name == MANIFEST_FILENAME or name.startswith(".xakumedia-"):
                 continue
-            suffix = child.suffix.lower()
+            dot = name.rfind(".")
+            suffix = name[dot:].lower() if dot != -1 else ""
             if suffix in (".part", ".tmp") or suffix not in _MEDIA_EXTS:
                 continue
+            entry = by_filename.get(name, {})
+            media_type = entry.get("media_type") or _infer_media_type(folder.name, suffix)
+            downloaded_count += 1
+            if media_type == "video":
+                videos += 1
+            elif media_type == "image":
+                images += 1
+            if not include_items:
+                continue
             try:
-                stat = child.stat()
+                stat = de.stat(follow_symlinks=False)
                 file_size = stat.st_size
-                mtime_iso = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                mtime_iso = (
+                    None
+                    if entry.get("updated_at")
+                    else datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                )
             except OSError:
                 file_size = 0
                 mtime_iso = None
             size_bytes += file_size
-            entry = by_filename.get(name, {})
+            stem = name[:dot] if dot > 0 else name
             disk_entries.append(
                 {
                     "identity": entry.get("identity") or f"file:{name}",
                     "status": "downloaded",
-                    "media_type": entry.get("media_type")
-                    or _infer_media_type(folder.name, suffix),
+                    "media_type": media_type,
                     "filename": name,
-                    "file_path": str(child),
+                    "file_path": de.path,
                     "size_bytes": file_size,
                     "extension": suffix.lstrip("."),
-                    "title": entry.get("title") or child.stem,
+                    "title": entry.get("title") or stem,
                     "author": entry.get("author") or user_name,
                     "platform": platform_name,
                     "provider": entry.get("provider"),
@@ -972,15 +1003,13 @@ def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[
                 }
             )
 
-    all_items = disk_entries + skipped_entries
-    videos = sum(1 for item in disk_entries if item["media_type"] == "video")
-    images = sum(1 for item in disk_entries if item["media_type"] == "image")
+    all_items = disk_entries + skipped_entries if include_items else []
     return {
         "name": folder.name,
         "media_type": _infer_media_type(folder.name, ""),
         "path": str(folder),
-        "downloaded_count": len(disk_entries),
-        "skipped_count": len(skipped_entries),
+        "downloaded_count": downloaded_count,
+        "skipped_count": skipped_count,
         "video_count": videos,
         "image_count": images,
         "size_bytes": size_bytes,
@@ -1001,7 +1030,10 @@ def _classify_manifest_rel(
     return root_name or "Library", "Root", "Files"
 
 
-def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
+def scan_download_library(
+    base_dir: Path | str | None = None,
+    include_items: bool = True,
+) -> dict[str, Any]:
     """Scan ``download_dir`` by detecting all ``xakumedia-library.json`` files.
 
     Builds the real folder hierarchy (Platform -> User -> Videos/Images/Audio)
@@ -1033,7 +1065,12 @@ def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
                 continue
 
             platform_name, user_name, kind_label = _classify_manifest_rel(rel_parts, root.name)
-            folder_info = _scan_kind_folder(folder, platform_name, user_name)
+            folder_info = _scan_kind_folder(
+                folder,
+                platform_name,
+                user_name,
+                include_items=include_items,
+            )
             folder_info["name"] = kind_label
             if folder_info["downloaded_count"] == 0 and folder_info["skipped_count"] == 0:
                 continue

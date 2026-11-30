@@ -330,7 +330,7 @@ class RpcDispatcher:
             from ..downloader.library import scan_download_library
 
             db_stats = default_repository.get_library_stats()
-            snapshot = scan_download_library()
+            snapshot = scan_download_library(include_items=False)
             totals = snapshot["totals"]
             return {
                 **db_stats,
