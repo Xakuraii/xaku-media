@@ -218,3 +218,46 @@ Measured with `scripts/benchmark_engine.py` on Windows 11, Python 3.12.10, again
 6. **Milestone 6 — Rust Prototype:** Bounded Tokio + Reqwest HTTP transfer worker communicating over stdin/stdout JSON Lines, integrated cleanly behind the Python download adapter, benchmarked fairly against Milestone 2+3 Optimized Python.
 7. **Milestone 7 — Integration Decision:** Compare A (Baseline) vs B (Optimized Python) vs C (Hybrid Python + Rust) across all benchmark scenarios and adopt Rust only if measured throughput, CPU, memory, and reliability gains justify the packaging/maintenance complexity.
 8. **Milestone 8 — Final Verification & Packaging:** Full pytest, ruff, TypeScript, desktop smoke test, security tests, and Windows NSIS + Portable packaging verification.
+
+---
+
+## 7. Measured Optimization Results & Hybrid Rust Architecture Decision (Milestones 1–7)
+
+### Comparative Benchmarks (Baseline vs Optimized Python M4 vs Hybrid Python + Rust M6)
+
+All runs executed on Windows 11 with Python 3.12.10, `tracemalloc` enabled, against deterministic local HTTP/1.1 keep-alive servers via `scripts/benchmark_engine.py`:
+
+| Scenario | Baseline (A) | Optimized Python M4 (B) | Hybrid Python + Rust M6 (C) | Key Change / Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `single_small_128KB` | 0.5445s (0.23 MB/s) | **0.4083s–0.5330s** | 0.6467s (0.19 MB/s) | Rust cold subprocess spawn adds ~120ms on single small file |
+| `single_large_32MB` | 0.6042s (52.96 MB/s, 5.61 MB py peak) | **0.3648s (87.72 MB/s, 2.66 MB py peak)** | 0.3862s (82.85 MB/s, **1.33 MB py peak**) | **+65.6% throughput**, -52.6% Python heap peak |
+| `10_files_256KB` | 0.7000s (3.57 MB/s) | **0.5096s (4.91 MB/s)** | 0.6455s (3.87 MB/s) | **+37.4% faster** |
+| `50_files_256KB` | 2.2033s (5.67 MB/s) | **1.8637s (6.71 MB/s)** | 1.9555s (6.39 MB/s) | +18.2% faster; CPU 2.59s → 1.63s |
+| `100_files_256KB` | 4.1571s (6.01 MB/s, 4.70s CPU) | **3.6990s (6.76 MB/s, 3.56s CPU)** | 3.8304s (6.53 MB/s, 3.66s CPU) | -24.2% Python CPU |
+| `mixed_20_files` (18 MB) | 1.0453s (17.22 MB/s) | 1.0272s–1.1186s | **0.8768s (20.53 MB/s)** | Rust **+17%–21%** on mixed payloads |
+| `multi_host_4x10_256KB` | 1.9516s (5.12 MB/s) | 1.6684s–2.0188s | **1.4743s (6.78 MB/s)** | True 4-host parallelism (`peak_active_conns=4`) |
+| `single_host_40x256KB_20ms_c1` | 4.1394s (2.42 MB/s) | 3.1900s–3.6779s | **3.1320s (3.19 MB/s)** | -24.3% faster at c=1 |
+| `single_host_40x256KB_20ms_c2` | 2.3908s (4.18 MB/s) | 2.0493s–2.3714s | **1.7972s (5.56 MB/s)** | Rust **+14%** at c=2 |
+| `single_host_40x256KB_20ms_c4` | 1.6371s (6.11 MB/s) | 1.8917s–2.2614s | **1.8328s (5.46 MB/s)** | Bounded `max_per_host=2` respects per-host politeness |
+| `single_host_40x256KB_20ms_c8` | 1.6380s (6.11 MB/s) | 1.8878s–2.2511s | **1.7653s (5.66 MB/s)** | Bounded `max_per_host=2` (`peak_active_conns=2`) |
+| `scan_200_posts_400_items_20_manifests` | 46.0828s (9.20s w/o tracemalloc) | **4.1468s** | **4.0010s** | **11.1x speedup** (single manifest walk + mtime index) |
+| `concurrent_scan_150p_plus_40_downloads` | 3.6687s | **2.0628s** | **2.0909s** | **43.8% faster** end-to-end |
+| `interrupted_transfer_4MB` | 0.9068s (`retries=0`, unlinked `.part`) | **0.8427s (`retries=1`, Range resume)** | **0.8171s (`retries=1`, Range resume)** | True HTTP `206` offset resume without full re-download |
+| `rate_limited_429` | **FAILED** (`0/1`, 100% fail) | **PASSED** (`1/1`, 2.44s, 2 retries) | **PASSED** (`1/1`, 2.39s, 2 retries) | `Retry-After` honored; 0% failure rate |
+
+### Chunk-Size Sweep (`download_stream`, Local Loopback HTTP/1.1)
+
+| Chunk Size | Single 32 MB | 20 × 1 MB Pooled | Selected |
+| ---: | ---: | ---: | :---: |
+| 256 KB | 0.1346s (237.70 MB/s) | 0.1353s (147.85 MB/s) | |
+| **512 KB** | **0.0623s (513.30 MB/s)** | 0.1322s (151.30 MB/s) | Default `CHUNK_SIZE` |
+| 1024 KB | 0.1030s (310.78 MB/s) | **0.1286s (155.46 MB/s)** | |
+
+### Architectural Decision (Milestone 7)
+
+1. **Default Runtime Path — Retain Optimized Python (`use_rust_worker = False`):**
+   - Optimizing the Python path directly (pooled `httpx.Client`, 512 KB chunking, WAL-once/non-locking SQLite reads, lightweight `update_download_progress`, mtime-cached auth/cookies/manifests, `DnsCache`, `os.replace`, bounded per-host scheduling, single-walk scan context, and Electron/React IPC coalescing) eliminated every observed bottleneck: **11.1x faster scanning**, **+65.6% large-file throughput (87.7 MB/s)**, **0% HTTP 429 failures**, and **<1s `get_library_stats` startup** (down from a >15s timeout on real 17,055-post libraries).
+   - Once those overheads were removed, per-task Python queue bookkeeping (SQLite progress/completion writes, sequential filename assignment, manifest recording) became the remaining cost floor (`~3.7s` for 100 files). Routing single-file transfers through an external Rust JSON-Lines subprocess added ~120ms cold spawn cost on tiny single files and provided `~0%` gain on `100_files_256KB` (3.83s vs 3.70s), while yielding `12%–21%` gains only on sustained multi-host / 20 ms-RTT batches.
+   - Keeping Optimized Python as the default production path avoids bundling an additional native TLS binary into the Windows NSIS/Portable installers and preserves full `BandwidthThrottler` token-bucket shaping and `httpx` testability cleanly.
+2. **Optional Hybrid Rust Backend Preserved (`engine-rs/` + `downloader/rust_worker.py`):**
+   - Retained as a tested, opt-in backend (`AppConfig.use_rust_worker = True` or `XAKUMEDIA_USE_RUST_WORKER=1`) with automatic clean fallback to Python whenever the binary is not staged or bandwidth throttling is active.
