@@ -261,3 +261,49 @@ All runs executed on Windows 11 with Python 3.12.10, `tracemalloc` enabled, agai
    - Keeping Optimized Python as the default production path avoids bundling an additional native TLS binary into the Windows NSIS/Portable installers and preserves full `BandwidthThrottler` token-bucket shaping and `httpx` testability cleanly.
 2. **Optional Hybrid Rust Backend Preserved (`engine-rs/` + `downloader/rust_worker.py`):**
    - Retained as a tested, opt-in backend (`AppConfig.use_rust_worker = True` or `XAKUMEDIA_USE_RUST_WORKER=1`) with automatic clean fallback to Python whenever the binary is not staged or bandwidth throttling is active.
+
+---
+
+## 8. Rust Opportunity Audit, Native PyO3 Engine & Production Decision (Milestone 9)
+
+### Rust Opportunity Audit (`cProfile` Evidence)
+
+Profiling `100_files_256KB` and real 21,027-file library scans after M6–M8 revealed why the thin M6 CLI subprocess had only delivered marginal gains:
+
+1. **Sequential JSON Manifest Rewrites (`3.126s` / `100` files):** `record_download()` serialized the full growing `xakumedia-library.json` (`indent=2`) and performed `os.replace` synchronously per completed download inside `_dir_lock()`.
+2. **Unpooled SQLite Connection Teardown (`2.182s` / `402` open-close cycles):** Every `get_db_read_session` / `get_db_session` opened and closed a fresh `sqlite3.Connection`, spending more time closing connections than transferring HTTP payloads (`0.849s`).
+3. **Manifest Cache Thrashing (`_MANIFEST_CACHE_MAX_DIRS = 128`):** Real user libraries with 160+ manifest directories exceeded the 128-entry cap, triggering full cache flushes and 10.5s cold re-reads on `scan_download_library(include_items=True)`.
+4. **Per-File Subprocess Pipe Framing & Auth Lookups:** Each file dispatched through the M6 CLI worker still incurred stdin/stdout JSON serialization plus per-file `list_all_domain_headers` / `get_cookie_profile_for_domain` SQLite queries.
+
+### Hybrid Native Rust Architecture (`_xaku_native.pyd` + `xakumedia-worker.exe`)
+
+- **Rust Core (`engine-rs/src/`):**
+  - `transfer.rs` (`TransferEngine`): Persistent multi-threaded Tokio runtime + shared `reqwest` connection pools, global semaphore + **adaptive per-host AIMD concurrency (`HostLimiter`)** that halves per-host slots on HTTP `429`/`503` cooldowns and ramps smoothly back up on consecutive successes, in-Rust retries with `Retry-After` and jittered exponential backoff, strict HTTP `206`/`200` `Content-Range` + `Content-Length` verification, stall watchdog, Windows `GetDiskFreeSpaceExW` free-space guard, optional token-bucket speed shaping, atomic replacement, and state-safe progress coalescing (`EventQueue`).
+  - `library_scan.rs`: Parallel `rayon` `discover_manifest_dirs`, `scan_download_library`, and batched `record_manifest_entries_batch`.
+  - `dash_xml.rs`: `quick-xml` DASH MPD manifest parser (`parse_dash_mpd`) with full `MediaFormatInfo` output parity.
+  - `py_bridge.rs`: In-process PyO3 0.23 module (`xakumedia._xaku_native`) releasing the Python GIL (`py.allow_threads`) across all transfer event polling, scanning, and XML parsing calls; shared by `main.rs` CLI fallback binary.
+- **Companion Python Optimizations:**
+  - Thread-local SQLite WAL connection reuse with `SAVEPOINT` nesting (`db/connection.py`).
+  - `_MANIFEST_CACHE_MAX_DIRS` raised `128 → 2048` with single-entry eviction plus coalesced batch manifest writes (`enqueue_record_download` / `flush_manifest_writes` in `downloader/library.py`).
+  - 2s TTL in-memory domain-header / cookie-profile lookup cache (`downloader/rust_worker.py`).
+  - Clean fallback loader (`_native.py`) supporting `XAKUMEDIA_DISABLE_NATIVE=1` or missing binary environments.
+
+### Multi-Metric Head-to-Head Results (Python Pooled vs Native PyO3 Rust)
+
+Measured on Windows 11 (Python 3.12.10, `tracemalloc` + 25 ms RSS sampling):
+
+| Scenario / Metric | Optimized Python (Fallback) | Native PyO3 Rust (`_xaku_native`) | Result |
+| :--- | :--- | :--- | :--- |
+| `coarse_native_rust_batch_100x256KB` | `1.4158s` (17.66 MB/s, 1.672s CPU, manager batch) | **`0.2453s` (101.93 MB/s, 0.750s CPU)** | **5.8× faster** (`23.2×` vs pre-audit 5.69s), **-55% CPU** |
+| `100_files_256KB` (`c=4` manager) | `1.4158s` (17.66 MB/s, 85.8 MB RSS peak, 6.42 MB py heap) | **`1.3222s` (18.91 MB/s, 86.9 MB RSS peak, 5.38 MB py heap)** | **+7.1% faster**, **-16.2% py heap** |
+| `single_large_32MB` | `0.3526s` (90.74 MB/s, 2.88 MB py heap) | **`0.3435s` (93.16 MB/s, 1.53 MB py heap)** | **-46.9% py heap**, 93.2 MB/s |
+| `library_scan_60dirs_9000_files` (counts / full) | `0.1433s` / `0.1221s` | **`0.0280s` / `0.0826s`** | **5.1× faster counts**, **1.48× faster catalog** |
+| `dash_xml_parse_500x` | `0.5192s` (963.0 ops/s, 0.516s CPU) | **`0.1795s` (2,785.8 ops/s, 0.156s CPU)** | **2.9× faster**, **3.3× less CPU** |
+| `interrupted_transfer_4MB` | `0.8777s` (retries=1, 4.41–4.56 MB/s) | **`0.9071s` (retries=1, 1.59 MB RSS delta)** | Clean Range `206` resume, -57% RSS delta |
+| `rate_limited_429` | `2.2844s` (0% fail, retries=2) | `2.3421s` (0% fail, retries=2, 2 TCP conns) | Connection reused across 429 retries |
+| `cancel_responsiveness_8_slow` | `34.1 ms` | `55.0 ms` | Sub-60 ms instant abort & `.part` cleanup |
+
+### Final Production Ownership Split (`AppConfig.use_rust_worker = True`)
+
+- **Rust (`_xaku_native.pyd`) — Default Production Engine:** Direct HTTP transfers & pooled scheduling (`NativeRustTransferClient`), adaptive per-host 429/503 concurrency control, Range/checksum/disk-space verification, parallel directory/manifest library scanning, batch manifest writes, and DASH MPD XML parsing.
+- **Python 3.12 — Retained Orchestration & Extraction Layer:** `yt-dlp`, `gallery-dl`, `httpx`/`BeautifulSoup` platform extractors, progressive `ScanManager`, `FFmpeg`/`FFprobe` muxing, `BandwidthThrottler`, and WAL-pooled SQLite schema/queries, plus automatic Python fallback whenever `_xaku_native.pyd` is absent.

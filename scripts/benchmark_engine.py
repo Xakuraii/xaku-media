@@ -34,18 +34,23 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend" / "src"))
 
+from xakumedia._native import is_native_available, reset_native_cache
 from xakumedia.core.config import default_config
 from xakumedia.db import MediaRepository
+from xakumedia.db.connection import close_cached_connections
+from xakumedia.downloader.library import record_downloads_batch, scan_download_library
 from xakumedia.downloader.manager import DownloadManager
+from xakumedia.downloader.rust_worker import NativeRustTransferClient
 from xakumedia.models.media import MediaFormatInfo, MediaItem, MediaType
 from xakumedia.models.post import Post, ProviderCapabilities, ScanOptions
 from xakumedia.models.queue import TaskStatus
 from xakumedia.models.url import ClassifiedUrl, UrlCategory
+from xakumedia.providers.dash import parse_dash_mpd
 from xakumedia.scanning.manager import ScanManager
 
 
 def _get_rss_mb() -> float:
-    """Return current process RSS in MB on Windows or POSIX."""
+    """Return current process RSS in MB on Windows (64-bit safe) or POSIX."""
     if os.name == "nt":
 
         class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
@@ -65,14 +70,54 @@ def _get_rss_mb() -> float:
         pmc = PROCESS_MEMORY_COUNTERS()
         pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
         k32 = ctypes.windll.kernel32
-        handle = k32.GetCurrentProcess()
-        fn = (
-            getattr(k32, "K32GetProcessMemoryInfo", None)
-            or ctypes.windll.psapi.GetProcessMemoryInfo
-        )
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(k32.GetCurrentProcess())
+        fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+        if fn is None:
+            fn = ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            ctypes.c_ulong,
+        ]
+        fn.restype = ctypes.c_int
         if fn(handle, ctypes.byref(pmc), pmc.cb):
             return pmc.WorkingSetSize / (1024 * 1024)
     return 0.0
+
+
+class _RssSampler:
+    """Samples process working-set RAM every 25ms during a workload."""
+
+    def __init__(self, interval_s: float = 0.025) -> None:
+        self.interval_s = interval_s
+        self.samples: list[float] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> _RssSampler:
+        self.samples = [_get_rss_mb()]
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self.samples.append(_get_rss_mb())
+
+    def __exit__(self, *args: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self.samples.append(_get_rss_mb())
+
+    @property
+    def peak_mb(self) -> float:
+        return round(max(self.samples) if self.samples else 0.0, 2)
+
+    @property
+    def avg_mb(self) -> float:
+        return round(sum(self.samples) / max(1, len(self.samples)), 2)
 
 
 @dataclass
@@ -351,12 +396,11 @@ def run_download_scenario(
         rss_before = _get_rss_mb()
         tracemalloc.reset_peak()
         cpu_before = time.process_time()
-        t0 = time.perf_counter()
-
-        tasks = manager.start_batch_download(batch_items, target_dir=dl_dir)
-        completed, failed, retries = wait_for_downloads(manager, tasks, timeout_s=120.0)
-
-        elapsed = time.perf_counter() - t0
+        with _RssSampler() as sampler:
+            t0 = time.perf_counter()
+            tasks = manager.start_batch_download(batch_items, target_dir=dl_dir)
+            completed, failed, retries = wait_for_downloads(manager, tasks, timeout_s=120.0)
+            elapsed = time.perf_counter() - t0
         cpu_used = time.process_time() - cpu_before
         _cur_py, peak_py = tracemalloc.get_traced_memory()
         rss_after = _get_rss_mb()
@@ -390,7 +434,9 @@ def run_download_scenario(
             "cpu_pct_approx": round((cpu_used / elapsed) * 100.0, 1)
             if elapsed > 0
             else 0.0,
-            "rss_mb": round(max(rss_before, rss_after), 1),
+            "rss_mb": round(max(rss_before, rss_after, sampler.peak_mb), 1),
+            "rss_avg_mb": sampler.avg_mb,
+            "rss_delta_mb": round(max(0.0, sampler.peak_mb - rss_before), 2),
             "py_peak_mb": round(peak_py / (1024 * 1024), 2),
             "peak_active_conns": peak_conns,
             "total_tcp_conns": total_conns,
@@ -575,17 +621,19 @@ def run_scan_benchmark(
 def run_concurrent_scan_and_download(
     work_dir: Path,
     servers: list[tuple[BenchThreadingHTTPServer, threading.Thread, str]],
+    *,
+    use_rust: bool = False,
 ) -> dict[str, Any]:
     """Run a 150-post scan simultaneously with 40 active downloads sharing SQLite."""
-    dl_dir = work_dir / "concurrent_dl"
+    dl_dir = work_dir / f"concurrent_dl_{use_rust}"
     dl_dir.mkdir(parents=True, exist_ok=True)
-    db_path = work_dir / "concurrent.db"
+    db_path = work_dir / f"concurrent_{use_rust}.db"
 
     old_dl_dir = default_config.download_dir
     default_config.download_dir = dl_dir
     try:
         repo = MediaRepository(db_path)
-        dl_mgr = DownloadManager(max_concurrent=4, repository=repo)
+        dl_mgr = DownloadManager(max_concurrent=4, repository=repo, use_rust_worker=use_rust)
         scan_mgr = ScanManager(repository=repo, max_workers=3)
         provider = SyntheticProfileProvider(
             post_count=150, items_per_post=2, item_delay_s=0.005
@@ -632,9 +680,7 @@ def run_concurrent_scan_and_download(
                 time.sleep(0.01)
 
         elapsed = time.perf_counter() - t0
-        dl_mgr._executor.shutdown(wait=True)
-        if dl_mgr._stream_http_client:
-            dl_mgr._stream_http_client.close()
+        dl_mgr.shutdown(wait=True, timeout=5.0)
         return {
             "scenario": "concurrent_scan_150p_plus_40_downloads",
             "elapsed_s": round(elapsed, 4),
@@ -647,21 +693,231 @@ def run_concurrent_scan_and_download(
         default_config.download_dir = old_dl_dir
 
 
+def run_library_scan_benchmark(
+    work_dir: Path,
+    *,
+    num_folders: int = 60,
+    items_per_folder: int = 150,
+) -> dict[str, Any]:
+    """Benchmark full folder/manifest library scanning across ~9,000 media files."""
+    lib_root = work_dir / f"lib_scan_{'py' if os.environ.get('XAKUMEDIA_DISABLE_NATIVE') == '1' else 'rs'}"
+    if not lib_root.exists():
+        pairs: list[tuple[MediaItem, Path]] = []
+        for f_idx in range(num_folders):
+            plat = ("instagram", "facebook", "youtube", "tiktok")[f_idx % 4]
+            folder = lib_root / plat / f"creator_{f_idx}" / (
+                "Videos" if f_idx % 3 == 0 else "Images"
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            ext = "mp4" if f_idx % 3 == 0 else "jpg"
+            mtype = MediaType.VIDEO if f_idx % 3 == 0 else MediaType.IMAGE
+            for j in range(items_per_folder):
+                fp = folder / f"{j + 1:04d}_media_{j}.{ext}"
+                fp.write_bytes(b"0" * 64)
+                pairs.append(
+                    (
+                        MediaItem(
+                            id=f"lib-{f_idx}-{j}",
+                            source_url=f"https://example.com/{plat}/creator_{f_idx}/{j}",
+                            original_url=f"https://cdn.example.com/{f_idx}/{j}.{ext}",
+                            media_type=mtype,
+                            title=f"Item {j}",
+                            author=f"creator_{f_idx}",
+                            provider=plat,
+                            provider_media_id=f"{f_idx}_{j}",
+                        ),
+                        fp,
+                    )
+                )
+        record_downloads_batch(pairs)
+
+    with _RssSampler() as sampler:
+        cpu0 = time.process_time()
+        t0 = time.perf_counter()
+        counts_snap = scan_download_library(lib_root, include_items=False)
+        counts_s = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        full_snap = scan_download_library(lib_root, include_items=True)
+        full_s = time.perf_counter() - t1
+        cpu_used = time.process_time() - cpu0
+
+    return {
+        "scenario": f"library_scan_{num_folders}dirs_{num_folders * items_per_folder}_files",
+        "downloaded": full_snap["totals"]["downloaded"],
+        "counts_only_s": round(counts_s, 4),
+        "full_items_s": round(full_s, 4),
+        "cpu_s": round(cpu_used, 3),
+        "rss_peak_mb": sampler.peak_mb,
+        "counts_match": counts_snap["totals"]["downloaded"] == full_snap["totals"]["downloaded"],
+    }
+
+
+def run_dash_xml_benchmark(iterations: int = 500) -> dict[str, Any]:
+    """Benchmark DASH MPD XML parsing speed."""
+    sample_mpd = (
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT3M42.5S">'
+        "<Period>"
+        '<AdaptationSet contentType="video" mimeType="video/mp4">'
+        + "".join(
+            f'<Representation codecs="avc1.64001f" bandwidth="{1000000 + i * 250000}" '
+            f'width="{640 + i * 160}" height="{360 + i * 90}">'
+            f"<BaseURL>https://cdn.example.com/v_{i}.mp4</BaseURL></Representation>"
+            for i in range(8)
+        )
+        + '</AdaptationSet><AdaptationSet contentType="audio" mimeType="audio/mp4">'
+        + "".join(
+            f'<Representation codecs="mp4a.40.2" bandwidth="{64000 + i * 32000}">'
+            f"<BaseURL>https://cdn.example.com/a_{i}.m4a</BaseURL></Representation>"
+            for i in range(4)
+        )
+        + "</AdaptationSet></Period></MPD>"
+    )
+    t0 = time.perf_counter()
+    cpu0 = time.process_time()
+    for _ in range(iterations):
+        fmts, _dur = parse_dash_mpd(sample_mpd)
+    elapsed = time.perf_counter() - t0
+    cpu_used = time.process_time() - cpu0
+    return {
+        "scenario": f"dash_xml_parse_{iterations}x",
+        "iterations": iterations,
+        "formats_count": len(fmts),
+        "elapsed_s": round(elapsed, 4),
+        "ops_per_sec": round(iterations / max(elapsed, 1e-6), 1),
+        "cpu_s": round(cpu_used, 3),
+    }
+
+
+def run_cancel_responsiveness_benchmark(
+    servers: list[tuple[BenchThreadingHTTPServer, threading.Thread, str]],
+    work_dir: Path,
+    *,
+    use_rust: bool,
+) -> dict[str, Any]:
+    """Measure cancellation latency across 8 slow downloads."""
+    dl_dir = work_dir / f"cancel_{use_rust}"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    db_path = work_dir / f"cancel_{use_rust}.db"
+    old_dl = default_config.download_dir
+    default_config.download_dir = dl_dir
+    try:
+        repo = MediaRepository(db_path)
+        mgr = DownloadManager(max_concurrent=4, repository=repo, use_rust_worker=use_rust)
+        u0 = servers[0][2]
+        batch = [
+            {
+                "media_item": make_media_item(i, f"{u0}/slow_{i}_{2097152}.bin", 2097152),
+                "destination_path": str(dl_dir / f"s_{i}.bin"),
+            }
+            for i in range(8)
+        ]
+        tasks = mgr.start_batch_download(batch, target_dir=dl_dir)
+        time.sleep(0.25)
+        t0 = time.perf_counter()
+        for t in tasks:
+            mgr.cancel_download(t.id)
+        completed, failed, _ = wait_for_downloads(mgr, tasks, timeout_s=15.0)
+        cancel_s = time.perf_counter() - t0
+        mgr.shutdown(wait=True, timeout=3.0)
+        return {
+            "scenario": "cancel_responsiveness_8_slow",
+            "cancel_latency_ms": round(cancel_s * 1000.0, 1),
+            "terminal_tasks": completed + failed,
+        }
+    finally:
+        default_config.download_dir = old_dl
+
+
+def run_coarse_rust_batch_benchmark(
+    servers: list[tuple[BenchThreadingHTTPServer, threading.Thread, str]],
+    work_dir: Path,
+) -> dict[str, Any] | None:
+    """Measure direct PyRustEngine.run_batch across 100x256KB files (no Python per-file threads)."""
+    if not is_native_available():
+        return None
+    dl_dir = work_dir / "coarse_batch_100"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    client = NativeRustTransferClient(max_concurrent=16, max_per_host=8)
+    u0 = servers[0][2]
+    reqs = [
+        {
+            "task_id": f"cb-{i}",
+            "url": f"{u0}/file_{i}_{262144}.bin",
+            "destination_path": str(dl_dir / f"cb_{i}.jpg"),
+            "temp_path": str(dl_dir / f"cb_{i}.jpg.part"),
+            "headers": {},
+            "cookies": {},
+            "timeout_seconds": 15.0,
+            "chunk_size": 524288,
+            "preserve_partial_on_error": False,
+            "allow_private": True,
+            "alternate_ua": None,
+            "max_retries": 3,
+        }
+        for i in range(100)
+    ]
+    try:
+        with _RssSampler() as sampler:
+            cpu0 = time.process_time()
+            t0 = time.perf_counter()
+            outcomes = client.run_batch(reqs)
+            elapsed = time.perf_counter() - t0
+        cpu_used = time.process_time() - cpu0
+        ok_count = sum(1 for v in outcomes.values() if v.get("event") == "completed")
+        total_mb = (100 * 262144) / (1024 * 1024)
+        return {
+            "scenario": "coarse_native_rust_batch_100x256KB",
+            "files": 100,
+            "completed": ok_count,
+            "elapsed_s": round(elapsed, 4),
+            "agg_mb_s": round(total_mb / max(elapsed, 1e-6), 2),
+            "cpu_s": round(cpu_used, 3),
+            "rss_peak_mb": sampler.peak_mb,
+            "rss_avg_mb": sampler.avg_mb,
+        }
+    finally:
+        client.shutdown()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--json-out", type=Path, default=None)
-    parser.add_argument("--rust", action="store_true", help="Benchmark hybrid Rust transfer worker")
+    parser.add_argument("--rust", action="store_true", help="Benchmark Rust transfer engine")
+    parser.add_argument(
+        "--engine",
+        choices=("python", "native"),
+        default=None,
+        help="Select 'python' (pure Python fallback) or 'native' (PyO3 Rust engine)",
+    )
     args = parser.parse_args()
-    use_rust = bool(args.rust)
+    if args.engine == "python":
+        os.environ["XAKUMEDIA_DISABLE_NATIVE"] = "1"
+        reset_native_cache()
+        use_rust = False
+        engine_label = "python"
+    elif args.engine == "native" or args.rust:
+        os.environ.pop("XAKUMEDIA_DISABLE_NATIVE", None)
+        reset_native_cache()
+        use_rust = True
+        engine_label = "native_rust" if is_native_available() else "rust_cli_fallback"
+    else:
+        os.environ["XAKUMEDIA_DISABLE_NATIVE"] = "1"
+        reset_native_cache()
+        use_rust = False
+        engine_label = "python"
+
     tracemalloc.start()
 
     work_dir = Path(tempfile.mkdtemp(prefix="xakumedia_bench_"))
-    print(f"[bench] Working directory: {work_dir} (engine={'rust' if use_rust else 'python'})")
+    print(f"[bench] Working directory: {work_dir} (engine={engine_label})")
     results: dict[str, Any] = {
-        "engine": "rust" if use_rust else "python",
+        "engine": engine_label,
+        "native_loaded": is_native_available(),
         "downloads": [],
         "scans": [],
         "resilience": [],
+        "microbenchmarks": [],
     }
 
     # Disable real broadcasts to stdout during benchmark so stdout stays readable,
@@ -823,16 +1079,32 @@ def main() -> int:
         finally:
             stop_mock_servers(rl_servers)
 
-        # 5. Scanning benchmarks (with 20 manifests on disk + concurrent scan/download)
+        # 5. Scanning & microbenchmarks (library scan, DASH XML, concurrent scan, cancel responsiveness)
         results["scans"].append(run_scan_benchmark(work_dir, pre_populate_manifests=20))
+        results["scans"].append(
+            run_library_scan_benchmark(work_dir, num_folders=60, items_per_folder=150)
+        )
         conc_servers = start_mock_servers(1, {"latency_s": 0.01})
         try:
             results["scans"].append(
-                run_concurrent_scan_and_download(work_dir, conc_servers)
+                run_concurrent_scan_and_download(work_dir, conc_servers, use_rust=use_rust)
+            )
+            results["resilience"].append(
+                run_cancel_responsiveness_benchmark(conc_servers, work_dir, use_rust=use_rust)
             )
         finally:
             stop_mock_servers(conc_servers)
 
+        results["microbenchmarks"].append(run_dash_xml_benchmark(iterations=500))
+        coarse_servers = start_mock_servers(1, {"latency_s": 0.0})
+        try:
+            coarse_res = run_coarse_rust_batch_benchmark(coarse_servers, work_dir)
+            if coarse_res is not None:
+                results["downloads"].append(coarse_res)
+        finally:
+            stop_mock_servers(coarse_servers)
+
+    close_cached_connections()
     shutil.rmtree(work_dir, ignore_errors=True)
 
     print("\n=== BENCHMARK RESULTS ===")
