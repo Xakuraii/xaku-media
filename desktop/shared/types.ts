@@ -557,6 +557,7 @@ export interface SavedSourceRecord {
   category?: string | null;
   author?: string | null;
   thumbnail_url?: string | null;
+  cached_avatar_path?: string | null;
   tags: string[];
   last_scanned_at?: string | null;
   last_item_count: number;
@@ -1112,6 +1113,11 @@ export interface DesktopApi {
    * Perform an incremental rescan across all saved sources.
    */
   rescanAllSources?: (tag?: string) => Promise<{ summary: RescanAllSummary }>;
+
+  /**
+   * Refresh and locally cache a saved source's avatar thumbnail.
+   */
+  refreshSourceAvatar?: (sourceId: string) => Promise<{ source: SavedSourceRecord | null }>;
 }
 
 export interface AppPreferences {

@@ -21,16 +21,19 @@ export const Navbar: React.FC = () => {
   return (
     <header className="sticky top-0 z-50 border-b border-hairline bg-page/80 backdrop-blur-md transition-colors duration-200">
       <div className="lc-container h-16 flex items-center justify-between">
-        {/* Brand logo & name */}
-        <a href="#" className="flex items-center space-x-2.5">
+        {/* Brand logo, name & version badge */}
+        <a href="#" className="flex items-center gap-2.5">
           <img
             src="./XakuMedia.svg"
             alt="XakuMedia logo"
-            className="w-10 h-10 sm:w-12 sm:h-12 shrink-0 object-contain"
+            className="h-9 w-9 shrink-0 rounded-lg object-contain"
             draggable={false}
           />
           <span className="font-display font-semibold text-base tracking-tight text-ink">
             Xaku<span className="text-accent">Media</span>
+          </span>
+          <span className="rounded-md border border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] font-semibold tracking-tight text-muted">
+            V{RELEASE_CONFIG.version}
           </span>
         </a>
 

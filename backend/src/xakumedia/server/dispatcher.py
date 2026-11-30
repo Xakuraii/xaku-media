@@ -860,11 +860,15 @@ class RpcDispatcher:
                 last_item_count=params.get("last_item_count", 0),
             )
             source = enrich_source_metadata(source, repository=repo, fetch_remote=True)
+            cached_path = source.cached_avatar_path
             saved = repo.save_source(source)
+            if cached_path and not saved.cached_avatar_path:
+                saved.cached_avatar_path = cached_path
             return {"source": saved.model_dump()}
 
         def get_saved_sources_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
+            from ..sources.avatars import get_cached_avatar_path, prefetch_missing_avatars_async
             from ..sources.rescan import _is_usable_avatar_url, enrich_source_metadata
 
             repo = self.repository or default_repository
@@ -885,11 +889,15 @@ class RpcDispatcher:
                             s = repo.save_source(s)
                         except Exception:
                             pass
+                if not s.cached_avatar_path:
+                    s.cached_avatar_path = get_cached_avatar_path(s.url)
                 repaired.append(s)
+            prefetch_missing_avatars_async(repaired, max_count=12)
             return {"sources": [s.model_dump() for s in repaired], "count": len(repaired)}
 
         def get_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
+            from ..sources.avatars import get_cached_avatar_path
 
             repo = self.repository or default_repository
             source_id = params.get("source_id")
@@ -900,7 +908,20 @@ class RpcDispatcher:
                 s = repo.get_source_by_url(str(url))
             else:
                 raise TypeError("Parameter 'source_id' or 'url' is required.")
+            if s is not None and not s.cached_avatar_path:
+                s.cached_avatar_path = get_cached_avatar_path(s.url)
             return {"source": s.model_dump() if s else None}
+
+        def refresh_source_avatar_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..sources.rescan import refresh_source_avatar
+
+            repo = self.repository or default_repository
+            source_id = params.get("source_id")
+            if not source_id:
+                raise TypeError("Parameter 'source_id' is required.")
+            refreshed = refresh_source_avatar(str(source_id), repository=repo)
+            return {"source": refreshed.model_dump() if refreshed else None}
 
         def delete_saved_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -1058,6 +1079,7 @@ class RpcDispatcher:
         self.register("delete_saved_source", delete_saved_source_handler)
         self.register("rescan_source", rescan_source_handler)
         self.register("rescan_all_sources", rescan_all_sources_handler)
+        self.register("refresh_source_avatar", refresh_source_avatar_handler)
         self.register("scan_download_library", scan_download_library_handler)
         self.register("delete_library_file", delete_library_file_handler)
         self.register("unskip_library_entry", unskip_library_entry_handler)

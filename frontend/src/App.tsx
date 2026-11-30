@@ -1161,22 +1161,20 @@ export const App: React.FC = () => {
       <aside className="d-sidebar flex w-60 shrink-0 flex-col justify-between p-3">
         <div>
           {/* Brand */}
-          <div className="-mx-1 mb-5 overflow-hidden rounded-2xl border border-hairline bg-surface/80 px-3 py-3.5 shadow-sm">
-            <div className="flex items-center gap-3">
+          <div className="-mx-1 mb-5 overflow-hidden rounded-2xl border border-hairline bg-surface/80 px-3 py-3 shadow-sm">
+            <div className="flex items-center gap-2.5">
               <img
                 src="./XakuMedia.svg"
                 alt="XakuMedia logo"
-                className="h-10 w-10 shrink-0 object-contain"
+                className="h-9 w-9 shrink-0 rounded-lg object-contain"
                 draggable={false}
               />
-              <div className="min-w-0">
-                <span className="block truncate text-[15px] font-bold tracking-tight text-ink">
-                  Xaku<span className="text-accent">Media</span>
-                </span>
-                <span className="block truncate font-mono text-[10px] uppercase tracking-[0.16em] text-faint">
-                  Local media toolkit
-                </span>
-              </div>
+              <span className="min-w-0 truncate text-[15px] font-bold tracking-tight text-ink">
+                Xaku<span className="text-accent">Media</span>
+              </span>
+              <span className="ml-auto shrink-0 rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
+                V{systemInfo?.version || "1.5.0"}
+              </span>
             </div>
           </div>
 

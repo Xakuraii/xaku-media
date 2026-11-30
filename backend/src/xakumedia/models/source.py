@@ -17,6 +17,7 @@ class SavedSource(BaseModel):
     category: str | None = None
     author: str | None = None
     thumbnail_url: str | None = None
+    cached_avatar_path: str | None = None
     tags: list[str] = Field(default_factory=list)
     last_scanned_at: str | None = None
     last_item_count: int = Field(default=0, ge=0)

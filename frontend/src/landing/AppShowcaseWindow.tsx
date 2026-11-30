@@ -106,22 +106,20 @@ export const AppShowcaseWindow: React.FC = () => {
         <div className="pointer-events-none flex min-h-[540px] select-none">
           {/* Persistent Sidebar matching App.tsx */}
           <aside className="hidden w-52 shrink-0 flex-col border-r border-hairline bg-band/70 p-2.5 lg:flex">
-            <div className="mb-4 overflow-hidden rounded-xl border border-hairline bg-surface/85 px-2.5 py-2.5 shadow-sm">
-              <div className="flex items-center gap-2.5">
+            <div className="mb-4 overflow-hidden rounded-xl border border-hairline bg-surface/85 px-2.5 py-2 shadow-sm">
+              <div className="flex items-center gap-2">
                 <img
                   src="./XakuMedia.svg"
                   alt=""
-                  className="h-8 w-8 shrink-0 object-contain"
+                  className="h-7 w-7 shrink-0 rounded-md object-contain"
                   draggable={false}
                 />
-                <div className="min-w-0">
-                  <span className="block truncate text-xs font-bold tracking-tight text-ink">
-                    Xaku<span className="text-accent">Media</span>
-                  </span>
-                  <span className="block truncate font-mono text-[8px] uppercase tracking-[0.14em] text-faint">
-                    Local media toolkit
-                  </span>
-                </div>
+                <span className="min-w-0 truncate text-xs font-bold tracking-tight text-ink">
+                  Xaku<span className="text-accent">Media</span>
+                </span>
+                <span className="ml-auto shrink-0 rounded border border-hairline bg-raised px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted">
+                  V{RELEASE_CONFIG.version}
+                </span>
               </div>
             </div>
 

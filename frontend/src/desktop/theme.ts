@@ -42,23 +42,35 @@ export function applyTheme(preference: ThemePreference): ResolvedTheme {
   return resolved;
 }
 
+export function normalizeThemePreference(raw: unknown): ThemePreference | null {
+  if (raw === "dark" || raw === "light" || raw === "system") return raw;
+  return null;
+}
+
+function readCachedDesktopTheme(): ThemePreference | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const cached = normalizeThemePreference(localStorage.getItem(PREPAINT_KEY));
+    if (cached) return cached;
+  } catch {
+    // Ignore storage access errors.
+  }
+  try {
+    const queryTheme = normalizeThemePreference(
+      new URLSearchParams(window.location.search).get("desktopTheme")
+    );
+    if (queryTheme) return queryTheme;
+  } catch {
+    // Ignore invalid URL query parsing.
+  }
+  return null;
+}
+
 function readInitialPreference(): ThemePreference {
-  if (typeof window !== "undefined") {
-    try {
-      const cached = localStorage.getItem(PREPAINT_KEY);
-      if (cached === "dark" || cached === "light" || cached === "system") {
-        return cached;
-      }
-      const queryTheme = new URLSearchParams(window.location.search).get("desktopTheme");
-      if (queryTheme === "dark" || queryTheme === "light" || queryTheme === "system") {
-        return queryTheme;
-      }
-    } catch {
-      // Ignore storage access errors.
-    }
-    if (document.documentElement.classList.contains("light")) {
-      return "light";
-    }
+  const cached = readCachedDesktopTheme();
+  if (cached) return cached;
+  if (typeof document !== "undefined" && document.documentElement.classList.contains("light")) {
+    return "light";
   }
   return "dark";
 }
@@ -89,22 +101,34 @@ export function useDesktopTheme() {
     let cancelled = false;
 
     (async () => {
-      let pref: ThemePreference = "dark";
-      try {
+      let pref: ThemePreference | null = null;
+      const loadFromApi = async (): Promise<ThemePreference | null> => {
         const prefs = await window.api?.getPreferences?.();
-        const stored = prefs?.theme;
-        if (stored === "dark" || stored === "light" || stored === "system") {
-          pref = stored;
-        }
+        return normalizeThemePreference(prefs?.theme);
+      };
+
+      try {
+        pref = await loadFromApi();
       } catch (err) {
-        console.error("Failed to load theme preference:", err);
+        // Python bridge might still be warming up on first render; retry once shortly.
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        if (!cancelled && !interacted.current) {
+          try {
+            pref = await loadFromApi();
+          } catch (retryErr) {
+            console.error("Failed to load theme preference:", retryErr || err);
+          }
+        }
       }
       if (cancelled || interacted.current) {
         setReady(true);
         return;
       }
-      setPreferenceState(pref);
-      setResolved(applyTheme(pref));
+      // Preserve an existing stored/cached preference instead of overwriting it with "dark"
+      // if backend initialization failed or returned an invalid value.
+      const resolvedPref = pref ?? readInitialPreference();
+      setPreferenceState(resolvedPref);
+      setResolved(applyTheme(resolvedPref));
       setReady(true);
     })();
 

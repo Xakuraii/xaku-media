@@ -866,7 +866,17 @@ class YtDlpProvider(BaseProvider):
             page_url,
             published_ts=published_ts,
         )
+        author_info = data.get("author") if isinstance(data.get("author"), dict) else {}
+        author_avatar = (
+            author_info.get("avatarLarger")
+            or author_info.get("avatarMedium")
+            or author_info.get("avatarThumb")
+            or info.get("uploader_avatar")
+            or info.get("creator_avatar")
+        )
         if items:
+            if isinstance(author_avatar, str) and author_avatar.strip():
+                items[0].metadata_extra["author_avatar"] = author_avatar.strip()
             created_at = (
                 datetime.fromtimestamp(published_ts, tz=UTC)
                 if published_ts is not None
@@ -968,6 +978,11 @@ class YtDlpProvider(BaseProvider):
             },
         )
         item_meta: dict[str, Any] = {"formats_available": len(formats)}
+        for avatar_key in ("uploader_avatar", "creator_avatar", "channel_avatar"):
+            val = info.get(avatar_key)
+            if isinstance(val, str) and val.strip():
+                item_meta["author_avatar"] = val.strip()
+                break
         if published_ts is not None:
             item_meta["published_timestamp"] = published_ts
         item = make_media_item(

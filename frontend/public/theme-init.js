@@ -19,6 +19,9 @@
       } catch (_e) {
         desktopPref = null;
       }
+      if (desktopPref !== "light" && desktopPref !== "dark" && desktopPref !== "system") {
+        desktopPref = null;
+      }
       if (!desktopPref && (queryPref === "light" || queryPref === "dark" || queryPref === "system")) {
         desktopPref = queryPref;
       }

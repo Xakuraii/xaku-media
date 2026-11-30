@@ -30,6 +30,11 @@ from ..models.url import ClassifiedUrl
 from ..providers.registry import resolve_provider
 from ..scanners.direct import classify_direct_url
 from ..utils.security import validate_url_security
+from .avatars import (
+    cache_avatar_image,
+    fetch_profile_avatar_url,
+    get_cached_avatar_path,
+)
 
 logger = get_logger("sources.rescan")
 
@@ -205,32 +210,8 @@ def _lookup_cached_avatar(repo: MediaRepository, url: str, author: str | None) -
 
 def _fetch_page_avatar(url: str) -> str | None:
     """Best-effort SSRF-safe fetch of og:image / profile avatar for a saved URL."""
-    try:
-        safe_url = validate_url_security(url)
-    except Exception:
-        return None
-    try:
-        with httpx.Client(
-            follow_redirects=True,
-            timeout=4.0,
-            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-        ) as client:
-            resp = client.get(safe_url)
-            if resp.status_code >= 400:
-                return None
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "text/html" not in ctype and "application/xhtml" not in ctype:
-                return None
-            snippet = resp.text[:120_000]
-            for pattern in _META_IMAGE_PATTERNS:
-                match = pattern.search(snippet)
-                if match:
-                    candidate = html.unescape(match.group(1).strip())
-                    if candidate:
-                        return urljoin(str(resp.url), candidate)
-    except Exception:
-        return None
-    return None
+    _ = (html, re, httpx, urljoin, DEFAULT_USER_AGENT, validate_url_security)
+    return fetch_profile_avatar_url(url)
 
 
 def enrich_source_metadata(
@@ -264,6 +245,45 @@ def enrich_source_metadata(
             remote = _fetch_page_avatar(source.url)
             if remote and _is_usable_avatar_url(remote):
                 source.thumbnail_url = remote
+
+    if fetch_remote and source.thumbnail_url:
+        cached_path = cache_avatar_image(source.url, source.thumbnail_url)
+        if cached_path:
+            source.cached_avatar_path = cached_path
+    elif not source.cached_avatar_path:
+        source.cached_avatar_path = get_cached_avatar_path(source.url)
+    return source
+
+
+def refresh_source_avatar(
+    source_or_id: str | SavedSource,
+    repository: MediaRepository | None = None,
+) -> SavedSource | None:
+    """Force-refresh a saved source's avatar URL and update its local disk cache."""
+    repo = repository or default_repository
+    source = (
+        source_or_id
+        if isinstance(source_or_id, SavedSource)
+        else repo.get_source(str(source_or_id))
+    )
+    if source is None:
+        return None
+
+    remote = _fetch_page_avatar(source.url)
+    candidate = (
+        remote
+        if remote and _is_usable_avatar_url(remote)
+        else _lookup_cached_avatar(repo, source.url, source.author)
+    )
+    if candidate and _is_usable_avatar_url(candidate):
+        if candidate != source.thumbnail_url:
+            source.thumbnail_url = candidate
+            source = repo.save_source(source)
+        cached_path = cache_avatar_image(source.url, candidate, force_refresh=True)
+        if cached_path:
+            source.cached_avatar_path = cached_path
+    if not source.cached_avatar_path:
+        source.cached_avatar_path = get_cached_avatar_path(source.url)
     return source
 
 
@@ -382,33 +402,62 @@ def incremental_rescan_source(
         except Exception as exc:
             logger.warning(f"Could not persist scan history during rescan: {exc}")
 
-    # Update source statistics and fill missing profile picture/author metadata.
-    first_thumb = next(
-        (item.thumbnail_url for item in discovered_items if item.thumbnail_url),
+    # Update source statistics and refresh creator avatar / metadata.
+    author_avatar = next(
+        (
+            str(item.metadata_extra.get("author_avatar"))
+            for item in discovered_items
+            if isinstance(item.metadata_extra, dict)
+            and _is_usable_avatar_url(item.metadata_extra.get("author_avatar"))
+        ),
         None,
     )
+    first_thumb = next(
+        (
+            item.thumbnail_url
+            for item in discovered_items
+            if _is_usable_avatar_url(item.thumbnail_url)
+        ),
+        None,
+    )
+    fresh_avatar = author_avatar or _fetch_page_avatar(source.url) or first_thumb
     first_author = next(
         (item.author for item in discovered_items if item.author and item.author != "media"),
         None,
     )
+    changed_source = False
     if (
-        (not source.thumbnail_url and first_thumb)
-        or (not source.author and first_author)
-        or (not source.platform and classified and classified.platform)
+        fresh_avatar
+        and _is_usable_avatar_url(fresh_avatar)
+        and fresh_avatar != source.thumbnail_url
     ):
-        if not source.thumbnail_url and first_thumb:
-            source.thumbnail_url = first_thumb
-        if not source.author and first_author:
-            source.author = first_author
-        if not source.platform and classified and classified.platform:
-            source.platform = classified.platform
+        source.thumbnail_url = fresh_avatar
+        changed_source = True
+    if not source.author and first_author:
+        source.author = first_author
+        changed_source = True
+    if not source.platform and classified and classified.platform:
+        source.platform = classified.platform
+        changed_source = True
+    if changed_source:
         try:
             repo.save_source(source)
         except Exception:
             pass
 
+    cached_avatar_path: str | None = None
+    if source.thumbnail_url:
+        cached_avatar_path = cache_avatar_image(
+            source.url,
+            source.thumbnail_url,
+            force_refresh=changed_source,
+        )
+
     repo.update_source_scan_stats(source.id, len(discovered_items), now)
     updated_source = repo.get_source(source.id) or source
+    updated_source.cached_avatar_path = cached_avatar_path or get_cached_avatar_path(
+        updated_source.url
+    )
 
     logger.info(
         f"Incremental rescan complete for '{source.title}': "

@@ -521,6 +521,11 @@ const api: DesktopApi = {
   ): Promise<{ summary: RescanAllSummary }> => {
     return ipcRenderer.invoke("python:rescanAllSources", tag);
   },
+  refreshSourceAvatar: async (
+    sourceId: string
+  ): Promise<{ source: SavedSourceRecord | null }> => {
+    return ipcRenderer.invoke("python:refreshSourceAvatar", sourceId);
+  },
   checkForUpdates: async (): Promise<AppUpdateCheckResult> => {
     return ipcRenderer.invoke("app:checkForUpdates");
   },

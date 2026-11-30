@@ -1072,6 +1072,10 @@ function safeHttpsUrl(raw: unknown): string | null {
       EXTRACTION_TIMEOUT_MS
     );
   });
+
+  ipcMain.handle("python:refreshSourceAvatar", async (_event, sourceId: string) => {
+    return pythonBridge.sendRequest("refresh_source_avatar", { source_id: sourceId });
+  });
 }
 
 function createWindow(): void {
@@ -1454,6 +1458,14 @@ app.whenReady().then(async () => {
 
   try {
     await pythonBridge.start();
+    try {
+      const startupPrefs = await pythonBridge.sendRequest<AppPreferences>("get_preferences");
+      if (startupPrefs?.theme) {
+        syncThemePreference(startupPrefs.theme);
+      }
+    } catch {
+      // Non-fatal: theme-cache.json remains authoritative until renderer loads prefs.
+    }
     try {
       const rec = await pythonBridge.sendRequest<any>("recover_interrupted_tasks", {});
       console.log(

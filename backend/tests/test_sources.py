@@ -509,3 +509,141 @@ def test_scan_source_url_routes_tiktok_through_unified_provider(
     assert classified is not None
     assert classified.platform == "tiktok"
     assert [it.id for it in items] == ["tt-item-1"]
+
+
+def test_tiktok_avatar_extraction_local_cache_and_rescan_refresh(
+    repo: MediaRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+    import threading
+
+    from xakumedia.core.config import default_config
+    from xakumedia.sources.avatars import (
+        cache_avatar_image,
+        extract_tiktok_profile_avatar_from_html,
+        get_cached_avatar_path,
+    )
+
+    # 1. Extract TikTok avatar JSON payload safely
+    html_sample = (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+        '{"avatarLarger":"https:\\u002F\\u002Fcdn.example.com\\u002Ftt_avatar.jpg"}'
+        "</script>"
+    )
+    extracted = extract_tiktok_profile_avatar_from_html(html_sample)
+    assert extracted == "https://cdn.example.com/tt_avatar.jpg"
+
+    # 2. Local HTTP server serving real PNG/JPEG bytes + 404 for expired
+    jpg_bytes = b"\xff\xd8\xff\xe0" + b"0" * 64
+    hits = {"avatar1": 0, "avatar2": 0}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/avatar1.jpg":
+                hits["avatar1"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg_bytes)))
+                self.end_headers()
+                self.wfile.write(jpg_bytes)
+                return
+            if self.path == "/avatar2.jpg":
+                hits["avatar2"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg_bytes)))
+                self.end_headers()
+                self.wfile.write(jpg_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args) -> None:
+            return
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    orig_cache = default_config.cache_dir
+    default_config.cache_dir = tmp_path / "cache"
+    monkeypatch.setattr("xakumedia.sources.avatars.validate_url_security", lambda u, *a, **kw: u)
+    try:
+        src_url = "https://www.tiktok.com/@creator_avatar"
+        cached1 = cache_avatar_image(src_url, f"{base}/avatar1.jpg")
+        assert cached1 is not None and Path(cached1).is_file()
+        assert hits["avatar1"] == 1
+
+        # Second call reuses cache without hitting network
+        cached_again = cache_avatar_image(src_url, f"{base}/avatar1.jpg")
+        assert cached_again == cached1
+        assert hits["avatar1"] == 1
+
+        # Invalid/404 remote preserves existing healthy local cache cleanly
+        fallback = cache_avatar_image(src_url, f"{base}/missing.jpg", force_refresh=True)
+        assert fallback == cached1
+
+        # Persist source + simulate expired remote refreshed during rescan
+        source = repo.save_source(
+            SavedSource(
+                id="tt-av-1",
+                url=src_url,
+                title="@creator_avatar",
+                platform="Tiktok",
+                author="creator_avatar",
+                thumbnail_url=f"{base}/avatar1.jpg",
+            )
+        )
+        classified = ClassifiedUrl(
+            raw_url=src_url,
+            normalized_url=src_url,
+            category=UrlCategory.CHANNEL,
+            platform="Tiktok",
+        )
+        item = MediaItem(
+            id="tt-item-av",
+            source_url=src_url,
+            original_url="https://cdn.example.com/v1.mp4",
+            media_type=MediaType.VIDEO,
+            author="creator_avatar",
+            metadata_extra={"author_avatar": f"{base}/avatar2.jpg"},
+        )
+        with patch(
+            "xakumedia.sources.rescan.scan_source_url",
+            return_value=(classified, [item]),
+        ):
+            res = incremental_rescan_source(source, repository=repo)
+
+        assert res.source.thumbnail_url == f"{base}/avatar2.jpg"
+        assert res.source.cached_avatar_path is not None
+        assert Path(res.source.cached_avatar_path).is_file()
+        assert hits["avatar2"] == 1
+        assert get_cached_avatar_path(src_url) == res.source.cached_avatar_path
+
+        # Direct refresh_source_avatar RPC handles unavailable remote URL gracefully
+        dispatcher = RpcDispatcher(repository=repo)
+        monkeypatch.setattr(
+            "xakumedia.sources.rescan._fetch_page_avatar",
+            lambda _u: f"{base}/expired_404.jpg",
+        )
+        rpc_res = dispatcher.dispatch(
+            JsonRpcRequest(
+                id="av-ref",
+                method="refresh_source_avatar",
+                params={"source_id": "tt-av-1"},
+            )
+        )
+        assert rpc_res.error is None
+        assert rpc_res.result["source"]["id"] == "tt-av-1"
+        assert Path(rpc_res.result["source"]["cached_avatar_path"]).is_file()
+    finally:
+        default_config.cache_dir = orig_cache
+        srv.shutdown()
+        srv.server_close()

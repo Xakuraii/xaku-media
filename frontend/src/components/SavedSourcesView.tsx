@@ -109,37 +109,65 @@ function isVideoAvatarUrl(url: string): boolean {
 }
 
 const SourceAvatar: React.FC<{
+  sourceId: string;
   thumbnailUrl?: string | null;
+  cachedAvatarPath?: string | null;
   author?: string | null;
   title: string;
   onPreview?: () => void;
-}> = ({ thumbnailUrl, author, title, onPreview }) => {
-  const [failed, setFailed] = useState(false);
+  onAvatarExpired?: (sourceId: string) => void;
+}> = ({
+  sourceId,
+  thumbnailUrl,
+  cachedAvatarPath,
+  author,
+  title,
+  onPreview,
+  onAvatarExpired,
+}) => {
+  const candidates: string[] = [];
+  if (cachedAvatarPath && window.api?.toMediaLoaderUrl) {
+    candidates.push(window.api.toMediaLoaderUrl(cachedAvatarPath));
+  }
+  if (thumbnailUrl && !candidates.includes(thumbnailUrl)) {
+    candidates.push(thumbnailUrl);
+  }
+  const [candidateIndex, setCandidateIndex] = useState(0);
   const label = (author || title || "?").replace(/^@/, "").trim();
   const initials = label.slice(0, 2).toUpperCase() || "?";
 
   useEffect(() => {
-    setFailed(false);
-  }, [thumbnailUrl]);
+    setCandidateIndex(0);
+  }, [cachedAvatarPath, thumbnailUrl]);
 
-  const canPreview = Boolean(thumbnailUrl && !failed && onPreview);
+  const activeSrc = candidateIndex < candidates.length ? candidates[candidateIndex] : null;
+  const canPreview = Boolean(activeSrc && onPreview);
 
-  const mediaElement = thumbnailUrl && !failed ? (
-    isVideoAvatarUrl(thumbnailUrl) ? (
+  const handleError = () => {
+    const nextIdx = candidateIndex + 1;
+    setCandidateIndex(nextIdx);
+    if (nextIdx >= candidates.length) {
+      onAvatarExpired?.(sourceId);
+    }
+  };
+
+  const mediaElement = activeSrc ? (
+    isVideoAvatarUrl(activeSrc) ? (
       <video
-        src={`${thumbnailUrl}#t=0.5`}
+        src={`${activeSrc}#t=0.5`}
         muted
         playsInline
         preload="metadata"
-        onError={() => setFailed(true)}
+        onError={handleError}
         className="h-11 w-11 shrink-0 rounded-full border border-hairline bg-raised object-cover"
       />
     ) : (
       <img
-        src={thumbnailUrl}
+        src={activeSrc}
         alt={label}
+        decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
+        onError={handleError}
         className="h-11 w-11 shrink-0 rounded-full border border-hairline bg-raised object-cover"
       />
     )
@@ -180,6 +208,22 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>("all");
   const [selectedTag, setSelectedTag] = useState<string>("all");
   const [previewAvatar, setPreviewAvatar] = useState<SavedSourceRecord | null>(null);
+  const refreshedAvatarIdsRef = React.useRef<Set<string>>(new Set());
+
+  const handleAvatarExpired = async (sourceId: string) => {
+    if (!window.api?.refreshSourceAvatar) return;
+    if (refreshedAvatarIdsRef.current.has(sourceId)) return;
+    refreshedAvatarIdsRef.current.add(sourceId);
+    try {
+      const res = await window.api.refreshSourceAvatar(sourceId);
+      const updated = res?.source;
+      if (updated) {
+        setSources((prev) => prev.map((s) => (s.id === sourceId ? updated : s)));
+      }
+    } catch {
+      // Non-fatal: initials fallback remains cleanly visible.
+    }
+  };
   const [activeRescanId, setActiveRescanId] = useState<string | null>(null);
   const [isRescanningAll, setIsRescanningAll] = useState<boolean>(false);
   const [rescanResult, setRescanResult] = useState<IncrementalScanResult | null>(null);
@@ -611,10 +655,13 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   {/* PFP, Title & Author */}
                   <div className="flex items-center gap-3">
                     <SourceAvatar
+                      sourceId={source.id}
                       thumbnailUrl={source.thumbnail_url}
+                      cachedAvatarPath={source.cached_avatar_path}
                       author={source.author}
                       title={source.title}
                       onPreview={() => setPreviewAvatar(source)}
+                      onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
                     />
                     <div className="min-w-0 flex-1">
                       <h3 className="text-sm font-bold text-ink line-clamp-1" title={source.title}>
@@ -948,7 +995,13 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
       )}
 
       {/* Avatar Preview Lightbox Modal */}
-      {previewAvatar && previewAvatar.thumbnail_url && (
+      {previewAvatar && (previewAvatar.cached_avatar_path || previewAvatar.thumbnail_url) && (() => {
+        const previewSrc =
+          (previewAvatar.cached_avatar_path &&
+            window.api?.toMediaLoaderUrl?.(previewAvatar.cached_avatar_path)) ||
+          previewAvatar.thumbnail_url ||
+          "";
+        return (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm animate-in fade-in duration-150"
           onClick={() => setPreviewAvatar(null)}
@@ -968,9 +1021,9 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             </button>
 
             <div className="flex items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black/40">
-              {isVideoAvatarUrl(previewAvatar.thumbnail_url) ? (
+              {isVideoAvatarUrl(previewSrc) ? (
                 <video
-                  src={previewAvatar.thumbnail_url}
+                  src={previewSrc}
                   controls
                   autoPlay
                   loop
@@ -980,7 +1033,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                 />
               ) : (
                 <img
-                  src={previewAvatar.thumbnail_url}
+                  src={previewSrc}
                   alt={previewAvatar.title}
                   referrerPolicy="no-referrer"
                   className="max-h-[70vh] max-w-[80vw] rounded-xl object-contain"
@@ -1014,7 +1067,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

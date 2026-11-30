@@ -1177,9 +1177,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 key={theme.id}
                 type="button"
-                onClick={(e) =>
-                  handleDraftChange({ theme: theme.id as any }, e.currentTarget)
-                }
+                onClick={(e) => {
+                  const chosenTheme = theme.id as "dark" | "light" | "system";
+                  setDraft((prev) => ({ ...prev, theme: chosenTheme }));
+                  setPrefs((prev) => ({ ...prev, theme: chosenTheme }));
+                  if (onThemeChange) {
+                    onThemeChange(chosenTheme, e.currentTarget);
+                  }
+                  window.api
+                    ?.updatePreferences?.({ theme: chosenTheme })
+                    .catch(() => undefined);
+                }}
                 className={`p-3 rounded-xl border text-left flex flex-col space-y-1 transition-all ${
                   (activeTheme ?? draft.theme) === theme.id
                     ? "bg-accent/10 border-accent/40 text-ink shadow-sm shadow-accent/10"
