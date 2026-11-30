@@ -1161,6 +1161,7 @@ export interface AppPreferences {
   default_video_resolution: string;
   default_video_container: string;
   default_image_format: string;
+  chronological_date_naming?: boolean;
   theme: "dark" | "light" | "system";
   log_level: string;
   /** Preferred browser for one-click cookie import. */

@@ -297,7 +297,7 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
 
 def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]:
     now = datetime.now(UTC).isoformat()
-    return {
+    entry: dict[str, Any] = {
         "identity": media_identity(item),
         "status": status,
         "media_type": str(item.media_type),
@@ -312,6 +312,24 @@ def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]
         "filename": filename,
         "updated_at": now,
     }
+    pub_ts = (item.metadata_extra or {}).get("published_timestamp")
+    if isinstance(pub_ts, (int, float)) and pub_ts > 0:
+        entry["published_timestamp"] = float(pub_ts)
+    return entry
+
+
+def manifest_timestamps_by_filename(directory: Path | str) -> dict[str, float]:
+    """Return ``{filename: published_timestamp}`` from the folder manifest."""
+    data = load_manifest(directory)
+    result: dict[str, float] = {}
+    for entry in (data.get("items") or {}).values():
+        if not isinstance(entry, dict) or entry.get("status") != "downloaded":
+            continue
+        fname = entry.get("filename")
+        ts = entry.get("published_timestamp")
+        if isinstance(fname, str) and fname and isinstance(ts, (int, float)) and ts > 0:
+            result[fname] = float(ts)
+    return result
 
 
 def _record(directory: Path, item: MediaItem, status: str, filename: str | None) -> str:

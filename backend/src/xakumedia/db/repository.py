@@ -1193,6 +1193,7 @@ class MediaRepository:
             "default_image_format": default_config.default_image_format.value
             if hasattr(default_config.default_image_format, "value")
             else str(default_config.default_image_format),
+            "chronological_date_naming": default_config.chronological_date_naming,
             "theme": default_config.theme,
             "log_level": default_config.log_level,
             "cookie_browser": "chrome",
@@ -1229,6 +1230,8 @@ class MediaRepository:
                 validated[k] = VideoContainer(str(v)).value
             elif k == "default_image_format":
                 validated[k] = ImageFormat(str(v)).value
+            elif k == "chronological_date_naming":
+                validated[k] = bool(v)
             elif k == "theme":
                 if str(v) not in ("dark", "light", "system"):
                     raise ValueError(f"Invalid theme: {v}")
@@ -1273,6 +1276,7 @@ class MediaRepository:
         default_config.default_video_resolution = VideoResolution.RES_1080P
         default_config.default_video_container = VideoContainer.MP4
         default_config.default_image_format = ImageFormat.ORIGINAL
+        default_config.chronological_date_naming = False
         default_config.theme = "dark"
         default_config.log_level = "INFO"
 
@@ -1333,6 +1337,11 @@ class MediaRepository:
         if "max_retries" in preferences:
             default_config.max_retries = int(preferences["max_retries"])
         if "request_timeout_seconds" in preferences:
+            default_config.request_timeout_seconds = float(preferences["request_timeout_seconds"])
+        if "chronological_date_naming" in preferences:
+            default_config.chronological_date_naming = bool(
+                preferences["chronological_date_naming"]
+            )
             default_config.request_timeout_seconds = float(preferences["request_timeout_seconds"])
         if "default_video_resolution" in preferences:
             try:

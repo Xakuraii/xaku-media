@@ -79,6 +79,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   default_video_resolution: "1080p",
   default_video_container: "mp4",
   default_image_format: "original",
+  chronological_date_naming: false,
   theme: "dark",
   log_level: "INFO",
 };
@@ -868,6 +869,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <p className="text-[11px] text-muted font-mono">
           Original preserves original EXIF metadata, ICC color profiles, and native compression without alteration.
         </p>
+
+        <div className="pt-3 border-t border-hairline flex items-center justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold text-ink">
+              Include Post Date & Chronological Sequence Naming (Optional)
+            </p>
+            <p className="text-[11px] text-muted font-mono">
+              Includes publish/story date (YYYY-MM-DD) in filenames and keeps numbers strictly
+              ordered oldest-to-newest even when older posts are downloaded later.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(draft.chronological_date_naming)}
+            onClick={() =>
+              handleDraftChange({
+                chronological_date_naming: !draft.chronological_date_naming,
+              })
+            }
+            className={`px-3 py-1.5 rounded-lg border text-xs font-mono font-semibold transition-all shrink-0 ${
+              draft.chronological_date_naming
+                ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300"
+                : "bg-raised border-hairline text-muted hover:text-ink"
+            }`}
+          >
+            {draft.chronological_date_naming ? "Enabled" : "Off"}
+          </button>
+        </div>
       </section>
 
       {/* ========================================================================= */}

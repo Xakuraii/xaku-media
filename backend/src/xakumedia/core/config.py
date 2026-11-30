@@ -35,6 +35,7 @@ class AppConfig(BaseModel):
     default_video_resolution: VideoResolution = VideoResolution.RES_1080P
     default_video_container: VideoContainer = VideoContainer.MP4
     default_image_format: ImageFormat = ImageFormat.ORIGINAL
+    chronological_date_naming: bool = False
 
     # Media Processing & External Tools
     ffmpeg_binary: Path | None = None

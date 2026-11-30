@@ -34,12 +34,20 @@ from ..server.protocol import JsonRpcNotification
 from ..utils.naming import (
     compact_sequence_numbers,
     extract_sequence_number,
+    format_published_date_utc,
     format_sequential_filename,
     get_next_sequence_number,
+    resequence_chronological_files,
 )
 from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
-from .library import apply_renames, enqueue_record_download, flush_manifest_writes, record_download
+from .library import (
+    apply_renames,
+    enqueue_record_download,
+    flush_manifest_writes,
+    manifest_timestamps_by_filename,
+    record_download,
+)
 from .rust_worker import (
     NativeRustTransferClient,
     RustTransferClient,
@@ -269,6 +277,8 @@ class DownloadManager:
         directory: Path,
         username: str,
         media_type: MediaType,
+        *,
+        exclude_task_id: str | None = None,
     ) -> list[int]:
         """Return sequence numbers reserved by active or queued tasks in ``directory``."""
         numbers: list[int] = []
@@ -277,6 +287,8 @@ class DownloadManager:
                 task for task, _ in self._pending_queue
             ]
         for task in tasks:
+            if exclude_task_id and task.id == exclude_task_id:
+                continue
             dest = task.destination_path
             if dest is None or dest.parent != directory:
                 continue
@@ -290,19 +302,31 @@ class DownloadManager:
         directory: Path,
         username: str,
         media_type: MediaType,
-    ) -> None:
-        """Renumber this user's files to 1..N before a new file is added.
+        *,
+        exclude_task_id: str | None = None,
+    ) -> dict[str, str]:
+        """Renumber this user's files to 1..N (closing gaps, or chronologically when enabled).
 
-        Gaps appear when the user deletes a downloaded file; the next download
-        closes them so the folder always reads 1, 2, 3, ... with no holes.
-        Renamed files keep their download-task rows in sync.
+        Returns a ``{old_path: new_path}`` mapping when files were renamed.
         """
         with self._sequence_lock:
-            if self._in_flight_sequence_numbers(directory, username, media_type):
-                return
-            renamed = compact_sequence_numbers(directory, username, media_type)
+            if self._in_flight_sequence_numbers(
+                directory,
+                username,
+                media_type,
+                exclude_task_id=exclude_task_id,
+            ):
+                return {}
+            if default_config.chronological_date_naming:
+                flush_manifest_writes(directory)
+                ts_map = manifest_timestamps_by_filename(directory)
+                renamed = resequence_chronological_files(
+                    directory, username, media_type, ts_map
+                )
+            else:
+                renamed = compact_sequence_numbers(directory, username, media_type)
             if not renamed:
-                return
+                return {}
 
             mapping = {str(old): str(new) for old, new in renamed}
             try:
@@ -313,6 +337,31 @@ class DownloadManager:
                 self.repository.remap_download_paths(mapping)
             except Exception as exc:  # never block a download on a path remap
                 logger.warning(f"Could not remap download paths after renumbering: {exc}")
+            return mapping
+
+    def _hydrate_chronological_dates(self, items: list[MediaItem]) -> None:
+        """Populate missing post publish timestamps (e.g. Facebook grid photos) when needed."""
+        if not default_config.chronological_date_naming:
+            return
+        missing = [
+            it
+            for it in items
+            if self._item_published_timestamp(it) is None
+            and (it.post_url or "").lower().find("facebook.com") >= 0
+        ]
+        if not missing:
+            return
+        try:
+            from ..providers.platforms.facebook import FacebookProvider
+
+            provider = FacebookProvider()
+            if len(missing) == 1:
+                provider.hydrate_media_timestamp(missing[0])
+                return
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="xaku-dates") as pool:
+                list(pool.map(provider.hydrate_media_timestamp, missing))
+        except Exception as exc:
+            logger.debug(f"Chronological date hydration skipped: {exc}")
 
     def _next_available_sequence(
         self,
@@ -365,8 +414,20 @@ class DownloadManager:
             target_dir = destination_directory(media_item)
             target_dir.mkdir(parents=True, exist_ok=True)
             self._prepare_sequence_folder(target_dir, username, media_item.media_type)
+            self._hydrate_chronological_dates([media_item])
+            published_date = (
+                format_published_date_utc(self._item_published_timestamp(media_item))
+                if default_config.chronological_date_naming
+                else None
+            )
             seq = self._next_available_sequence(target_dir, username, media_item.media_type)
-            filename = format_sequential_filename(username, media_item.media_type, seq, ext)
+            filename = format_sequential_filename(
+                username,
+                media_item.media_type,
+                seq,
+                ext,
+                published_date=published_date,
+            )
             dest = target_dir / filename
 
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -450,6 +511,9 @@ class DownloadManager:
                 (media_item, selected_format, dest_override, len(parsed_entries))
             )
 
+        if default_config.chronological_date_naming:
+            self._hydrate_chronological_dates([m for m, _, _, _ in parsed_entries])
+
         if any(self._item_published_timestamp(m) is not None for m, _, _, _ in parsed_entries):
             parsed_entries.sort(
                 key=lambda tup: (
@@ -513,7 +577,18 @@ class DownloadManager:
                     seq_tracker[key] += 1
                     seq = seq_tracker[key]
 
-                filename = format_sequential_filename(username, media_item.media_type, seq, ext)
+                published_date = (
+                    format_published_date_utc(self._item_published_timestamp(media_item))
+                    if default_config.chronological_date_naming
+                    else None
+                )
+                filename = format_sequential_filename(
+                    username,
+                    media_item.media_type,
+                    seq,
+                    ext,
+                    published_date=published_date,
+                )
                 dest = item_dir / filename
 
             if dest.parent not in created_dirs:
@@ -1894,6 +1969,19 @@ class DownloadManager:
                     should_flush = not self._pending_queue and len(self._active_tasks) <= 1
                 if should_flush:
                     flush_manifest_writes()
+
+            if default_config.chronological_date_naming:
+                mapping = self._prepare_sequence_folder(
+                    final_path.parent,
+                    user_folder(media_item),
+                    media_item.media_type,
+                    exclude_task_id=task.id,
+                )
+                remapped = mapping.get(str(final_path))
+                if remapped:
+                    final_path = Path(remapped)
+                    task.mark_completed(final_path)
+                    self.repository.save_download_task(task)
             logger.info(f"Task {task.id} completed successfully: {final_path}")
             _broadcast("completed", {"task": task.model_dump(mode="json")})
 
