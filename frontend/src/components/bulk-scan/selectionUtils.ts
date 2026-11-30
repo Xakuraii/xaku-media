@@ -1,3 +1,7 @@
+import {
+  DEFAULT_LARGE_FILE_MB,
+  DEFAULT_LONG_VIDEO_SECONDS,
+} from "./filterUtils";
 import type { MediaFilter, PostWithScan } from "./types";
 
 export const ALL_SCANS_SCOPE = "__all__";
@@ -12,6 +16,12 @@ export interface PersistentScanWorkspaceState {
   search: string;
   hideSkipped: boolean;
   showNewOnly: boolean;
+  skippedOnly: boolean;
+  longVideosOnly: boolean;
+  longVideoMinSeconds: number;
+  largeFilesOnly: boolean;
+  largeFileMinMb: number;
+  includeUnknownSize: boolean;
   scrollTop: number;
 }
 
@@ -24,6 +34,12 @@ export function createInitialScanWorkspaceState(): PersistentScanWorkspaceState 
     search: "",
     hideSkipped: false,
     showNewOnly: false,
+    skippedOnly: false,
+    longVideosOnly: false,
+    longVideoMinSeconds: DEFAULT_LONG_VIDEO_SECONDS,
+    largeFilesOnly: false,
+    largeFileMinMb: DEFAULT_LARGE_FILE_MB,
+    includeUnknownSize: false,
     scrollTop: 0,
   };
 }

@@ -64,7 +64,19 @@ export function BulkScanView({
   const workspace = workspaceState ?? fallbackWorkspace;
   const setWorkspace = onWorkspaceStateChange ?? setFallbackWorkspace;
 
-  const { filter, search, focusedJobId, hideSkipped, showNewOnly } = workspace;
+  const {
+    filter,
+    search,
+    focusedJobId,
+    hideSkipped,
+    showNewOnly,
+    skippedOnly,
+    longVideosOnly,
+    longVideoMinSeconds,
+    largeFilesOnly,
+    largeFileMinMb,
+    includeUnknownSize,
+  } = workspace;
 
   const setFilter = useCallback(
     (next: MediaFilter) => setWorkspace((prev) => ({ ...prev, filter: next })),
@@ -82,19 +94,89 @@ export function BulkScanView({
       })),
     [setWorkspace]
   );
-  const setHideSkipped = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) =>
+  const toggleHideSkipped = useCallback(
+    () =>
       setWorkspace((prev) => ({
         ...prev,
-        hideSkipped: typeof next === "function" ? next(prev.hideSkipped) : next,
+        hideSkipped: !prev.hideSkipped,
+        skippedOnly: !prev.hideSkipped ? false : prev.skippedOnly,
       })),
     [setWorkspace]
   );
-  const setShowNewOnly = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) =>
+  const toggleShowNewOnly = useCallback(
+    () =>
       setWorkspace((prev) => ({
         ...prev,
-        showNewOnly: typeof next === "function" ? next(prev.showNewOnly) : next,
+        showNewOnly: !prev.showNewOnly,
+        skippedOnly: !prev.showNewOnly ? false : prev.skippedOnly,
+      })),
+    [setWorkspace]
+  );
+  const toggleSkippedOnly = useCallback(
+    () =>
+      setWorkspace((prev) => {
+        const next = !prev.skippedOnly;
+        return {
+          ...prev,
+          skippedOnly: next,
+          showNewOnly: next ? false : prev.showNewOnly,
+          hideSkipped: next ? false : prev.hideSkipped,
+        };
+      }),
+    [setWorkspace]
+  );
+  const toggleLongVideosOnly = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        longVideosOnly: !prev.longVideosOnly,
+      })),
+    [setWorkspace]
+  );
+  const setLongVideoMinSeconds = useCallback(
+    (seconds: number) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        longVideoMinSeconds: Math.max(1, Math.round(seconds)),
+      })),
+    [setWorkspace]
+  );
+  const toggleLargeFilesOnly = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        largeFilesOnly: !prev.largeFilesOnly,
+      })),
+    [setWorkspace]
+  );
+  const setLargeFileMinMb = useCallback(
+    (mb: number) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        largeFileMinMb: Math.max(1, Math.round(mb)),
+      })),
+    [setWorkspace]
+  );
+  const toggleIncludeUnknownSize = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        includeUnknownSize: !prev.includeUnknownSize,
+      })),
+    [setWorkspace]
+  );
+  const clearReviewFilters = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        filter: "all",
+        search: "",
+        hideSkipped: false,
+        showNewOnly: false,
+        skippedOnly: false,
+        longVideosOnly: false,
+        largeFilesOnly: false,
+        includeUnknownSize: false,
       })),
     [setWorkspace]
   );
@@ -326,7 +408,16 @@ export function BulkScanView({
     showNewOnly,
     hideSkipped,
     focusedJobId,
-    selectionControl
+    selectionControl,
+    {
+      skippedOnly,
+      longVideosOnly,
+      longVideoMinSeconds,
+      largeFilesOnly,
+      largeFileMinMb,
+      includeUnknownSize,
+      preferredResolution,
+    }
   );
 
   const isUsableAvatarCandidate = (candidate?: string | null): candidate is string => {
@@ -850,9 +941,22 @@ export function BulkScanView({
           onUnskip={() => void unskipSelected()}
           skipping={skipping}
           hideSkipped={hideSkipped}
-          onToggleHideSkipped={() => setHideSkipped((value) => !value)}
+          onToggleHideSkipped={toggleHideSkipped}
           showNewOnly={showNewOnly}
-          onToggleShowNewOnly={() => setShowNewOnly((value) => !value)}
+          onToggleShowNewOnly={toggleShowNewOnly}
+          skippedOnly={skippedOnly}
+          onToggleSkippedOnly={toggleSkippedOnly}
+          longVideosOnly={longVideosOnly}
+          longVideoMinSeconds={longVideoMinSeconds}
+          onToggleLongVideosOnly={toggleLongVideosOnly}
+          onLongVideoMinSecondsChange={setLongVideoMinSeconds}
+          largeFilesOnly={largeFilesOnly}
+          largeFileMinMb={largeFileMinMb}
+          includeUnknownSize={includeUnknownSize}
+          onToggleLargeFilesOnly={toggleLargeFilesOnly}
+          onLargeFileMinMbChange={setLargeFileMinMb}
+          onToggleIncludeUnknownSize={toggleIncludeUnknownSize}
+          onClearFilters={clearReviewFilters}
           onPreviewItem={(item) =>
             onPreviewItem?.(item, {
               isSkipped: isItemSkipped(item, skipped),

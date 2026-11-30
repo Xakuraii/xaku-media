@@ -1,6 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
 import type { DiscoveredMediaItem } from "../../../../desktop/shared/types";
 import {
+  DEFAULT_LARGE_FILE_MB,
+  DEFAULT_LONG_VIDEO_SECONDS,
+  itemMatchesReviewFilter,
+  type ReviewFilterOptions,
+} from "./filterUtils";
+import {
   applyBatchSelectionReplace,
   applyToggleMediaSelection,
   applyTogglePostSelection,
@@ -26,6 +32,16 @@ export interface ScanSelectionControl {
   ) => void;
 }
 
+export interface ScanSelectionFilterState {
+  skippedOnly?: boolean;
+  longVideosOnly?: boolean;
+  longVideoMinSeconds?: number;
+  largeFilesOnly?: boolean;
+  largeFileMinMb?: number;
+  includeUnknownSize?: boolean;
+  preferredResolution?: string;
+}
+
 /** Selection persists independently from view mounting and filters. */
 export function useScanSelection(
   posts: PostWithScan[],
@@ -36,7 +52,8 @@ export function useScanSelection(
   showNewOnly: boolean = false,
   hideSkipped: boolean = false,
   focusedJobId: string | null = null,
-  externalControl?: ScanSelectionControl
+  externalControl?: ScanSelectionControl,
+  extraFilters?: ScanSelectionFilterState
 ) {
   const [localState, setLocalState] = useState<{
     selectedById: Record<string, string>;
@@ -90,18 +107,43 @@ export function useScanSelection(
     [anchorByScope, focusedJobId]
   );
 
+  const reviewOpts = useMemo<ReviewFilterOptions>(
+    () => ({
+      showNewOnly,
+      hideSkipped,
+      skippedOnly: extraFilters?.skippedOnly ?? false,
+      longVideosOnly: extraFilters?.longVideosOnly ?? false,
+      longVideoMinSeconds: extraFilters?.longVideoMinSeconds ?? DEFAULT_LONG_VIDEO_SECONDS,
+      largeFilesOnly: extraFilters?.largeFilesOnly ?? false,
+      largeFileMinMb: extraFilters?.largeFileMinMb ?? DEFAULT_LARGE_FILE_MB,
+      includeUnknownSize: extraFilters?.includeUnknownSize ?? false,
+      preferredResolution: extraFilters?.preferredResolution,
+      downloaded,
+      skipped,
+    }),
+    [
+      showNewOnly,
+      hideSkipped,
+      extraFilters?.skippedOnly,
+      extraFilters?.longVideosOnly,
+      extraFilters?.longVideoMinSeconds,
+      extraFilters?.largeFilesOnly,
+      extraFilters?.largeFileMinMb,
+      extraFilters?.includeUnknownSize,
+      extraFilters?.preferredResolution,
+      downloaded,
+      skipped,
+    ]
+  );
+
   const visibleEntries = useMemo(
     () =>
       visiblePosts.flatMap((post) =>
         visibleMedia(post, filter)
-          .filter(
-            (item) =>
-              (!showNewOnly || !isItemHandled(item, downloaded, skipped)) &&
-              (!hideSkipped || !isItemSkipped(item, skipped))
-          )
+          .filter((item) => itemMatchesReviewFilter(item, reviewOpts))
           .map((item) => ({ item, jobId: post._job_id }))
       ),
-    [visiblePosts, filter, downloaded, skipped, showNewOnly, hideSkipped]
+    [visiblePosts, filter, reviewOpts]
   );
 
   const visibleItems = useMemo(
@@ -145,11 +187,7 @@ export function useScanSelection(
   const togglePost = useCallback(
     (post: PostWithScan, mediaFilter: MediaFilter = "all") => {
       const ids = visibleMedia(post, mediaFilter)
-        .filter(
-          (item) =>
-            (!showNewOnly || !isItemHandled(item, downloaded, skipped)) &&
-            (!hideSkipped || !isItemSkipped(item, skipped))
-        )
+        .filter((item) => itemMatchesReviewFilter(item, reviewOpts))
         .map((item) => item.id);
       updateSelectionState((prev) =>
         applyTogglePostSelection({
@@ -161,12 +199,14 @@ export function useScanSelection(
         })
       );
     },
-    [downloaded, skipped, showNewOnly, hideSkipped, focusedJobId, updateSelectionState]
+    [reviewOpts, focusedJobId, updateSelectionState]
   );
+
+  const allowSkippedSelection = reviewOpts.skippedOnly;
 
   const selectAllVisible = useCallback(() => {
     const entries = visibleEntries
-      .filter((entry) => !isItemSkipped(entry.item, skipped))
+      .filter((entry) => allowSkippedSelection || !isItemSkipped(entry.item, skipped))
       .map((entry) => ({ id: entry.item.id, jobId: entry.jobId }));
     updateSelectionState((prev) =>
       applyBatchSelectionReplace({
@@ -176,7 +216,7 @@ export function useScanSelection(
         entries,
       })
     );
-  }, [visibleEntries, skipped, focusedJobId, updateSelectionState]);
+  }, [visibleEntries, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]);
 
   const selectOnlyNew = useCallback(() => {
     const entries = visibleEntries
@@ -208,7 +248,8 @@ export function useScanSelection(
       const entries = visibleEntries
         .filter(
           (entry) =>
-            entry.item.media_type === type && !isItemSkipped(entry.item, skipped)
+            entry.item.media_type === type &&
+            (allowSkippedSelection || !isItemSkipped(entry.item, skipped))
         )
         .map((entry) => ({ id: entry.item.id, jobId: entry.jobId }));
       updateSelectionState((prev) =>
@@ -220,7 +261,7 @@ export function useScanSelection(
         })
       );
     },
-    [visibleEntries, skipped, focusedJobId, updateSelectionState]
+    [visibleEntries, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]
   );
 
   const selectAlbums = useCallback(() => {
@@ -228,7 +269,11 @@ export function useScanSelection(
       .filter((post) => post.media_items.length > 1)
       .flatMap((post) =>
         visibleMedia(post, filter)
-          .filter((item) => !isItemSkipped(item, skipped))
+          .filter(
+            (item) =>
+              itemMatchesReviewFilter(item, reviewOpts) &&
+              (allowSkippedSelection || !isItemSkipped(item, skipped))
+          )
           .map((item) => ({ id: item.id, jobId: post._job_id }))
       );
     updateSelectionState((prev) =>
@@ -239,13 +284,14 @@ export function useScanSelection(
         entries,
       })
     );
-  }, [visiblePosts, filter, skipped, focusedJobId, updateSelectionState]);
+  }, [visiblePosts, filter, reviewOpts, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]);
 
   const invertSelection = useCallback(() => {
     const entries = visibleEntries
       .filter(
         (entry) =>
-          !selected.has(entry.item.id) && !isItemSkipped(entry.item, skipped)
+          !selected.has(entry.item.id) &&
+          (allowSkippedSelection || !isItemSkipped(entry.item, skipped))
       )
       .map((entry) => ({ id: entry.item.id, jobId: entry.jobId }));
     updateSelectionState((prev) =>
@@ -256,7 +302,7 @@ export function useScanSelection(
         entries,
       })
     );
-  }, [visibleEntries, selected, skipped, focusedJobId, updateSelectionState]);
+  }, [visibleEntries, selected, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]);
 
   const pruneJobSelection = useCallback(
     (deletedJobId: string) => {

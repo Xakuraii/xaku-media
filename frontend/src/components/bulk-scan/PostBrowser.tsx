@@ -13,8 +13,12 @@ import {
   Search,
   Square,
   Sparkles,
+  Clock,
+  HardDrive,
+  X,
 } from "lucide-react";
 import type { DiscoveredMediaItem } from "../../../../desktop/shared/types";
+import { itemMatchesReviewFilter } from "./filterUtils";
 import {
   isItemDownloaded,
   isItemHandled,
@@ -99,6 +103,19 @@ interface PostBrowserProps {
   onToggleHideSkipped: () => void;
   showNewOnly: boolean;
   onToggleShowNewOnly: () => void;
+  skippedOnly: boolean;
+  onToggleSkippedOnly: () => void;
+  longVideosOnly: boolean;
+  longVideoMinSeconds: number;
+  onToggleLongVideosOnly: () => void;
+  onLongVideoMinSecondsChange: (seconds: number) => void;
+  largeFilesOnly: boolean;
+  largeFileMinMb: number;
+  includeUnknownSize: boolean;
+  onToggleLargeFilesOnly: () => void;
+  onLargeFileMinMbChange: (mb: number) => void;
+  onToggleIncludeUnknownSize: () => void;
+  onClearFilters: () => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
 }
 
@@ -141,23 +158,93 @@ export function PostBrowser({
   onToggleHideSkipped,
   showNewOnly,
   onToggleShowNewOnly,
+  skippedOnly,
+  onToggleSkippedOnly,
+  longVideosOnly,
+  longVideoMinSeconds,
+  onToggleLongVideosOnly,
+  onLongVideoMinSecondsChange,
+  largeFilesOnly,
+  largeFileMinMb,
+  includeUnknownSize,
+  onToggleLargeFilesOnly,
+  onLargeFileMinMbChange,
+  onToggleIncludeUnknownSize,
+  onClearFilters,
   onPreviewItem,
 }: PostBrowserProps) {
   const baseItems = useMemo(
     () => filteredPosts.flatMap((post) => visibleMedia(post, filter)),
     [filteredPosts, filter]
   );
-  const itemMatchesView = (item: DiscoveredMediaItem) =>
-    (!showNewOnly || !isItemHandled(item, downloaded, skipped)) &&
-    (!hideSkipped || !isItemSkipped(item, skipped));
+  const reviewFilterOptions = useMemo(
+    () => ({
+      showNewOnly,
+      hideSkipped,
+      skippedOnly,
+      longVideosOnly,
+      longVideoMinSeconds,
+      largeFilesOnly,
+      largeFileMinMb,
+      includeUnknownSize,
+      preferredResolution,
+      downloaded,
+      skipped,
+    }),
+    [
+      showNewOnly,
+      hideSkipped,
+      skippedOnly,
+      longVideosOnly,
+      longVideoMinSeconds,
+      largeFilesOnly,
+      largeFileMinMb,
+      includeUnknownSize,
+      preferredResolution,
+      downloaded,
+      skipped,
+    ]
+  );
+  const itemMatchesView = useCallback(
+    (item: DiscoveredMediaItem) => itemMatchesReviewFilter(item, reviewFilterOptions),
+    [reviewFilterOptions]
+  );
 
   const visibleItems = useMemo(
     () => baseItems.filter(itemMatchesView),
-    [baseItems, showNewOnly, hideSkipped, downloaded, skipped]
+    [baseItems, itemMatchesView]
   );
   const skippedCount = useMemo(
     () => baseItems.filter((item) => isItemSkipped(item, skipped)).length,
     [baseItems, skipped]
+  );
+  const longVideoCount = useMemo(
+    () =>
+      baseItems.filter((item) =>
+        itemMatchesReviewFilter(item, {
+          ...reviewFilterOptions,
+          showNewOnly: false,
+          hideSkipped: false,
+          skippedOnly: false,
+          longVideosOnly: true,
+          largeFilesOnly: false,
+        })
+      ).length,
+    [baseItems, reviewFilterOptions]
+  );
+  const largeFileCount = useMemo(
+    () =>
+      baseItems.filter((item) =>
+        itemMatchesReviewFilter(item, {
+          ...reviewFilterOptions,
+          showNewOnly: false,
+          hideSkipped: false,
+          skippedOnly: false,
+          longVideosOnly: false,
+          largeFilesOnly: true,
+        })
+      ).length,
+    [baseItems, reviewFilterOptions]
   );
   const selectedSkippedCount = useMemo(
     () =>
@@ -171,13 +258,33 @@ export function PostBrowser({
     [baseItems, downloaded, skipped]
   );
 
+  const hasActiveReviewFilter =
+    filter !== "all" ||
+    search.trim().length > 0 ||
+    showNewOnly ||
+    hideSkipped ||
+    skippedOnly ||
+    longVideosOnly ||
+    largeFilesOnly;
+
   const [renderLimit, setRenderLimit] = useState(POST_PAGE_SIZE);
   const [videoLimit, setVideoLimit] = useState(VIDEO_PAGE_SIZE);
   const [expandedPostIds, setExpandedPostIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     setRenderLimit(POST_PAGE_SIZE);
     setVideoLimit(VIDEO_PAGE_SIZE);
-  }, [filter, search, focusedScanLabel, showNewOnly]);
+  }, [
+    filter,
+    search,
+    focusedScanLabel,
+    showNewOnly,
+    skippedOnly,
+    longVideosOnly,
+    longVideoMinSeconds,
+    largeFilesOnly,
+    largeFileMinMb,
+    includeUnknownSize,
+  ]);
 
   const toggleGroupExpanded = useCallback((postId: string) => {
     setExpandedPostIds((prev) => {
@@ -198,7 +305,7 @@ export function PostBrowser({
         .filter((item) => item.media_type === "video" && itemMatchesView(item))
         .map((item) => ({ item, post }))
     );
-  }, [filteredPosts, filter, hideSkipped, showNewOnly, downloaded, skipped]);
+  }, [filteredPosts, filter, itemMatchesView]);
   const videoEntries = useMemo(
     () => allVideoEntries.slice(0, videoLimit),
     [allVideoEntries, videoLimit]
@@ -216,7 +323,7 @@ export function PostBrowser({
         ),
       }))
       .filter((group) => group.items.length > 0);
-  }, [filteredPosts, filter, hideSkipped, showNewOnly, downloaded, skipped]);
+  }, [filteredPosts, filter, itemMatchesView]);
   const imageGroups = useMemo(
     () => allImageGroups.slice(0, renderLimit),
     [allImageGroups, renderLimit]
@@ -301,7 +408,25 @@ export function PostBrowser({
               className="w-44 rounded-full border border-hairline bg-page py-1 pl-7 pr-3 font-mono text-[11px] text-ink placeholder-faint focus:border-accent focus:outline-none"
             />
           </div>
-          {skippedCount > 0 && (
+          <button
+            type="button"
+            onClick={onToggleSkippedOnly}
+            aria-pressed={skippedOnly}
+            className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-mono transition-colors ${
+              skippedOnly
+                ? "border-amber-500/50 bg-amber-500/15 text-amber-700 font-semibold dark:text-amber-300"
+                : "border-hairline text-muted hover:bg-raised hover:text-ink"
+            }`}
+            title={
+              skippedOnly
+                ? "Showing only skipped items (click to show all)"
+                : "Show only skipped media items"
+            }
+          >
+            <EyeOff className="h-3 w-3" />
+            <span>Skipped only ({skippedCount})</span>
+          </button>
+          {skippedCount > 0 && !skippedOnly && (
             <button
               type="button"
               onClick={onToggleHideSkipped}
@@ -313,7 +438,93 @@ export function PostBrowser({
               title={hideSkipped ? "Show skipped items" : "Hide skipped items"}
             >
               <EyeOff className="h-3 w-3" />
-              <span>{hideSkipped ? `Hidden skipped (${skippedCount})` : `Skipped ${skippedCount}`}</span>
+              <span>{hideSkipped ? `Hidden skipped (${skippedCount})` : `Hide skipped`}</span>
+            </button>
+          )}
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onToggleLongVideosOnly}
+              aria-pressed={longVideosOnly}
+              className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-mono transition-colors ${
+                longVideosOnly
+                  ? "border-accent/50 bg-accent/15 text-accent font-semibold"
+                  : "border-hairline text-muted hover:bg-raised hover:text-ink"
+              }`}
+              title={`Show only videos at least ${Math.round(longVideoMinSeconds / 60)} min long`}
+            >
+              <Clock className="h-3 w-3" />
+              <span>Long videos ({longVideoCount})</span>
+            </button>
+            {longVideosOnly && (
+              <select
+                value={longVideoMinSeconds}
+                onChange={(e) => onLongVideoMinSecondsChange(Number(e.target.value))}
+                aria-label="Minimum video duration"
+                className="rounded-full border border-accent/40 bg-page px-2 py-1 font-mono text-[10px] text-ink focus:border-accent focus:outline-none"
+              >
+                <option value={60}>&ge; 1m</option>
+                <option value={120}>&ge; 2m</option>
+                <option value={300}>&ge; 5m</option>
+                <option value={600}>&ge; 10m</option>
+                <option value={1200}>&ge; 20m</option>
+              </select>
+            )}
+          </div>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onToggleLargeFilesOnly}
+              aria-pressed={largeFilesOnly}
+              className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-mono transition-colors ${
+                largeFilesOnly
+                  ? "border-accent/50 bg-accent/15 text-accent font-semibold"
+                  : "border-hairline text-muted hover:bg-raised hover:text-ink"
+              }`}
+              title={`Show only media at least ${largeFileMinMb} MB`}
+            >
+              <HardDrive className="h-3 w-3" />
+              <span>Large files ({largeFileCount})</span>
+            </button>
+            {largeFilesOnly && (
+              <>
+                <select
+                  value={largeFileMinMb}
+                  onChange={(e) => onLargeFileMinMbChange(Number(e.target.value))}
+                  aria-label="Minimum file size"
+                  className="rounded-full border border-accent/40 bg-page px-2 py-1 font-mono text-[10px] text-ink focus:border-accent focus:outline-none"
+                >
+                  <option value={10}>&ge; 10 MB</option>
+                  <option value={25}>&ge; 25 MB</option>
+                  <option value={50}>&ge; 50 MB</option>
+                  <option value={100}>&ge; 100 MB</option>
+                  <option value={250}>&ge; 250 MB</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={onToggleIncludeUnknownSize}
+                  aria-pressed={includeUnknownSize}
+                  className={`rounded-full border px-2.5 py-1 font-mono text-[10px] transition-colors ${
+                    includeUnknownSize
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-hairline text-muted hover:bg-raised hover:text-ink"
+                  }`}
+                  title="Include or exclude items whose file size is unknown"
+                >
+                  {includeUnknownSize ? "+ Unknown size" : "Exclude unknown size"}
+                </button>
+              </>
+            )}
+          </div>
+          {hasActiveReviewFilter && (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="inline-flex items-center gap-1 rounded-full border border-hairline bg-raised px-2.5 py-1 font-mono text-[10px] text-muted transition-colors hover:border-accent/40 hover:text-ink"
+              title="Reset all active Scan Media filters"
+            >
+              <X className="h-3 w-3" />
+              <span>Clear filters</span>
             </button>
           )}
           {focusedScanLabel && (
@@ -351,7 +562,8 @@ export function PostBrowser({
           <span className="text-accent font-semibold">{selected.size}</span> selected
           <span className="text-muted">
             {" "}
-            · {counts.posts} posts · {counts.media} media · {newCount} new
+            · {visibleItems.length} showing
+            {visibleItems.length !== counts.media ? ` of ${counts.media}` : ""} · {counts.posts} posts · {newCount} new
           </span>
           {runningCount > 0 && (
             <span className="ml-3 text-muted">
@@ -409,17 +621,21 @@ export function PostBrowser({
         <div className="rounded-xl border border-hairline bg-surface py-16 text-center">
           <Layers className="mx-auto h-8 w-8 stroke-1 text-muted" />
           <p className="mt-2 text-xs text-muted">
-            {showNewOnly
+            {skippedOnly
+              ? "No skipped items match your current filters."
+              : longVideosOnly || largeFilesOnly
+              ? "No discovered media match your duration/size review filters."
+              : showNewOnly
               ? "All items in this scan are already downloaded or skipped."
               : "No media match this view yet."}
           </p>
-          {showNewOnly && (
+          {hasActiveReviewFilter && (
             <button
               type="button"
-              onClick={onToggleShowNewOnly}
+              onClick={onClearFilters}
               className="mt-3 rounded-lg border border-hairline bg-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-accent/40 hover:text-accent"
             >
-              Show all items
+              Clear filters
             </button>
           )}
         </div>
@@ -942,8 +1158,17 @@ function MediaCard({
         </p>
         <div className="flex items-center justify-between font-mono text-[10px] text-muted">
           <span className="truncate pr-1">{caption || ""}</span>
-          <span className="shrink-0" title={chosenFormat ? "Size for selected quality setting" : undefined}>
-            {formatBytes(displaySize)}
+          <span
+            className="shrink-0"
+            title={
+              displaySize
+                ? chosenFormat
+                  ? "Size for selected quality setting"
+                  : undefined
+                : "File size metadata unavailable from source"
+            }
+          >
+            {displaySize ? formatBytes(displaySize) : "Size unknown"}
           </span>
         </div>
       </div>
