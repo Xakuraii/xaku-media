@@ -668,28 +668,37 @@ def _discover_manifest_dirs(
     base_dir: Path | str | None = None,
     max_depth: int = 5,
 ) -> list[Path]:
-    """Walk ``base_dir`` (bounded depth) and return dirs with ``xakumedia-library.json``."""
+    """Walk ``base_dir`` (bounded depth via os.scandir) for ``xakumedia-library.json``."""
     root = Path(base_dir) if base_dir else default_config.download_dir
     if not root.is_dir():
         return []
     discovered: list[Path] = []
     skip_dirs = {"node_modules", "__pycache__", ".git", ".venv", "venv"}
-    root_parts = len(root.parts)
-    try:
-        for cur, dirs, files in os.walk(root):
-            cur_path = Path(cur)
-            depth = len(cur_path.parts) - root_parts
-            if depth >= max_depth:
-                dirs[:] = []
-            else:
-                dirs[:] = sorted(
-                    d for d in dirs if not d.startswith(".") and d not in skip_dirs
-                )
-            if MANIFEST_FILENAME in files:
-                discovered.append(cur_path)
-    except OSError:
-        pass
-    return discovered
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        subdirs: list[Path] = []
+        has_manifest = False
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == MANIFEST_FILENAME and entry.is_file(follow_symlinks=False):
+                        has_manifest = True
+                    elif (
+                        depth < max_depth
+                        and not name.startswith(".")
+                        and name not in skip_dirs
+                        and entry.is_dir(follow_symlinks=False)
+                    ):
+                        subdirs.append(Path(entry.path))
+        except OSError:
+            continue
+        if has_manifest:
+            discovered.append(cur)
+        for sub in sorted(subdirs, key=lambda p: p.name.lower(), reverse=True):
+            stack.append((sub, depth + 1))
+    return sorted(discovered, key=lambda p: str(p).lower())
 
 
 class LibraryLookupContext:
@@ -1010,19 +1019,12 @@ def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
     total_size = 0
 
     if root.exists() and root.is_dir():
-        try:
-            manifest_files = sorted(
-                root.rglob(MANIFEST_FILENAME),
-                key=lambda p: str(p).lower(),
-            )
-        except OSError:
-            manifest_files = []
+        manifest_dirs = _discover_manifest_dirs(root)
 
         # platform_name -> {"path": Path, "users": {user_name -> {"path": Path, "folders": [...]}}}
         tree: dict[str, dict[str, Any]] = {}
 
-        for mf in manifest_files:
-            folder = mf.parent
+        for folder in manifest_dirs:
             try:
                 rel_parts = folder.relative_to(root).parts
             except ValueError:

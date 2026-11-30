@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LibraryStats,
   ScanJobSnapshot,
@@ -23,25 +23,40 @@ function tagPosts(posts: ScanPost[], jobId: string, scanId?: string | null): Pos
  */
 export function useScanJobs() {
   const [jobs, setJobs] = useState<Record<string, JobEntry>>({});
+  const [jobPostsMap, setJobPostsMap] = useState<Record<string, PostWithScan[]>>({});
   const [starting, setStarting] = useState<boolean>(false);
   const [stats, setStats] = useState<LibraryStats | null>(null);
+  const statsTimerRef = useRef<number | null>(null);
+  const statsInFlightRef = useRef<boolean>(false);
 
   const refreshStats = useCallback(async () => {
+    if (statsInFlightRef.current) return;
+    statsInFlightRef.current = true;
     try {
       const next = await window.api?.getLibraryStats?.();
       if (next) setStats(next);
     } catch {
       // ignore transient errors
+    } finally {
+      statsInFlightRef.current = false;
     }
   }, []);
 
+  const scheduleRefreshStats = useCallback(() => {
+    if (statsTimerRef.current !== null) {
+      window.clearTimeout(statsTimerRef.current);
+    }
+    statsTimerRef.current = window.setTimeout(() => {
+      statsTimerRef.current = null;
+      void refreshStats();
+    }, 450);
+  }, [refreshStats]);
+
   const mergeSnapshot = useCallback((snapshot: ScanJobSnapshot) => {
+    const incoming = tagPosts(snapshot.posts || [], snapshot.job_id, snapshot.scan_id);
     setJobs((prev) => {
       const existing = prev[snapshot.job_id];
-      const merged = dedupePosts([
-        ...(existing?.posts || []),
-        ...tagPosts(snapshot.posts || [], snapshot.job_id, snapshot.scan_id),
-      ]);
+      const merged = dedupePosts([...(existing?.posts || []), ...incoming]);
       return {
         ...prev,
         [snapshot.job_id]: {
@@ -50,6 +65,10 @@ export function useScanJobs() {
         },
       };
     });
+    setJobPostsMap((prev) => ({
+      ...prev,
+      [snapshot.job_id]: dedupePosts([...(prev[snapshot.job_id] || []), ...incoming]),
+    }));
   }, []);
 
   const upsertStarted = useCallback((data: ScanStartedPayload) => {
@@ -85,12 +104,16 @@ export function useScanJobs() {
 
     offs.push(
       api.onScanPost?.((data) => {
+        const post = tagPosts([data.post], data.job_id, data.scan_id)[0];
+        setJobPostsMap((prev) => {
+          const cur = prev[data.job_id];
+          if (!cur) return { ...prev, [data.job_id]: [post] };
+          if (cur.some((existing) => existing.id === post.id)) return prev;
+          return { ...prev, [data.job_id]: [...cur, post] };
+        });
         setJobs((prev) => {
           const entry = prev[data.job_id];
           if (!entry) return prev;
-          const post = tagPosts([data.post], data.job_id, data.scan_id)[0];
-          // Backend de-duplicates posts before emitting, so append directly:
-          // rebuilding the whole list per event is quadratic on large scans.
           const alreadyPresent = entry.posts.some((existing) => existing.id === post.id);
           return {
             ...prev,
@@ -163,26 +186,36 @@ export function useScanJobs() {
         void refreshStats();
       }) ?? (() => undefined)
     );
-    offs.push(api.onLibraryChanged?.(() => void refreshStats()) ?? (() => undefined));
-    offs.push(api.onDownloadCompleted?.(() => void refreshStats()) ?? (() => undefined));
+    offs.push(api.onLibraryChanged?.(() => scheduleRefreshStats()) ?? (() => undefined));
+    offs.push(api.onDownloadCompleted?.(() => scheduleRefreshStats()) ?? (() => undefined));
 
     void api
       .listScanJobs?.(20)
       .then((result) => {
         const restored: Record<string, JobEntry> = {};
+        const restoredPosts: Record<string, PostWithScan[]> = {};
         for (const snapshot of result.jobs || []) {
+          const tagged = tagPosts(snapshot.posts || [], snapshot.job_id, snapshot.scan_id);
           restored[snapshot.job_id] = {
             snapshot,
-            posts: tagPosts(snapshot.posts || [], snapshot.job_id, snapshot.scan_id),
+            posts: tagged,
           };
+          restoredPosts[snapshot.job_id] = tagged;
         }
         setJobs((prev) => ({ ...restored, ...prev }));
+        setJobPostsMap((prev) => ({ ...restoredPosts, ...prev }));
       })
       .catch(() => undefined);
 
     void refreshStats();
-    return () => offs.forEach((off) => off());
-  }, [refreshStats, upsertStarted]);
+    return () => {
+      if (statsTimerRef.current !== null) {
+        window.clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = null;
+      }
+      offs.forEach((off) => off());
+    };
+  }, [refreshStats, scheduleRefreshStats, upsertStarted]);
 
   const start = useCallback(
     async (urls: string[], options: ScanOptionsPayload): Promise<StartScanResult> => {
@@ -232,11 +265,17 @@ export function useScanJobs() {
       delete next[jobId];
       return next;
     });
+    setJobPostsMap((prev) => {
+      if (!prev[jobId]) return prev;
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
   }, []);
 
   const allPosts = useMemo(
-    () => dedupePosts(Object.values(jobs).flatMap((entry) => entry.posts as PostWithScan[])),
-    [jobs]
+    () => dedupePosts(Object.values(jobPostsMap).flatMap((posts) => posts)),
+    [jobPostsMap]
   );
 
   const activeJobs = useMemo(

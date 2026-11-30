@@ -261,7 +261,7 @@ function notifyLibraryChanged(): void {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("library:changed");
     }
-  }, 400);
+  }, 650);
 }
 
 function startLibraryWatcher(downloadDir: string | null | undefined): void {
@@ -298,8 +298,41 @@ function startLibraryWatcher(downloadDir: string | null | undefined): void {
   }
 }
 
-// Forward real-time Python notifications to the renderer window
+// Forward real-time Python notifications to the renderer window, coalescing rapid
+// per-task download progress ticks so batch transfers keep IPC responsive.
+const pendingProgressUpdates = new Map<string, { method: string; params: any }>();
+let progressFlushTimer: NodeJS.Timeout | null = null;
+
+function flushProgressUpdates(): void {
+  progressFlushTimer = null;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingProgressUpdates.clear();
+    return;
+  }
+  const entries = Array.from(pendingProgressUpdates.values());
+  pendingProgressUpdates.clear();
+  for (const entry of entries) {
+    mainWindow.webContents.send(entry.method, entry.params);
+  }
+}
+
 pythonBridge.onNotification((method, params) => {
+  if (method === "download:progress" || method === "download_progress") {
+    const taskId = typeof params?.task_id === "string" ? params.task_id : null;
+    const status = typeof params?.status === "string" ? params.status : "";
+    if (taskId && status === "downloading") {
+      pendingProgressUpdates.set(`${method}:${taskId}`, { method, params });
+      if (!progressFlushTimer) {
+        progressFlushTimer = setTimeout(flushProgressUpdates, 65);
+      }
+      return;
+    }
+    if (taskId) {
+      pendingProgressUpdates.delete(`download:progress:${taskId}`);
+      pendingProgressUpdates.delete(`download_progress:${taskId}`);
+    }
+  }
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(method, params);
   }
@@ -685,8 +718,13 @@ function registerIpcHandlers(): void {
 
     try {
       const normalized = path.normalize(trimmed);
-      if (fs.existsSync(normalized)) {
-        const stat = fs.statSync(normalized);
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fs.promises.stat(normalized);
+      } catch {
+        stat = null;
+      }
+      if (stat) {
         if (stat.isDirectory()) {
           await shell.openPath(normalized);
         } else {
@@ -696,8 +734,13 @@ function registerIpcHandlers(): void {
         }
       } else {
         const parentDir = path.dirname(normalized);
-        if (fs.existsSync(parentDir) && fs.statSync(parentDir).isDirectory()) {
-          await shell.openPath(parentDir);
+        try {
+          const parentStat = await fs.promises.stat(parentDir);
+          if (parentStat.isDirectory()) {
+            await shell.openPath(parentDir);
+          }
+        } catch {
+          // Parent directory missing
         }
       }
     } catch (err) {
@@ -1392,11 +1435,12 @@ app.whenReady().then(async () => {
         return new Response("Forbidden file extension: only media files can be streamed", { status: 403 });
       }
 
-      if (!fs.existsSync(normalized)) {
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(normalized);
+      } catch {
         return new Response("Not found", { status: 404 });
       }
-
-      const stat = fs.statSync(normalized);
       if (!stat.isFile()) {
         return new Response("Resource is not a file", { status: 400 });
       }

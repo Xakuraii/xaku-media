@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useMemo, useState, useRef } from "react";
 import {
   Search,
   FolderArchive,
@@ -154,6 +154,7 @@ export const App: React.FC = () => {
     rotation: 0,
   });
   const mediaPlayerRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const fetchTasksInFlightRef = useRef<boolean>(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
 
   // Metadata Export Modal State
@@ -635,7 +636,8 @@ export const App: React.FC = () => {
   };
 
   const fetchDownloadTasks = async () => {
-    if (!window.api?.getDownloadTasks) return;
+    if (!window.api?.getDownloadTasks || fetchTasksInFlightRef.current) return;
+    fetchTasksInFlightRef.current = true;
     setDownloadTasksLoading(true);
     try {
       const res = await window.api.getDownloadTasks();
@@ -643,6 +645,7 @@ export const App: React.FC = () => {
     } catch (err) {
       console.error("Failed to load download tasks:", err);
     } finally {
+      fetchTasksInFlightRef.current = false;
       setDownloadTasksLoading(false);
     }
   };
@@ -952,10 +955,23 @@ export const App: React.FC = () => {
   }, []);
 
   // Update active task count
-  useEffect(() => {
-    const active = downloadTasks.filter((t) => isTaskActive(t.status)).length;
-    setActiveTaskCount(active);
+  const queueFilterCounts = useMemo(() => {
+    let active = 0;
+    let paused = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const t of downloadTasks) {
+      if (isTaskActive(t.status)) active += 1;
+      else if (t.status === "paused") paused += 1;
+      else if (t.status === "completed") completed += 1;
+      else if (t.status === "failed" || t.status === "cancelled") failed += 1;
+    }
+    return { all: downloadTasks.length, active, paused, completed, failed };
   }, [downloadTasks]);
+
+  useEffect(() => {
+    setActiveTaskCount(queueFilterCounts.active);
+  }, [queueFilterCounts.active]);
 
   // Real-time JSON-RPC Progress & Completion Event Listeners
   useEffect(() => {
@@ -963,32 +979,31 @@ export const App: React.FC = () => {
 
     const unsubProgress = window.api.onDownloadProgress((payload: ProgressUpdatePayload) => {
       setDownloadTasks((prev) => {
-        const exists = prev.some((t) => t.id === payload.task_id);
-        if (!exists) {
-          fetchDownloadTasks();
+        const idx = prev.findIndex((t) => t.id === payload.task_id);
+        if (idx === -1) {
+          void fetchDownloadTasks();
           return prev;
         }
-        return prev.map((t) =>
-          t.id === payload.task_id
-            ? {
-                ...t,
-                status: payload.status,
-                bytes_downloaded: payload.bytes_downloaded,
-                total_bytes: payload.total_bytes ?? t.total_bytes,
-                progress_percent: payload.progress_percent,
-                speed_bytes_sec: payload.speed_bytes_sec,
-                avg_speed_bytes_sec: payload.avg_speed_bytes_sec ?? t.avg_speed_bytes_sec,
-                eta_seconds: payload.eta_seconds,
-                retry_count: payload.retry_count ?? t.retry_count,
-                current_operation:
-                  payload.current_operation ?? payload.detail_message ?? t.current_operation,
-                last_error: payload.last_error ?? t.last_error,
-                host: payload.host ?? t.host,
-                last_byte_at: payload.last_byte_at ?? t.last_byte_at,
-                state_entered_at: payload.state_entered_at ?? t.state_entered_at,
-              }
-            : t
-        );
+        const cur = prev[idx];
+        const next = prev.slice();
+        next[idx] = {
+          ...cur,
+          status: payload.status,
+          bytes_downloaded: payload.bytes_downloaded,
+          total_bytes: payload.total_bytes ?? cur.total_bytes,
+          progress_percent: payload.progress_percent,
+          speed_bytes_sec: payload.speed_bytes_sec,
+          avg_speed_bytes_sec: payload.avg_speed_bytes_sec ?? cur.avg_speed_bytes_sec,
+          eta_seconds: payload.eta_seconds,
+          retry_count: payload.retry_count ?? cur.retry_count,
+          current_operation:
+            payload.current_operation ?? payload.detail_message ?? cur.current_operation,
+          last_error: payload.last_error ?? cur.last_error,
+          host: payload.host ?? cur.host,
+          last_byte_at: payload.last_byte_at ?? cur.last_byte_at,
+          state_entered_at: payload.state_entered_at ?? cur.state_entered_at,
+        };
+        return next;
       });
     });
 
@@ -2308,29 +2323,11 @@ export const App: React.FC = () => {
               {/* Filter Pills */}
               <div className="flex items-center space-x-2 border-b border-hairline pb-3">
                 {[
-                  { id: "all", label: "All Tasks", count: downloadTasks.length },
-                  {
-                    id: "active",
-                    label: "Active",
-                    count: downloadTasks.filter((t) => isTaskActive(t.status)).length,
-                  },
-                  {
-                    id: "paused",
-                    label: "Paused",
-                    count: downloadTasks.filter((t) => t.status === "paused").length,
-                  },
-                  {
-                    id: "completed",
-                    label: "Completed",
-                    count: downloadTasks.filter((t) => t.status === "completed").length,
-                  },
-                  {
-                    id: "failed",
-                    label: "Failed / Cancelled",
-                    count: downloadTasks.filter(
-                      (t) => t.status === "failed" || t.status === "cancelled"
-                    ).length,
-                  },
+                  { id: "all", label: "All Tasks", count: queueFilterCounts.all },
+                  { id: "active", label: "Active", count: queueFilterCounts.active },
+                  { id: "paused", label: "Paused", count: queueFilterCounts.paused },
+                  { id: "completed", label: "Completed", count: queueFilterCounts.completed },
+                  { id: "failed", label: "Failed / Cancelled", count: queueFilterCounts.failed },
                 ].map((tab) => (
                   <button
                     key={tab.id}

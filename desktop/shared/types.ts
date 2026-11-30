@@ -470,6 +470,7 @@ export interface DownloadTaskRecord {
   progress_percent: number;
   speed_bytes_sec?: number;
   avg_speed_bytes_sec?: number;
+  eta_seconds?: number | null;
   error_message?: string | null;
   last_error?: string | null;
   current_operation?: string | null;
