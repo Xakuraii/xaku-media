@@ -29,6 +29,7 @@ class AppConfig(BaseModel):
     request_timeout_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
     stall_threshold_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
     max_download_speed_kbps: int = Field(default=0, ge=0)  # 0 = Unlimited
+    use_rust_worker: bool = False
 
     # Defaults for Media Pipelines
     default_video_resolution: VideoResolution = VideoResolution.RES_1080P

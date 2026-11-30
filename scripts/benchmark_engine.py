@@ -312,6 +312,7 @@ def run_download_scenario(
     servers: list[tuple[BenchThreadingHTTPServer, threading.Thread, str]],
     work_dir: Path,
     max_retries: int = 3,
+    use_rust: bool = False,
 ) -> dict[str, Any]:
     for srv, _, _ in servers:
         with srv.stats.lock:
@@ -333,7 +334,11 @@ def run_download_scenario(
 
     try:
         repo = MediaRepository(db_path)
-        manager = DownloadManager(max_concurrent=concurrency, repository=repo)
+        manager = DownloadManager(
+            max_concurrent=concurrency,
+            repository=repo,
+            use_rust_worker=use_rust,
+        )
 
         batch_items = []
         total_expected_bytes = 0
@@ -357,9 +362,7 @@ def run_download_scenario(
         rss_after = _get_rss_mb()
 
         try:
-            manager._executor.shutdown(wait=True)
-            if manager._stream_http_client:
-                manager._stream_http_client.close()
+            manager.shutdown(wait=True, timeout=5.0)
         except OSError:
             pass
 
@@ -647,18 +650,29 @@ def run_concurrent_scan_and_download(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument("--rust", action="store_true", help="Benchmark hybrid Rust transfer worker")
     args = parser.parse_args()
+    use_rust = bool(args.rust)
     tracemalloc.start()
 
     work_dir = Path(tempfile.mkdtemp(prefix="xakumedia_bench_"))
-    print(f"[bench] Working directory: {work_dir}")
-    results: dict[str, Any] = {"downloads": [], "scans": [], "resilience": []}
+    print(f"[bench] Working directory: {work_dir} (engine={'rust' if use_rust else 'python'})")
+    results: dict[str, Any] = {
+        "engine": "rust" if use_rust else "python",
+        "downloads": [],
+        "scans": [],
+        "resilience": [],
+    }
 
     # Disable real broadcasts to stdout during benchmark so stdout stays readable,
     # and allow loopback URLs for local HTTP benchmark servers.
     with (
         patch(
             "xakumedia.downloader.stream.validate_url_security",
+            side_effect=lambda u, *a, **kw: u,
+        ),
+        patch(
+            "xakumedia.downloader.rust_worker.validate_url_security",
             side_effect=lambda u, *a, **kw: u,
         ),
         patch(
@@ -679,6 +693,7 @@ def main() -> int:
                     4,
                     fast_servers,
                     work_dir,
+                    use_rust=use_rust,
                 )
             )
             results["downloads"].append(
@@ -688,6 +703,7 @@ def main() -> int:
                     4,
                     fast_servers,
                     work_dir,
+                    use_rust=use_rust,
                 )
             )
             results["downloads"].append(
@@ -697,6 +713,7 @@ def main() -> int:
                     4,
                     fast_servers,
                     work_dir,
+                    use_rust=use_rust,
                 )
             )
             results["downloads"].append(
@@ -706,6 +723,7 @@ def main() -> int:
                     4,
                     fast_servers,
                     work_dir,
+                    use_rust=use_rust,
                 )
             )
             results["downloads"].append(
@@ -715,6 +733,7 @@ def main() -> int:
                     4,
                     fast_servers,
                     work_dir,
+                    use_rust=use_rust,
                 )
             )
             mixed_specs = [
@@ -727,7 +746,7 @@ def main() -> int:
             ]
             results["downloads"].append(
                 run_download_scenario(
-                    "mixed_20_files", mixed_specs, 4, fast_servers, work_dir
+                    "mixed_20_files", mixed_specs, 4, fast_servers, work_dir, use_rust=use_rust
                 )
             )
             multi_host_specs = [
@@ -736,7 +755,12 @@ def main() -> int:
             ]
             results["downloads"].append(
                 run_download_scenario(
-                    "multi_host_4x10_256KB", multi_host_specs, 4, fast_servers, work_dir
+                    "multi_host_4x10_256KB",
+                    multi_host_specs,
+                    4,
+                    fast_servers,
+                    work_dir,
+                    use_rust=use_rust,
                 )
             )
         finally:
@@ -755,6 +779,7 @@ def main() -> int:
                         c,
                         lat_servers,
                         work_dir,
+                        use_rust=use_rust,
                     )
                 )
         finally:
@@ -772,6 +797,7 @@ def main() -> int:
                     drop_servers,
                     work_dir,
                     max_retries=3,
+                    use_rust=use_rust,
                 )
             )
         finally:
@@ -791,6 +817,7 @@ def main() -> int:
                     rl_servers,
                     work_dir,
                     max_retries=3,
+                    use_rust=use_rust,
                 )
             )
         finally:

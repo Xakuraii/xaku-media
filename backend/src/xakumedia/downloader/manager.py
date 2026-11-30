@@ -1,5 +1,6 @@
 """Background download queue and worker thread orchestration manager."""
 
+import os
 import random
 import threading
 import time
@@ -39,7 +40,10 @@ from ..utils.naming import (
 from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
 from .library import apply_renames, record_download
+from .rust_worker import RustTransferClient
 from .stream import download_stream
+
+_PYTHON_DOWNLOAD_STREAM = download_stream
 
 logger = get_logger("downloader.manager")
 
@@ -73,6 +77,7 @@ class DownloadManager:
         max_per_host: int | None = None,
         max_queue_size: int | None = None,
         stall_threshold_seconds: float | None = None,
+        use_rust_worker: bool | None = None,
     ) -> None:
         self.max_concurrent = max(
             1, min(16, max_concurrent or default_config.max_concurrent_downloads)
@@ -111,6 +116,22 @@ class DownloadManager:
         self._stream_http_client: httpx.Client | None = None
         self._stream_client_lock = threading.Lock()
         self._dns_cache = DnsCache(ttl_seconds=30.0)
+        self._use_rust_worker = bool(
+            use_rust_worker
+            if use_rust_worker is not None
+            else (
+                os.environ.get("XAKUMEDIA_USE_RUST_WORKER") == "1"
+                or default_config.use_rust_worker
+            )
+        )
+        self._rust_client: RustTransferClient | None = (
+            RustTransferClient(
+                max_concurrent=max(self.max_concurrent, 16),
+                max_per_host=max(self.max_per_host, 8),
+            )
+            if self._use_rust_worker
+            else None
+        )
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
@@ -149,6 +170,8 @@ class DownloadManager:
         """Update maximum concurrent active download workers (clamped between 1 and 16)."""
         clamped = max(1, min(16, concurrency))
         self.max_concurrent = clamped
+        if self._rust_client is not None:
+            self._rust_client.configure(max_concurrent=max(clamped, 16))
         self._schedule_next()
         logger.info(f"Concurrency set to {self.max_concurrent}")
         return self.max_concurrent
@@ -157,6 +180,8 @@ class DownloadManager:
         """Update maximum concurrent active downloads per host (clamped between 1 and 16)."""
         clamped = max(1, min(16, per_host))
         self.max_per_host = clamped
+        if self._rust_client is not None:
+            self._rust_client.configure(max_per_host=max(clamped, 8))
         self._schedule_next()
         logger.info(f"Per-host concurrency set to {self.max_per_host}")
         return self.max_per_host
@@ -720,6 +745,24 @@ class DownloadManager:
                 except Exception:
                     pass
                 self._stream_http_client = None
+
+        if self._rust_client is not None:
+            self._rust_client.shutdown()
+            self._rust_client = None
+
+    def _transfer_stream(self, **kwargs: Any) -> Path:
+        """Route direct HTTP transfer to Rust worker when enabled, falling back to Python."""
+        if (
+            self._rust_client is not None
+            and self._rust_client.is_available()
+            and download_stream is _PYTHON_DOWNLOAD_STREAM
+            and self.throttler.get_speed_limit() <= 0
+        ):
+            rust_kwargs = dict(kwargs)
+            rust_kwargs.pop("throttler", None)
+            rust_kwargs.pop("client", None)
+            return self._rust_client.download_stream(**rust_kwargs)
+        return download_stream(**kwargs)
 
     def get_tasks(
         self, status: TaskStatus | None = None, limit: int = 50
@@ -1324,7 +1367,7 @@ class DownloadManager:
                             )
                         )
 
-                    download_stream(
+                    self._transfer_stream(
                         url=url,
                         destination_path=video_part,
                         task_id=task.id,
@@ -1364,7 +1407,7 @@ class DownloadManager:
                             )
                         )
 
-                    download_stream(
+                    self._transfer_stream(
                         url=audio_format.url,
                         destination_path=audio_part,
                         task_id=task.id,
@@ -1436,7 +1479,7 @@ class DownloadManager:
                 ):
                     download_target = dest.with_suffix(f".{source_container}")
 
-                final = download_stream(
+                final = self._transfer_stream(
                     url=url,
                     destination_path=download_target,
                     task_id=task.id,
