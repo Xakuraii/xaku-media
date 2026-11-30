@@ -17,6 +17,10 @@ import type {
   ScanErrorInfo,
 } from "./types";
 import { isItemSkipped, itemKeys } from "./types";
+import {
+  createInitialScanWorkspaceState,
+  type PersistentScanWorkspaceState,
+} from "./selectionUtils";
 import { useScanJobs } from "./useScanJobs";
 import { useScanSelection } from "./useScanSelection";
 import {
@@ -37,6 +41,8 @@ export function BulkScanView({
   onDownloadStarted,
   onOpenSettings,
   onOpenExternal,
+  workspaceState,
+  onWorkspaceStateChange,
   onPreviewItem,
 }: BulkScanViewProps) {
   const {
@@ -52,11 +58,79 @@ export function BulkScanView({
     refreshStats,
   } = useScanJobs();
 
+  const [fallbackWorkspace, setFallbackWorkspace] = useState<PersistentScanWorkspaceState>(
+    createInitialScanWorkspaceState
+  );
+  const workspace = workspaceState ?? fallbackWorkspace;
+  const setWorkspace = onWorkspaceStateChange ?? setFallbackWorkspace;
+
+  const { filter, search, focusedJobId, hideSkipped, showNewOnly } = workspace;
+
+  const setFilter = useCallback(
+    (next: MediaFilter) => setWorkspace((prev) => ({ ...prev, filter: next })),
+    [setWorkspace]
+  );
+  const setSearch = useCallback(
+    (next: string) => setWorkspace((prev) => ({ ...prev, search: next })),
+    [setWorkspace]
+  );
+  const setFocusedJobId = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        focusedJobId: typeof next === "function" ? next(prev.focusedJobId) : next,
+      })),
+    [setWorkspace]
+  );
+  const setHideSkipped = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        hideSkipped: typeof next === "function" ? next(prev.hideSkipped) : next,
+      })),
+    [setWorkspace]
+  );
+  const setShowNewOnly = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        showNewOnly: typeof next === "function" ? next(prev.showNewOnly) : next,
+      })),
+    [setWorkspace]
+  );
+
+  const selectionControl = useMemo(
+    () => ({
+      selectedById: workspace.selectedById,
+      anchorByScope: workspace.anchorByScope,
+      onSelectionStateChange: (
+        updater: (prev: {
+          selectedById: Record<string, string>;
+          anchorByScope: Record<string, string | null>;
+        }) => {
+          selectedById: Record<string, string>;
+          anchorByScope: Record<string, string | null>;
+        }
+      ) => {
+        setWorkspace((prev) => {
+          const updated = updater({
+            selectedById: prev.selectedById,
+            anchorByScope: prev.anchorByScope,
+          });
+          return {
+            ...prev,
+            selectedById: updated.selectedById,
+            anchorByScope: updated.anchorByScope,
+          };
+        });
+      },
+    }),
+    [workspace.selectedById, workspace.anchorByScope, setWorkspace]
+  );
+
   const [input, setInput] = useState<string>("");
   const [error, setError] = useState<ScanErrorInfo | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [filter, setFilter] = useState<MediaFilter>("all");
-  const [search, setSearch] = useState<string>("");
   const [maxPosts, setMaxPosts] = useState<string>("");
   const [maxMedia, setMaxMedia] = useState<string>("");
   const [includeImages, setIncludeImages] = useState<boolean>(true);
@@ -64,7 +138,6 @@ export function BulkScanView({
   const [downloading, setDownloading] = useState<boolean>(false);
   const [showOptions, setShowOptions] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
-  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [downloaded, setDownloaded] = useState<Set<string>>(new Set());
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
   const [skipping, setSkipping] = useState<boolean>(false);
@@ -72,8 +145,6 @@ export function BulkScanView({
   const [savedLinks, setSavedLinks] = useState<Set<string>>(new Set());
   const [savedAvatars, setSavedAvatars] = useState<Map<string, string>>(new Map());
   const [preferredResolution, setPreferredResolution] = useState<string>("1080p");
-  const [hideSkipped, setHideSkipped] = useState<boolean>(false);
-  const [showNewOnly, setShowNewOnly] = useState<boolean>(false);
   const [refreshingStats, setRefreshingStats] = useState<boolean>(false);
   const [savingUrls, setSavingUrls] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -245,6 +316,7 @@ export function BulkScanView({
     clearSelection,
     selectByType,
     invertSelection,
+    pruneJobSelection,
   } = useScanSelection(
     allPosts,
     filteredPosts,
@@ -252,7 +324,9 @@ export function BulkScanView({
     downloaded,
     skipped,
     showNewOnly,
-    hideSkipped
+    hideSkipped,
+    focusedJobId,
+    selectionControl
   );
 
   const isUsableAvatarCandidate = (candidate?: string | null): candidate is string => {
@@ -478,6 +552,7 @@ export function BulkScanView({
         await window.api.clearScanHistory(scanId);
       }
       removeJob(jobId);
+      pruneJobSelection(jobId);
       if (focusedJobId === jobId) setFocusedJobId(null);
       refreshStats();
       setNotice("Scan removed from Scan Media (entry retained in Scan History).");

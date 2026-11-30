@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
   CheckSquare,
@@ -75,7 +75,10 @@ interface PostBrowserProps {
   preferredResolution?: string;
   onFilterChange: (filter: MediaFilter) => void;
   onSearchChange: (value: string) => void;
-  onToggleMedia: (itemId: string) => void;
+  onToggleMedia: (
+    itemId: string,
+    options?: { shiftKey?: boolean; visualOrderIds?: string[] }
+  ) => void;
   onTogglePost: (post: PostWithScan) => void;
   onSaveLink: (
     url: string,
@@ -170,10 +173,20 @@ export function PostBrowser({
 
   const [renderLimit, setRenderLimit] = useState(POST_PAGE_SIZE);
   const [videoLimit, setVideoLimit] = useState(VIDEO_PAGE_SIZE);
+  const [expandedPostIds, setExpandedPostIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     setRenderLimit(POST_PAGE_SIZE);
     setVideoLimit(VIDEO_PAGE_SIZE);
   }, [filter, search, focusedScanLabel, showNewOnly]);
+
+  const toggleGroupExpanded = useCallback((postId: string) => {
+    setExpandedPostIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(postId)) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+  }, []);
 
   // Every video in the current result set lives in one shared shelf. A profile
   // with 50 video posts should read as a video grid, not 50 separate one-card
@@ -209,6 +222,30 @@ export function PostBrowser({
     [allImageGroups, renderLimit]
   );
   const remainingCount = Math.max(0, allImageGroups.length - imageGroups.length);
+
+  // Visual left-to-right, top-to-bottom order of rendered media cards for Shift+Click ranges.
+  const visualOrderIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const entry of videoEntries) {
+      ids.push(entry.item.id);
+    }
+    for (const group of imageGroups) {
+      const shown = expandedPostIds.has(group.post.id)
+        ? group.items
+        : group.items.slice(0, GROUP_MEDIA_PAGE_SIZE);
+      for (const item of shown) {
+        ids.push(item.id);
+      }
+    }
+    return ids;
+  }, [videoEntries, imageGroups, expandedPostIds]);
+
+  const handleToggleMedia = useCallback(
+    (itemId: string, shiftKey = false) => {
+      onToggleMedia(itemId, { shiftKey, visualOrderIds });
+    },
+    [onToggleMedia, visualOrderIds]
+  );
 
   const hasResults = allVideoEntries.length > 0 || imageGroups.length > 0;
 
@@ -401,7 +438,7 @@ export function PostBrowser({
               savedAvatars={savedAvatars}
               preferredResolution={preferredResolution}
               downloading={downloading}
-              onToggleMedia={onToggleMedia}
+              onToggleMedia={handleToggleMedia}
               onSaveLink={onSaveLink}
               onSelectVideos={() => onSelectByType("video")}
               onPreviewItem={onPreviewItem}
@@ -414,6 +451,8 @@ export function PostBrowser({
               post={post}
               visibleItems={items}
               filter="image"
+              expanded={expandedPostIds.has(post.id)}
+              onToggleExpand={() => toggleGroupExpanded(post.id)}
               selected={selected}
               downloaded={downloaded}
               skipped={skipped}
@@ -421,7 +460,7 @@ export function PostBrowser({
               savedAvatars={savedAvatars}
               preferredResolution={preferredResolution}
               downloading={downloading}
-              onToggleMedia={onToggleMedia}
+              onToggleMedia={handleToggleMedia}
               onTogglePost={onTogglePost}
               onSaveLink={onSaveLink}
               onDownloadItems={onDownloadItems}
@@ -475,7 +514,7 @@ function VideoShelf({
   savedAvatars?: Map<string, string>;
   preferredResolution?: string;
   downloading: boolean;
-  onToggleMedia: (itemId: string) => void;
+  onToggleMedia: (itemId: string, shiftKey?: boolean) => void;
   onSaveLink: (
     url: string,
     title: string,
@@ -526,7 +565,7 @@ function VideoShelf({
               isSkipped={isItemSkipped(item, skipped)}
               chosenFormat={chosen}
               isLinkSaved={isAvatarMatch}
-              onToggle={() => onToggleMedia(item.id)}
+              onToggle={(shiftKey) => onToggleMedia(item.id, shiftKey)}
               onPreview={onPreviewItem ? () => onPreviewItem(item) : undefined}
               onSaveLink={() =>
                 source.url &&
@@ -564,6 +603,8 @@ function PostGroup({
   post,
   visibleItems,
   filter,
+  expanded,
+  onToggleExpand,
   selected,
   downloaded,
   skipped,
@@ -580,6 +621,8 @@ function PostGroup({
   post: PostWithScan;
   visibleItems?: DiscoveredMediaItem[];
   filter: MediaFilter;
+  expanded: boolean;
+  onToggleExpand: () => void;
   selected: Set<string>;
   downloaded: Set<string>;
   skipped: Set<string>;
@@ -587,7 +630,7 @@ function PostGroup({
   savedAvatars?: Map<string, string>;
   preferredResolution?: string;
   downloading: boolean;
-  onToggleMedia: (itemId: string) => void;
+  onToggleMedia: (itemId: string, shiftKey?: boolean) => void;
   onTogglePost: (post: PostWithScan) => void;
   onSaveLink: (
     url: string,
@@ -597,7 +640,6 @@ function PostGroup({
   onDownloadItems: (items: DiscoveredMediaItem[]) => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const items = useMemo(
     () => visibleItems ?? visibleMedia(post, filter),
     [visibleItems, post, filter]
@@ -708,7 +750,7 @@ function PostGroup({
               isSkipped={isItemSkipped(item, skipped)}
               chosenFormat={chosen}
               isLinkSaved={isAvatarMatch}
-              onToggle={() => onToggleMedia(item.id)}
+              onToggle={(shiftKey) => onToggleMedia(item.id, shiftKey)}
               onPreview={onPreviewItem ? () => onPreviewItem(item) : undefined}
               onSaveLink={() =>
                 itemSource.url &&
@@ -727,7 +769,7 @@ function PostGroup({
         <div className="border-t border-hairline px-3 py-2 text-center">
           <button
             type="button"
-            onClick={() => setExpanded(true)}
+            onClick={onToggleExpand}
             className="font-mono text-[10px] text-muted hover:text-accent"
           >
             Show {hiddenCount} more in this {label}
@@ -738,7 +780,7 @@ function PostGroup({
         <div className="border-t border-hairline px-3 py-2 text-center">
           <button
             type="button"
-            onClick={() => setExpanded(false)}
+            onClick={onToggleExpand}
             className="font-mono text-[10px] text-muted hover:text-accent"
           >
             Collapse to {GROUP_MEDIA_PAGE_SIZE}
@@ -780,7 +822,7 @@ function MediaCard({
   isSkipped: boolean;
   chosenFormat: ReturnType<typeof chooseFormat>;
   isLinkSaved?: boolean;
-  onToggle: () => void;
+  onToggle: (shiftKey?: boolean) => void;
   onPreview?: () => void;
   onSaveLink?: () => void;
 }) {
@@ -789,12 +831,23 @@ function MediaCard({
   const duration = formatDuration(item.duration_seconds);
   return (
     <div
-      className={`group overflow-hidden rounded-lg border bg-surface transition-colors ${
+      className={`group overflow-hidden rounded-lg border bg-surface transition-colors select-none ${
         isSelected ? "border-accent ring-1 ring-accent/40" : "border-hairline"
       }`}
     >
       <div
-        onClick={onPreview}
+        onMouseDown={(e) => {
+          if (e.shiftKey) e.preventDefault();
+        }}
+        onClick={(e) => {
+          if (e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            onToggle(true);
+            return;
+          }
+          onPreview?.();
+        }}
         className={`relative bg-raised ${variant === "video" ? "aspect-video" : "aspect-square"} ${
           onPreview ? "cursor-pointer" : ""
         }`}
@@ -831,13 +884,17 @@ function MediaCard({
         )}
         <button
           type="button"
+          onMouseDown={(e) => {
+            if (e.shiftKey) e.preventDefault();
+          }}
           onClick={(e) => {
             e.stopPropagation();
-            onToggle();
+            onToggle(e.shiftKey);
           }}
           className="absolute left-1.5 top-1.5 z-10 rounded bg-black/65 p-1 text-white/90 backdrop-blur transition-colors hover:bg-accent hover:text-on-accent"
           aria-label={isSelected ? "Deselect item" : "Select item"}
           aria-pressed={isSelected}
+          title="Click to select, Shift+Click for range selection"
         >
           {isSelected ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
         </button>

@@ -60,6 +60,10 @@ import { SettingsView } from "./components/SettingsView";
 import { SavedSourcesView } from "./components/SavedSourcesView";
 import { DownloadLibraryView } from "./components/DownloadLibraryView";
 import { BulkScanView } from "./components/bulk-scan/BulkScanView";
+import {
+  createInitialScanWorkspaceState,
+  type PersistentScanWorkspaceState,
+} from "./components/bulk-scan/selectionUtils";
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
 
@@ -95,6 +99,11 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>("scan");
   const [settingsSection, setSettingsSection] = useState<"cookies" | undefined>(undefined);
   const [scanPrefillUrl, setScanPrefillUrl] = useState<string>("");
+  const [scanWorkspaceState, setScanWorkspaceState] = useState<PersistentScanWorkspaceState>(
+    createInitialScanWorkspaceState
+  );
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const scanScrollTopRef = useRef<number>(0);
 
   const openExternal = (url: string) => {
     if (window.api?.openExternalUrl) {
@@ -106,6 +115,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeTab !== "settings") setSettingsSection(undefined);
+    if (activeTab === "scan") {
+      const targetTop = scanScrollTopRef.current;
+      requestAnimationFrame(() => {
+        if (mainScrollRef.current) {
+          mainScrollRef.current.scrollTop = targetTop;
+        }
+      });
+    }
   }, [activeTab]);
   const { preference: themePreference, resolved: resolvedTheme, setPreference: setThemePreference } =
     useDesktopTheme();
@@ -1301,7 +1318,15 @@ export const App: React.FC = () => {
         </header>
 
         {/* Main View Content */}
-        <div className="flex-1 overflow-y-auto px-8 py-7">
+        <div
+          ref={mainScrollRef}
+          onScroll={(e) => {
+            if (activeTab === "scan") {
+              scanScrollTopRef.current = e.currentTarget.scrollTop;
+            }
+          }}
+          className="flex-1 overflow-y-auto px-8 py-7"
+        >
           {activeTab === "scan" && (window.api?.startScan ? (
             <BulkScanView
               prefillUrl={scanPrefillUrl}
@@ -1312,6 +1337,8 @@ export const App: React.FC = () => {
                 setActiveTab("settings");
               }}
               onOpenExternal={openExternal}
+              workspaceState={scanWorkspaceState}
+              onWorkspaceStateChange={setScanWorkspaceState}
               onPreviewItem={(item, opts) => void handleOpenPreview(item, null, opts)}
             />
           ) : (
