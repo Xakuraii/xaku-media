@@ -37,7 +37,10 @@ _REGISTRY_LOCK = threading.Lock()
 _DIR_LOCKS: dict[str, threading.Lock] = {}
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
-_MANIFEST_CACHE_MAX_DIRS = 128
+_MANIFEST_CACHE_MAX_DIRS = 2048
+_PENDING_LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
+_PENDING_RECORDS: dict[Path, list[tuple[MediaItem, str, str | None]]] = {}
 
 
 def _dir_key(directory: Path | str) -> str:
@@ -205,7 +208,10 @@ def manifest_path(directory: Path | str) -> Path:
 
 def load_manifest(directory: Path | str) -> dict[str, Any]:
     """Read a folder manifest, returning an empty structure when absent/corrupt."""
-    path = manifest_path(directory)
+    dir_path = Path(directory)
+    if _PENDING_RECORDS:
+        flush_manifest_writes(dir_path)
+    path = manifest_path(dir_path)
     try:
         st = path.stat()
     except OSError:
@@ -228,8 +234,9 @@ def load_manifest(directory: Path | str) -> dict[str, Any]:
     data.setdefault("version", MANIFEST_VERSION)
     snapshot = {**data, "items": dict(data["items"])}
     with _MANIFEST_CACHE_LOCK:
-        if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
-            _MANIFEST_CACHE.clear()
+        while len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+            oldest = next(iter(_MANIFEST_CACHE))
+            _MANIFEST_CACHE.pop(oldest, None)
         _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
     return data
 
@@ -332,6 +339,102 @@ def record_download(item: MediaItem, file_path: Path | str) -> str:
     except Exception as exc:  # a manifest failure must never fail a download
         logger.warning(f"Could not record download in library manifest: {exc}")
     return identity
+
+
+def record_downloads_batch(
+    pairs: Iterable[tuple[MediaItem, Path | str]],
+) -> list[str]:
+    """Batch-record multiple completed downloads grouped by destination directory."""
+    by_directory: dict[Path, list[tuple[MediaItem, str]]] = {}
+    identities: list[str] = []
+    for item, file_path in pairs:
+        path = Path(file_path)
+        identities.append(media_identity(item))
+        by_directory.setdefault(path.parent, []).append((item, path.name))
+
+    if not by_directory:
+        return identities
+
+    from .._native import get_native_module
+
+    native = get_native_module()
+    if native is not None:
+        native_entries: list[tuple[str, str, str]] = []
+        for directory, entries in by_directory.items():
+            dir_str = str(directory)
+            for item, fname in entries:
+                identity = media_identity(item)
+                payload = _entry(item, "downloaded", fname)
+                native_entries.append(
+                    (dir_str, identity, json.dumps(payload, ensure_ascii=False))
+                )
+        try:
+            native.record_manifest_entries_batch(native_entries)
+            with _MANIFEST_CACHE_LOCK:
+                for directory in by_directory:
+                    _MANIFEST_CACHE.pop(str(manifest_path(directory).resolve()), None)
+            return identities
+        except Exception as exc:
+            logger.debug(f"Native batch manifest write fell back to Python: {exc}")
+
+    for directory, entries in by_directory.items():
+        try:
+            with _dir_lock(directory):
+                data = load_manifest(directory)
+                for item, fname in entries:
+                    identity = media_identity(item)
+                    previous = data["items"].get(identity)
+                    entry = _entry(item, "downloaded", fname)
+                    if isinstance(previous, dict) and previous.get("updated_at"):
+                        entry["first_seen_at"] = (
+                            previous.get("first_seen_at") or previous["updated_at"]
+                        )
+                    else:
+                        entry["first_seen_at"] = entry["updated_at"]
+                    data["items"][identity] = entry
+                _write_manifest(directory, data)
+        except Exception as exc:
+            logger.warning(f"Could not batch-record downloads in manifest: {exc}")
+    return identities
+
+
+def enqueue_record_download(item: MediaItem, file_path: Path | str) -> str:
+    """Queue a completed download for coalesced manifest flush."""
+    path = Path(file_path)
+    identity = media_identity(item)
+    with _PENDING_LOCK:
+        _PENDING_RECORDS.setdefault(path.parent, []).append(
+            (item, "downloaded", path.name)
+        )
+    return identity
+
+
+def flush_manifest_writes(directory: Path | str | None = None) -> int:
+    """Flush queued manifest updates immediately for one directory or all pending folders."""
+    with _FLUSH_LOCK:
+        with _PENDING_LOCK:
+            if not _PENDING_RECORDS:
+                return 0
+            if directory is not None:
+                target = Path(directory)
+                pending_items = _PENDING_RECORDS.pop(target, None)
+                if not pending_items:
+                    return 0
+                drained: dict[Path, list[tuple[MediaItem, str, str | None]]] = {
+                    target: pending_items
+                }
+            else:
+                drained = dict(_PENDING_RECORDS)
+                _PENDING_RECORDS.clear()
+
+        pairs: list[tuple[MediaItem, Path]] = []
+        for folder, entries in drained.items():
+            for item, status, fname in entries:
+                if status == "downloaded" and fname:
+                    pairs.append((item, folder / fname))
+        if pairs:
+            record_downloads_batch(pairs)
+        return len(pairs)
 
 
 def record_skipped(items: Iterable[MediaItem]) -> list[str]:
@@ -672,6 +775,14 @@ def _discover_manifest_dirs(
     root = Path(base_dir) if base_dir else default_config.download_dir
     if not root.is_dir():
         return []
+    from .._native import get_native_module
+
+    native = get_native_module()
+    if native is not None:
+        try:
+            return [Path(p) for p in native.discover_manifest_dirs(str(root), max_depth)]
+        except Exception as exc:
+            logger.debug(f"Native manifest discovery fell back to Python: {exc}")
     discovered: list[Path] = []
     skip_dirs = {"node_modules", "__pycache__", ".git", ".venv", "venv"}
     stack: list[tuple[Path, int]] = [(root, 0)]
@@ -1042,6 +1153,18 @@ def scan_download_library(
     recorded in each manifest. Unrelated folders without a manifest are ignored.
     """
     root = Path(base_dir) if base_dir else default_config.download_dir
+    if _PENDING_RECORDS:
+        flush_manifest_writes()
+    if root.exists() and root.is_dir():
+        from .._native import get_native_module
+
+        native = get_native_module()
+        if native is not None:
+            try:
+                raw_json = native.scan_download_library_json(str(root), include_items)
+                return json.loads(raw_json)
+            except Exception as exc:
+                logger.debug(f"Native library scan fell back to Python: {exc}")
     platforms: list[dict[str, Any]] = []
     total_users = 0
     total_downloaded = 0
@@ -1179,10 +1302,13 @@ __all__ = [
     "MANIFEST_FILENAME",
     "annotate_items",
     "apply_renames",
+    "enqueue_record_download",
+    "flush_manifest_writes",
     "load_manifest",
     "manifest_path",
     "media_identity",
     "record_download",
+    "record_downloads_batch",
     "record_skipped",
     "remove_file",
     "scan_download_library",

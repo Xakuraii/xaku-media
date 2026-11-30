@@ -39,11 +39,16 @@ from ..utils.naming import (
 )
 from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
-from .library import apply_renames, record_download
-from .rust_worker import RustTransferClient
+from .library import apply_renames, enqueue_record_download, flush_manifest_writes, record_download
+from .rust_worker import (
+    NativeRustTransferClient,
+    RustTransferClient,
+    create_rust_transfer_client,
+)
 from .stream import download_stream
 
 _PYTHON_DOWNLOAD_STREAM = download_stream
+_ORIGINAL_RECORD_DOWNLOAD = record_download
 
 logger = get_logger("downloader.manager")
 
@@ -116,16 +121,18 @@ class DownloadManager:
         self._stream_http_client: httpx.Client | None = None
         self._stream_client_lock = threading.Lock()
         self._dns_cache = DnsCache(ttl_seconds=30.0)
+        env_rust = os.environ.get("XAKUMEDIA_USE_RUST_WORKER")
         self._use_rust_worker = bool(
             use_rust_worker
             if use_rust_worker is not None
             else (
-                os.environ.get("XAKUMEDIA_USE_RUST_WORKER") == "1"
-                or default_config.use_rust_worker
+                False
+                if env_rust == "0"
+                else (env_rust == "1" or default_config.use_rust_worker)
             )
         )
-        self._rust_client: RustTransferClient | None = (
-            RustTransferClient(
+        self._rust_client: NativeRustTransferClient | RustTransferClient | None = (
+            create_rust_transfer_client(
                 max_concurrent=max(self.max_concurrent, 16),
                 max_per_host=max(self.max_per_host, 8),
             )
@@ -749,6 +756,7 @@ class DownloadManager:
         if self._rust_client is not None:
             self._rust_client.shutdown()
             self._rust_client = None
+        flush_manifest_writes()
 
     def _transfer_stream(self, **kwargs: Any) -> Path:
         """Route direct HTTP transfer to Rust worker when enabled, falling back to Python."""
@@ -1655,7 +1663,14 @@ class DownloadManager:
 
             task.mark_completed(final_path)
             self.repository.save_download_task(task)
-            record_download(media_item, final_path)
+            if record_download is not _ORIGINAL_RECORD_DOWNLOAD:
+                record_download(media_item, final_path)
+            else:
+                enqueue_record_download(media_item, final_path)
+                with self._lock:
+                    should_flush = not self._pending_queue and len(self._active_tasks) <= 1
+                if should_flush:
+                    flush_manifest_writes()
             logger.info(f"Task {task.id} completed successfully: {final_path}")
             _broadcast("completed", {"task": task.model_dump(mode="json")})
 
@@ -1698,6 +1713,9 @@ class DownloadManager:
                         self._active_by_host.pop(host, None)
                     else:
                         self._active_by_host[host] = remaining
+                drained_idle = not self._active_tasks and not self._pending_queue
+            if drained_idle:
+                flush_manifest_writes()
             self._schedule_next()
 
 

@@ -68,6 +68,30 @@ def parse_dash_mpd(xml_string: str) -> tuple[list[MediaFormatInfo], float | None
     """Parse a Facebook/Instagram DASH MPD manifest into video and audio formats."""
     if not xml_string or "<MPD" not in xml_string:
         return [], None
+    from .._native import get_native_module
+
+    native = get_native_module()
+    if native is not None:
+        raw_formats, duration_seconds = native.parse_dash_mpd(xml_string)
+        return (
+            [
+                MediaFormatInfo(
+                    format_id=item["format_id"],
+                    container=item["container"],
+                    resolution=item["resolution"],
+                    video_codec=item["video_codec"],
+                    audio_codec=item["audio_codec"],
+                    width=item["width"],
+                    height=item["height"],
+                    is_direct_stream=True,
+                    url=item["url"],
+                    requires_merge=item["requires_merge"],
+                    format_note=item["format_note"],
+                )
+                for item in raw_formats
+            ],
+            duration_seconds,
+        )
     try:
         root = ET.fromstring(xml_string)
     except ET.ParseError:
