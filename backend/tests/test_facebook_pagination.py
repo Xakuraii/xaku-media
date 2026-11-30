@@ -631,3 +631,93 @@ def test_photos_fallback_runs_gallerydl_when_graphql_stops_early() -> None:
 
     assert [p.provider_post_id for p in posts] == ["gdl_1"]
     assert any("stopped early" in w.lower() for w in warnings)
+
+
+def test_guest_lsd_pagination_and_session_expiry_warning() -> None:
+    """Public GraphQL works with LSD when DTSG is empty, and expired c_user warns."""
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/guestuser"
+    guest_html = (
+        '<html><title>Guest User | Facebook</title>'
+        '"DTSGInitialData",[],{"token":""},'
+        '"LSD",[],{"token":"lsd_only_tok"},'
+        + json.dumps(
+            {
+                "id": "col_photos",
+                "pageItems": {
+                    "edges": [],
+                    "page_info": {"has_next_page": True, "end_cursor": "cur_g2"},
+                },
+            }
+        )[1:-1]
+        + "</html>"
+    )
+
+    def gql(call: dict[str, Any]) -> FakeResponse:
+        if call["friendly_name"] == PHOTOS_PAGINATION_QUERY_NAME:
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "pageItems": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "id": "g_p1",
+                                                "url": "https://www.facebook.com/photo/?fbid=g_p1",
+                                                "image": {
+                                                    "uri": "https://cdn.example.com/g_p1.jpg",
+                                                    "width": 800,
+                                                    "height": 600,
+                                                },
+                                            }
+                                        }
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        return FakeResponse("", status_code=400)
+
+    extractor = FakeExtractor({f"{profile_base}/photos_by": FakeResponse(guest_html)}, gql)
+    warnings: list[str] = []
+    state = _DiscoveryState(options=ScanOptions())
+    posts = list(
+        provider._iter_paginated_photo_collections(
+            profile_base,
+            include_photos_tab=True,
+            include_albums_tab=False,
+            cancel_event=threading.Event(),
+            warn=warnings.append,
+            on_page=None,
+            state=state,
+            seen_photo_keys=set(),
+            extractor=extractor,
+        )
+    )
+    assert [p.provider_post_id for p in posts] == ["g_p1"]
+    assert warnings == []
+
+    # Session expiry detection when c_user vanishes during warm request
+    class CookieObj:
+        def __init__(self, name: str, value: str) -> None:
+            self.name = name
+            self.value = value
+
+    class ExpiringExtractor:
+        def __init__(self) -> None:
+            self.cookies = [CookieObj("c_user", "12345"), CookieObj("xs", "abc")]
+
+        def request(self, _url: str, fatal: bool = False) -> FakeResponse:
+            _ = fatal
+            self.cookies = []
+            return FakeResponse("", status_code=200)
+
+    exp_ext = ExpiringExtractor()
+    with patch.object(provider, "_prepare_extractor", return_value=exp_ext):
+        warmed = provider._warm_facebook_session(profile_base)
+    assert getattr(warmed, "_xaku_session_expired", False) is True

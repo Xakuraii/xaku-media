@@ -824,10 +824,20 @@ class FacebookProvider(GalleryDlProvider):
 
     def _warm_facebook_session(self, profile_base: str):
         extractor = self._prepare_extractor(f"{profile_base}/photos")
+        had_c_user = any(
+            getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
+            for c in (getattr(extractor, "cookies", None) or ())
+        )
         try:
             extractor.request(f"{profile_base}/photos_by", fatal=False)
         except Exception:
             pass
+        has_c_user = any(
+            getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
+            for c in (getattr(extractor, "cookies", None) or ())
+        )
+        if had_c_user and not has_c_user:
+            setattr(extractor, "_xaku_session_expired", True)
         return extractor
 
     def _build_video_post_from_formats(
@@ -1297,12 +1307,14 @@ class FacebookProvider(GalleryDlProvider):
         if not has_next:
             return
 
-        if not (dtsg and lsd and node_id):
+        if not (lsd and node_id):
             warn(
                 f"Facebook {label} has additional older pages, but session tokens "
                 "were missing; import updated Facebook cookies if older media is missing."
             )
             return
+
+        dtsg_token = dtsg or ""
 
         candidate_queries = (query_name, *fallback_query_names)
         query_idx = 0
@@ -1323,7 +1335,7 @@ class FacebookProvider(GalleryDlProvider):
 
             payload = self._graphql_post(
                 extractor,
-                fb_dtsg=dtsg,
+                fb_dtsg=dtsg_token,
                 lsd=lsd,
                 friendly_name=current_query,
                 doc_id=doc_id,
@@ -2247,24 +2259,142 @@ class FacebookProvider(GalleryDlProvider):
             return
 
         seen_story_photo_ids: set[str] = set()
-        for idx, bucket_id in enumerate(bucket_ids, 1):
-            if cancel_event.is_set() or state.limit_reached():
-                return
-            if on_page is not None:
-                on_page(idx, len(bucket_ids))
-                state.page_reported = True
-            yield from self._iter_story_bucket_posts(
-                bucket_id,
-                extractor,
-                source_url=profile_base,
-                fallback_author=author_fallback,
-                options=options,
-                cancel_event=cancel_event,
-                warn=warn,
-                state=state,
-                seen_video_ids=seen_video_ids,
-                seen_story_photo_ids=seen_story_photo_ids,
+        use_parallel = (
+            len(bucket_ids) >= 2
+            and getattr(extractor, "session", None) is not None
+            and getattr(extractor, "cookies", None) is not None
+        )
+        if not use_parallel:
+            for idx, bucket_id in enumerate(bucket_ids, 1):
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                if on_page is not None:
+                    on_page(idx, len(bucket_ids))
+                    state.page_reported = True
+                yield from self._iter_story_bucket_posts(
+                    bucket_id,
+                    extractor,
+                    source_url=profile_base,
+                    fallback_author=author_fallback,
+                    options=options,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    state=state,
+                    seen_video_ids=seen_video_ids,
+                    seen_story_photo_ids=seen_story_photo_ids,
+                )
+            return
+
+        import requests as _requests
+
+        thread_local = threading.local()
+        base_cookies = getattr(extractor, "cookies", None)
+        base_headers = dict(getattr(getattr(extractor, "session", None), "headers", {}) or {})
+
+        class _WorkerExtractor:
+            def __init__(self) -> None:
+                self.cookies = base_cookies
+
+            def _session(self) -> _requests.Session:
+                sess = getattr(thread_local, "session", None)
+                if sess is None:
+                    sess = _requests.Session()
+                    if base_headers:
+                        sess.headers.update(base_headers)
+                    if base_cookies is not None:
+                        sess.cookies.update(base_cookies)
+                    thread_local.session = sess
+                return sess
+
+            def request(
+                self,
+                url: str,
+                *,
+                method: str = "GET",
+                headers: dict[str, str] | None = None,
+                data: dict[str, Any] | None = None,
+                fatal: bool = False,
+            ) -> Any:
+                _ = fatal
+                return self._session().request(
+                    method,
+                    url,
+                    headers=headers,
+                    data=data,
+                    timeout=15.0,
+                )
+
+        worker_extractor = _WorkerExtractor()
+
+        def _fetch_bucket(bid: str) -> tuple[list[Post], list[str]]:
+            local_warns: list[str] = []
+            local_state = _DiscoveryState(options=options)
+            local_vids: set[str] = set()
+            local_pids: set[str] = set()
+            if cancel_event.is_set():
+                return [], local_warns
+            collected = list(
+                self._iter_story_bucket_posts(
+                    bid,
+                    worker_extractor,
+                    source_url=profile_base,
+                    fallback_author=author_fallback,
+                    options=options,
+                    cancel_event=cancel_event,
+                    warn=local_warns.append,
+                    state=local_state,
+                    seen_video_ids=local_vids,
+                    seen_story_photo_ids=local_pids,
+                )
             )
+            return collected, local_warns
+
+        batch_size = 4
+        with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
+            for batch_start in range(0, len(bucket_ids), batch_size):
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                batch = bucket_ids[batch_start : batch_start + batch_size]
+                futures = [pool.submit(_fetch_bucket, bid) for bid in batch]
+                for offset, fut in enumerate(futures, 1):
+                    idx = batch_start + offset
+                    if cancel_event.is_set() or state.limit_reached():
+                        return
+                    if on_page is not None:
+                        on_page(idx, len(bucket_ids))
+                        state.page_reported = True
+                    try:
+                        bucket_posts, bucket_warns = fut.result()
+                    except Exception as exc:
+                        warn(f"Facebook highlight bucket fetch failed: {exc}")
+                        continue
+                    for w_msg in bucket_warns:
+                        warn(w_msg)
+                    for post in bucket_posts:
+                        if cancel_event.is_set() or state.limit_reached():
+                            return
+                        deduped_items = []
+                        for item in post.media_items:
+                            raw_id = str(item.provider_media_id or "")
+                            if item.media_type == MediaType.VIDEO:
+                                if raw_id and raw_id in seen_video_ids:
+                                    continue
+                                if raw_id:
+                                    seen_video_ids.add(raw_id)
+                            else:
+                                if raw_id and raw_id in seen_story_photo_ids:
+                                    continue
+                                if raw_id:
+                                    seen_story_photo_ids.add(raw_id)
+                            deduped_items.append(item)
+                        if not deduped_items:
+                            continue
+                        if len(deduped_items) != len(post.media_items):
+                            post.media_items = deduped_items
+                            post.post_type = Post.infer_type(deduped_items)
+                        state.posts_emitted += 1
+                        state.media_count += len(post.media_items)
+                        yield post
 
     def _dedupe_photo_post(
         self,
@@ -2664,6 +2794,12 @@ class FacebookProvider(GalleryDlProvider):
 
         if target.scope in ("reels", "videos", "profile") and target.profile_base:
             extractor = self._warm_facebook_session(target.profile_base)
+            if getattr(extractor, "_xaku_session_expired", False):
+                warn(
+                    "Imported Facebook session cookies expired or were logged out by Facebook; "
+                    "re-import fresh cookies in Settings → Cookies & Sessions to restore full "
+                    "Reels, Videos, and Story Highlights."
+                )
 
             if options.include_videos:
                 if target.scope in ("reels", "profile"):
