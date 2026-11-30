@@ -366,6 +366,9 @@ class ScanManager:
                 )
 
         try:
+            from ..downloader.library import LibraryLookupContext, annotate_items
+
+            library_ctx = LibraryLookupContext()
             emit_progress(force=True)
             for post in provider.iter_posts(
                 job.url,
@@ -397,9 +400,7 @@ class ScanManager:
                 for item in new_items:
                     seen_media.add(item.id)
 
-                from ..downloader.library import annotate_items
-
-                annotate_items(new_items)
+                annotate_items(new_items, context=library_ctx)
                 post.media_items = new_items
                 job.posts.append(post)
                 job.progress.posts_discovered += 1

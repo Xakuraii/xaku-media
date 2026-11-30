@@ -664,23 +664,60 @@ def _sibling_kind_indexes(
     return results
 
 
-def _discover_manifest_dirs(base_dir: Path | str | None = None) -> list[Path]:
-    """Walk ``base_dir`` and return every directory containing ``xakumedia-library.json``."""
+def _discover_manifest_dirs(
+    base_dir: Path | str | None = None,
+    max_depth: int = 5,
+) -> list[Path]:
+    """Walk ``base_dir`` (bounded depth) and return dirs with ``xakumedia-library.json``."""
     root = Path(base_dir) if base_dir else default_config.download_dir
     if not root.is_dir():
         return []
     discovered: list[Path] = []
-    skip_dirs = {"node_modules", "__pycache__"}
+    skip_dirs = {"node_modules", "__pycache__", ".git", ".venv", "venv"}
+    root_parts = len(root.parts)
     try:
         for cur, dirs, files in os.walk(root):
-            dirs[:] = sorted(
-                d for d in dirs if not d.startswith(".") and d not in skip_dirs
-            )
+            cur_path = Path(cur)
+            depth = len(cur_path.parts) - root_parts
+            if depth >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = sorted(
+                    d for d in dirs if not d.startswith(".") and d not in skip_dirs
+                )
             if MANIFEST_FILENAME in files:
-                discovered.append(Path(cur))
+                discovered.append(cur_path)
     except OSError:
         pass
     return discovered
+
+
+class LibraryLookupContext:
+    """Per-scan manifest cache avoiding repeated os.walk/JSON scans across posts."""
+
+    def __init__(self, base_dir: Path | str | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir else None
+        self.index_cache: dict[Path, _ManifestIndex] = {}
+        self.folder_sigs: dict[Path, tuple[int, int] | None] = {}
+        self.sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]] = {}
+        self.root_dirs_cache: list[Path] | None = None
+
+    def get_index(self, directory: Path) -> _ManifestIndex:
+        path = manifest_path(directory)
+        try:
+            st = path.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+
+        cached = self.index_cache.get(directory)
+        if cached is not None and self.folder_sigs.get(directory) == sig:
+            return cached
+
+        idx = _ManifestIndex(load_manifest(directory))
+        self.index_cache[directory] = idx
+        self.folder_sigs[directory] = sig
+        return idx
 
 
 def _lookup_manifest_entry(
@@ -688,15 +725,19 @@ def _lookup_manifest_entry(
     index_cache: dict[Path, _ManifestIndex],
     sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]],
     root_dirs_cache: list[Path] | None,
+    context: LibraryLookupContext | None = None,
 ) -> tuple[dict[str, Any] | None, list[Path]]:
     """Find a matching manifest entry across primary, sibling, and any child folders."""
     from .layout import destination_directory
 
     directory = _resolve_existing_manifest_dir(destination_directory(item))
-    index = index_cache.get(directory)
-    if index is None:
-        index = _ManifestIndex(load_manifest(directory))
-        index_cache[directory] = index
+    if context is not None:
+        index = context.get_index(directory)
+    else:
+        index = index_cache.get(directory)
+        if index is None:
+            index = _ManifestIndex(load_manifest(directory))
+            index_cache[directory] = index
 
     matched_key = index.match_key(item, require_global=False)
     if matched_key:
@@ -709,12 +750,14 @@ def _lookup_manifest_entry(
             return sib_index.items.get(sib_key), root_dirs_cache
 
     if root_dirs_cache is None:
-        root_dirs_cache = _discover_manifest_dirs(default_config.download_dir)
+        root_dirs_cache = _discover_manifest_dirs(
+            context.base_dir if context is not None else default_config.download_dir
+        )
 
     for folder in root_dirs_cache:
         if folder in checked:
             continue
-        f_index = index_cache.get(folder)
+        f_index = context.get_index(folder) if context is not None else index_cache.get(folder)
         if f_index is None:
             f_index = _ManifestIndex(load_manifest(folder))
             index_cache[folder] = f_index
@@ -727,15 +770,16 @@ def _lookup_manifest_entry(
     return None, root_dirs_cache
 
 
-def annotate_items(items: Iterable[MediaItem]) -> None:
+def annotate_items(
+    items: Iterable[MediaItem],
+    context: LibraryLookupContext | None = None,
+) -> None:
     """Attach ``downloaded``/``skipped`` status from folder and moved child-folder manifests."""
-    index_cache: dict[Path, _ManifestIndex] = {}
-    sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]] = {}
-    root_dirs_cache: list[Path] | None = None
+    ctx = context or LibraryLookupContext()
     for item in items:
         try:
-            matched_entry, root_dirs_cache = _lookup_manifest_entry(
-                item, index_cache, sibling_cache, root_dirs_cache
+            matched_entry, ctx.root_dirs_cache = _lookup_manifest_entry(
+                item, ctx.index_cache, ctx.sibling_cache, ctx.root_dirs_cache, context=ctx
             )
             if isinstance(matched_entry, dict):
                 status = matched_entry.get("status")

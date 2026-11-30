@@ -3,6 +3,7 @@
 import html
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from urllib.parse import urljoin, urlsplit
 
@@ -427,21 +428,56 @@ def incremental_rescan_source(
 def rescan_all_sources(
     repository: MediaRepository | None = None,
     tag: str | None = None,
+    max_workers: int = 3,
 ) -> RescanAllSummary:
-    """Perform incremental rescan across all saved sources."""
+    """Perform bounded parallel incremental rescans while serializing same-host requests."""
     repo = repository or default_repository
     sources = repo.list_saved_sources(tag=tag)
 
     summary = RescanAllSummary(sources_checked=len(sources))
+    if not sources:
+        return summary
 
-    for src in sources:
+    if len(sources) == 1 or max_workers <= 1:
+        for src in sources:
+            try:
+                res = incremental_rescan_source(src, repository=repo)
+                summary.results.append(res)
+                summary.total_items_found += res.total_found
+                summary.total_new_items += res.new_item_count
+            except Exception as exc:
+                logger.error(f"Error rescanning source {src.id} ({src.url}): {exc}")
+                summary.errors[src.id] = str(exc)
+        return summary
+
+    host_locks: dict[str, threading.Lock] = {}
+    host_locks_guard = threading.Lock()
+
+    def _run_source(src: SavedSource):
         try:
-            res = incremental_rescan_source(src, repository=repo)
-            summary.results.append(res)
-            summary.total_items_found += res.total_found
-            summary.total_new_items += res.new_item_count
-        except Exception as exc:
-            logger.error(f"Error rescanning source {src.id} ({src.url}): {exc}")
-            summary.errors[src.id] = str(exc)
+            host = (urlsplit(src.url).hostname or "").lower() or "default"
+        except ValueError:
+            host = "default"
+        with host_locks_guard:
+            lock = host_locks.setdefault(host, threading.Lock())
+        with lock:
+            return incremental_rescan_source(src, repository=repo)
 
+    worker_count = max(1, min(max_workers, len(sources)))
+    results_by_index: dict[int, IncrementalScanResult] = {}
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="xaku-rescan") as pool:
+        future_map = {pool.submit(_run_source, src): (idx, src) for idx, src in enumerate(sources)}
+        for future in as_completed(future_map):
+            idx, src = future_map[future]
+            try:
+                res = future.result()
+                results_by_index[idx] = res
+                summary.total_items_found += res.total_found
+                summary.total_new_items += res.new_item_count
+            except Exception as exc:
+                logger.error(f"Error rescanning source {src.id} ({src.url}): {exc}")
+                summary.errors[src.id] = str(exc)
+
+    for idx in sorted(results_by_index):
+        summary.results.append(results_by_index[idx])
     return summary
