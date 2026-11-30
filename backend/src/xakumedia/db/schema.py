@@ -7,7 +7,7 @@ from ..exceptions.base import DatabaseError
 
 logger = get_logger("db.schema")
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 MIGRATION_V1 = """
 -- Schema version tracking
@@ -282,6 +282,18 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.execute("INSERT INTO schema_version (version) VALUES (5)")
             conn.commit()
             logger.info("Database migration V5 applied successfully.")
+
+        if current_v < 6:
+            logger.info("Applying database migration V6...")
+            _add_column_if_missing(
+                conn,
+                "scan_history",
+                "hidden_from_scan_media",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+            conn.commit()
+            logger.info("Database migration V6 applied successfully.")
 
         # Self-healing column checks for pre-existing local databases
         cursor = conn.cursor()

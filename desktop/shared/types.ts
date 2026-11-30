@@ -680,6 +680,14 @@ export interface DesktopApi {
   clearScanHistory: (scanId?: string) => Promise<ClearScanHistoryResult>;
 
   /**
+   * Delete a scan from the Scan Media workspace and purge its scan-result rows while keeping its history entry.
+   */
+  deleteScan?: (params: {
+    job_id?: string | null;
+    scan_id?: string | null;
+  }) => Promise<{ deleted: boolean; job_id?: string | null; scan_id?: string | null }>;
+
+  /**
    * Start a bulk discovery scan job. Returns immediately; results stream in
    * through the scan:* event subscriptions below.
    */

@@ -498,6 +498,7 @@ class MediaRepository:
                     s.pages_fetched,
                     s.stop_reason,
                     s.completed_at,
+                    COALESCE(s.hidden_from_scan_media, 0) AS hidden_from_scan_media,
                     (
                         SELECT m.thumbnail_url
                         FROM scan_history_items shi
@@ -552,24 +553,59 @@ class MediaRepository:
         finally:
             conn.close()
 
+    def _cleanup_orphaned_scan_records(self, conn: sqlite3.Connection) -> None:
+        """Delete orphaned posts and unsaved media rows not kept by downloads or remaining scans."""
+        conn.execute(
+            """
+            DELETE FROM posts
+            WHERE id NOT IN (SELECT DISTINCT post_id FROM scan_history_posts)
+              AND id NOT IN (
+                  SELECT DISTINCT post_id FROM media_items
+                  WHERE post_id IS NOT NULL
+                    AND (
+                        is_saved = 1
+                        OR id IN (SELECT media_id FROM download_tasks)
+                        OR id IN (SELECT media_id FROM scan_history_items)
+                    )
+              )
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM media_items
+            WHERE is_saved = 0
+              AND id NOT IN (SELECT media_id FROM scan_history_items)
+              AND id NOT IN (SELECT media_id FROM download_tasks)
+              AND (post_id IS NULL OR post_id NOT IN (SELECT post_id FROM scan_history_posts))
+            """
+        )
+
+    def delete_workspace_scan(self, scan_id: str) -> bool:
+        """Remove scan results from Scan Media while retaining the Scan History row."""
+        with get_db_session(self.db_path) as conn:
+            conn.execute("DELETE FROM scan_history_posts WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM scan_history_items WHERE scan_id = ?", (scan_id,))
+            self._cleanup_orphaned_scan_records(conn)
+            cursor = conn.execute(
+                "UPDATE scan_history SET hidden_from_scan_media = 1 WHERE id = ?",
+                (scan_id,),
+            )
+            return cursor.rowcount > 0
+
     def clear_scan_history(self, scan_id: str | None = None) -> int:
         """Delete specific scan history record or clear all non-saved scan records."""
         with get_db_session(self.db_path) as conn:
             if scan_id:
+                conn.execute("DELETE FROM scan_history_posts WHERE scan_id = ?", (scan_id,))
+                conn.execute("DELETE FROM scan_history_items WHERE scan_id = ?", (scan_id,))
                 cursor = conn.execute("DELETE FROM scan_history WHERE id = ?", (scan_id,))
                 deleted = cursor.rowcount
             else:
+                conn.execute("DELETE FROM scan_history_posts")
+                conn.execute("DELETE FROM scan_history_items")
                 cursor = conn.execute("DELETE FROM scan_history")
                 deleted = cursor.rowcount
-                # Clean up orphaned unsaved media items
-                conn.execute(
-                    """
-                    DELETE FROM media_items
-                    WHERE is_saved = 0
-                      AND id NOT IN (SELECT media_id FROM scan_history_items)
-                      AND id NOT IN (SELECT media_id FROM download_tasks)
-                    """
-                )
+            self._cleanup_orphaned_scan_records(conn)
         return deleted
 
     def _resolve_canonical_media_ids(

@@ -469,15 +469,18 @@ export function BulkScanView({
   };
 
   const deleteScan = async (job: JobEntry) => {
-    const scanId = job.snapshot.scan_id;
+    const scanId = job.snapshot.scan_id ?? null;
+    const jobId = job.snapshot.job_id;
     try {
-      if (scanId && window.api?.clearScanHistory) {
+      if (window.api?.deleteScan) {
+        await window.api.deleteScan({ job_id: jobId, scan_id: scanId });
+      } else if (scanId && window.api?.clearScanHistory) {
         await window.api.clearScanHistory(scanId);
       }
-      removeJob(job.snapshot.job_id);
-      if (focusedJobId === job.snapshot.job_id) setFocusedJobId(null);
+      removeJob(jobId);
+      if (focusedJobId === jobId) setFocusedJobId(null);
       refreshStats();
-      setNotice("Scan deleted.");
+      setNotice("Scan removed from Scan Media (entry retained in Scan History).");
     } catch (err) {
       setError(explainStartFailure(err));
     }

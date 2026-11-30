@@ -450,6 +450,16 @@ function registerIpcHandlers(): void {
     return pythonBridge.sendRequest("clear_scan_history", { scan_id: scanId });
   });
 
+  ipcMain.handle(
+    "python:deleteScan",
+    async (_event, params: { job_id?: string | null; scan_id?: string | null }) => {
+      return pythonBridge.sendRequest("delete_scan", {
+        job_id: params.job_id ?? null,
+        scan_id: params.scan_id ?? null,
+      });
+    }
+  );
+
   // Bulk discovery scan jobs. Starting a job returns immediately; posts and
   // progress arrive as scan:* notifications forwarded by the bridge.
   ipcMain.handle(

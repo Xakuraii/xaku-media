@@ -250,6 +250,67 @@ class ScanManager:
             jobs = [self._jobs[jid] for jid in ids if jid in self._jobs]
         return [job.snapshot() for job in jobs]
 
+    def delete_job(
+        self,
+        job_id: str | None = None,
+        scan_id: str | None = None,
+        repository: Any = None,
+    ) -> dict[str, Any]:
+        """Remove a scan job from Scan Media workspace and purge its scan results."""
+        removed_ids: list[str] = []
+        resolved_scan_id = scan_id
+        with self._lock:
+            targets: list[ScanJob] = []
+            if job_id and job_id in self._jobs:
+                targets.append(self._jobs[job_id])
+            if scan_id:
+                for candidate in self._jobs.values():
+                    if candidate.scan_id == scan_id and candidate not in targets:
+                        targets.append(candidate)
+            for job in targets:
+                if job.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
+                    job.cancel_event.set()
+                    job.stop_reason = "deleted"
+                if resolved_scan_id is None and job.scan_id:
+                    resolved_scan_id = job.scan_id
+                self._jobs.pop(job.job_id, None)
+                if job.job_id in self._order:
+                    self._order.remove(job.job_id)
+                removed_ids.append(job.job_id)
+
+        repo = repository or self.repository
+        repo_deleted = False
+        if resolved_scan_id:
+            repo_deleted = repo.delete_workspace_scan(resolved_scan_id)
+
+        return {
+            "deleted": bool(removed_ids or repo_deleted),
+            "job_id": job_id,
+            "scan_id": resolved_scan_id,
+            "removed_job_ids": removed_ids,
+        }
+
+    def drop_jobs_for_scan_id(self, scan_id: str | None = None) -> int:
+        """Evict in-memory job snapshots matching ``scan_id`` (or all finished when None)."""
+        removed = 0
+        with self._lock:
+            if scan_id:
+                targets = [j.job_id for j in self._jobs.values() if j.scan_id == scan_id]
+            else:
+                targets = [
+                    j.job_id
+                    for j in self._jobs.values()
+                    if j.status not in (ScanStatus.QUEUED, ScanStatus.RUNNING)
+                ]
+            for jid in targets:
+                job = self._jobs.pop(jid, None)
+                if job and job.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
+                    job.cancel_event.set()
+                if jid in self._order:
+                    self._order.remove(jid)
+                removed += 1
+        return removed
+
     # ------------------------------------------------------------------ worker
     def _run(self, job: ScanJob, provider: Any, options: ScanOptions) -> None:
         sem = self._host_semaphore(job.url)

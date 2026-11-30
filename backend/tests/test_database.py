@@ -32,7 +32,7 @@ def test_schema_initialization(temp_db: Path) -> None:
     conn = get_db_connection(temp_db)
     try:
         init_schema(conn)
-        assert get_current_version(conn) == 5
+        assert get_current_version(conn) == 6
 
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -344,3 +344,72 @@ def test_save_scan_posts_reuses_existing_provider_identity(repo: MediaRepository
     assert len(posts) == 1
     assert posts[0].id == first.id
     assert len(posts[0].media_items) == 2
+
+
+def test_delete_workspace_scan_purges_results_retains_history_and_preserves_downloads(
+    repo: MediaRepository,
+    tmp_path: Path,
+) -> None:
+    from xakumedia.models.queue import DownloadTask, TaskStatus
+    from xakumedia.models.source import SavedSource
+    from xakumedia.scanning.manager import ScanJob, ScanManager
+
+    classified = ClassifiedUrl(
+        raw_url="https://example.com/creator",
+        normalized_url="https://example.com/creator",
+        category=UrlCategory.CHANNEL,
+    )
+    scan_id = repo.create_scan(classified, provider="test")
+    post_dl = _make_post("p-dl", "pid-dl", ["https://cdn.example.com/keep.jpg"], "dl")
+    post_unused = _make_post("p-un", "pid-un", ["https://cdn.example.com/drop.jpg"], "un")
+    repo.save_scan_posts(scan_id, [(post_dl, 0), (post_unused, 1)])
+    repo.finalize_scan(scan_id, "completed", posts_count=2, images_count=2)
+
+    downloaded_file = tmp_path / "kept.jpg"
+    downloaded_file.write_bytes(b"real-media-bytes")
+    task = DownloadTask(
+        id="task-keep-1",
+        media_item=post_dl.media_items[0],
+        status=TaskStatus.COMPLETED,
+        destination_path=str(downloaded_file),
+    )
+    repo.save_download_task(task)
+    repo.save_source(
+        SavedSource(
+            id="src-keep-1",
+            url="https://example.com/creator",
+            title="Creator",
+            platform="Example",
+        )
+    )
+
+    mgr = ScanManager(repository=repo)
+    job = ScanJob(job_id="job-del-1", url=classified.raw_url, scan_id=scan_id, provider="test")
+    with mgr._lock:
+        mgr._jobs[job.job_id] = job
+        mgr._order.append(job.job_id)
+
+    try:
+        # Delete from Scan Media workspace: job removed, scan results purged,
+        # Scan History entry retained until cleared in Scan History.
+        res = mgr.delete_job(job_id="job-del-1", scan_id=scan_id)
+        assert res["deleted"] is True
+        assert mgr.list_jobs(20) == []
+        assert repo.get_scan_posts(scan_id) == []
+        history_rows = repo.get_scan_history()
+        assert len(history_rows) == 1
+        assert history_rows[0]["id"] == scan_id
+        assert history_rows[0]["hidden_from_scan_media"] == 1
+
+        # Downloaded media files, download task rows, and saved sources stay intact
+        assert downloaded_file.is_file()
+        assert repo.get_download_task("task-keep-1") is not None
+        assert repo.get_source("src-keep-1") is not None
+
+        # Clearing from Scan History permanently deletes the history row
+        assert repo.clear_scan_history(scan_id) == 1
+        assert repo.get_scan_history() == []
+        assert downloaded_file.is_file()
+        assert repo.get_download_task("task-keep-1") is not None
+    finally:
+        mgr.shutdown(wait=True)

@@ -238,9 +238,25 @@ class RpcDispatcher:
         def clear_scan_history_handler(params: dict[str, Any]) -> dict[str, Any]:
             scan_id = params.get("scan_id")
             from ..db import default_repository
+            from ..scanning import default_scan_manager
 
-            deleted = default_repository.clear_scan_history(scan_id)
+            repo = self.repository or default_repository
+            deleted = repo.clear_scan_history(scan_id)
+            default_scan_manager.drop_jobs_for_scan_id(scan_id)
             return {"deleted_count": deleted}
+
+        def delete_scan_handler(params: dict[str, Any]) -> dict[str, Any]:
+            job_id = params.get("job_id")
+            scan_id = params.get("scan_id")
+            if not job_id and not scan_id:
+                raise TypeError("Parameter 'job_id' or 'scan_id' is required.")
+            from ..scanning import default_scan_manager
+
+            return default_scan_manager.delete_job(
+                job_id=str(job_id) if job_id else None,
+                scan_id=str(scan_id) if scan_id else None,
+                repository=self.repository,
+            )
 
         def start_scan_handler(params: dict[str, Any]) -> dict[str, Any]:
             url = params.get("url")
@@ -1023,6 +1039,7 @@ class RpcDispatcher:
         self.register("get_scan_history", get_scan_history_handler)
         self.register("get_scan_items", get_scan_items_handler)
         self.register("clear_scan_history", clear_scan_history_handler)
+        self.register("delete_scan", delete_scan_handler)
         self.register("start_scan", start_scan_handler)
         self.register("cancel_scan", cancel_scan_handler)
         self.register("get_scan_status", get_scan_status_handler)

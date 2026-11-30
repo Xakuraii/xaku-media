@@ -99,6 +99,12 @@ const api: DesktopApi = {
   clearScanHistory: async (scanId?: string): Promise<ClearScanHistoryResult> => {
     return ipcRenderer.invoke("python:clearScanHistory", scanId);
   },
+  deleteScan: async (params: {
+    job_id?: string | null;
+    scan_id?: string | null;
+  }): Promise<{ deleted: boolean; job_id?: string | null; scan_id?: string | null }> => {
+    return ipcRenderer.invoke("python:deleteScan", params);
+  },
   startScan: async (url: string, options?: ScanOptionsPayload): Promise<ScanJobSnapshot> => {
     return ipcRenderer.invoke("python:startScan", url, options);
   },
