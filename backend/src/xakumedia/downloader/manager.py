@@ -1250,7 +1250,7 @@ class DownloadManager:
                     ScanOptions(
                         include_images=True,
                         include_videos=True,
-                        max_posts=25,
+                        max_posts=100,
                     ),
                     threading.Event(),
                 )

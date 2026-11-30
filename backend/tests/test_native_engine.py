@@ -421,3 +421,43 @@ def test_thread_local_sqlite_pool_reuse_and_isolation(tmp_path: Path) -> None:
         assert tables == []
 
     close_cached_connections()
+
+
+def test_native_transfer_active_stream_exceeding_request_timeout(tmp_path: Path) -> None:
+    """Active streaming transfers longer than timeout_seconds must not abort mid-stream."""
+
+    class TrickleHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "50")
+            self.end_headers()
+            for _ in range(5):
+                time.sleep(0.55)
+                self.wfile.write(b"0123456789")
+                self.wfile.flush()
+
+        def log_message(self, *args) -> None:
+            return
+
+    srv, base_url = _start_server(TrickleHandler)
+    client = NativeRustTransferClient(max_concurrent=2, max_per_host=2)
+    dl_root = tmp_path / "dl"
+    dl_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with patch(
+            "xakumedia.downloader.rust_worker.validate_url_security",
+            side_effect=lambda u, *a, **kw: u,
+        ):
+            out = client.download_stream(
+                url=f"{base_url}/trickle.bin",
+                destination_path=dl_root / "trickle.bin",
+                task_id="nat-trickle-timeout",
+                timeout_seconds=1.5,
+                allowed_root=dl_root,
+            )
+        assert out.read_bytes() == b"0123456789" * 5
+    finally:
+        client.shutdown()
+        srv.shutdown()
