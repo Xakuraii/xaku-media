@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
-**Last Updated:** November 28, 2026
-**Active Milestone:** Release v1.5.0 — Facebook Featured Story Highlights, Portable JSON Rescan Matching & Show New Only Filter
-**Overall Status:** Completed for v1.5.0 - Facebook Featured Story Highlights & 24h Story discovery with horizontal carousel pagination, portable `xakumedia-library.json` rescan matching across rotated CDN URLs/legacy provider IDs/moved child folders/new PCs, Scan Media "New only" filter toggle, Instagram music-backed Story & Highlight video preservation, unit/desktop checks, and Windows installers verified; gallery-dl platforms remain subject to site/auth coverage
+**Last Updated:** November 30, 2026
+**Active Milestone:** Performance Engineering — Milestone 0 (Audit & Baseline) Completed; Next: Milestone 1 (Scheduler Optimization)
+**Overall Status:** Milestone 0 Audit & Baseline complete (`docs/PERFORMANCE_AUDIT.md`, `scripts/benchmark_engine.py`); v1.5.0 features & tests intact (`261 passed`, `ruff` clean, `tsc --noEmit` clean)
 
 ---
 
@@ -309,6 +309,7 @@ The system relies on a secure 3-tier desktop architecture:
     - Extended `FacebookProvider` (`providers/platforms/facebook.py`) to send Comet v15 request flags (`__comet_req="15"`, `__a="1"`, `av`/`__user`), parse `/stories/<bucket_id>` and `/stories/highlights/<bucket_id>` URLs, paginate `ProfileCometTilesFeedPaginationQuery` (`28137111635965845`, `renderLocation=None`) to reach the `FEATURED_HIGHLIGHTS` tile section, paginate horizontal `ProfileCometFeaturedHighlightsViewPaginationQuery` (`28107877335503332`) carousels beyond the first 3 highlight buckets, exclude `cover_card` media IDs and unrelated navigation-tray buckets, and extract all Highlight and 24h Story videos/photos (`Xakuraii` verified live: 7 highlight collections / 66 items; `lynaa.887999` verified live: 14 items).
     - Updated `InstagramProvider` (`providers/platforms/instagram.py`) `_is_static_music_photo` and `_extract_instagram_video_formats` (`is_story=True` / `product_type == "story"`) so music-backed Story and Highlight videos with `frameRate="16384/16384"` are preserved as videos with audio instead of being downgraded to still images (`may._.27th` verified live: all 9 videos + 9 images discovered).
   - **Version 1.5.0 Release Packaging (`package.json`, `pyproject.toml`, `downloadConfig.ts`, `dist-package/`):** Upgraded app/backend/frontend/landing/test versions cleanly to `1.5.0` (`v1.5.0`), updated `ReleaseChangelogSection.tsx` highlights, reinstalled editable backend (`xakumedia-1.5.0`), verified `ruff check`, `tsc --noEmit`, and `261` pytest cases, and built Windows installers (`dist-package/XakuMedia-Setup-1.5.0.exe`, 171 MB / `179,690,580` bytes; `dist-package/XakuMedia-Portable-1.5.0.exe`, 151 MB / `158,798,832` bytes; `dist-package/win-unpacked/XakuMedia.exe`).
+  - **Performance Engineering Milestone 0 — Audit & Baseline (`docs/PERFORMANCE_AUDIT.md`, `scripts/benchmark_engine.py`):** Audited full scan, download, SQLite, Electron IPC, and React render paths; identified 7 major bottlenecks (single-threaded stdio RPC loop, per-file SQLite/cookie/DNS/`fsync` overhead in `download_stream`, SQLite `BEGIN IMMEDIATE` contention on reads + 1s progress ticks, unbounded FIFO scheduler with no per-host limits, partial-file unlinking & un-retried HTTP 429s + missing stall states, repeated per-post `os.walk` in `annotate_items`, and IPC/stats fan-out in Electron/React). Recorded deterministic local HTTP baseline benchmarks (`100_files_256KB`: 4.16s / 6.01 MB/s; `single_host_40x256KB_20ms` flatlines at ~6.1 MB/s for c=4..16; `scan_200_posts_400_items_20_manifests`: 9.20s; `rate_limited_429`: 100% failure).
 
 ---
 
