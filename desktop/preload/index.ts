@@ -37,6 +37,8 @@ import type {
   RescanAllSummary,
   ResumeAllDownloadsResult,
   ResumeDownloadResult,
+  RetryAllDownloadsResult,
+  RetryDownloadResult,
   SavedMediaResult,
   SavedSourceRecord,
   ScanFinishedEventPayload,
@@ -288,6 +290,14 @@ const api: DesktopApi = {
   },
   resumeAllDownloads: async (): Promise<ResumeAllDownloadsResult> => {
     return ipcRenderer.invoke("python:resumeAllDownloads");
+  },
+  retryDownload: async (taskId: string): Promise<RetryDownloadResult> => {
+    return ipcRenderer.invoke("python:retryDownload", taskId);
+  },
+  retryAllDownloads: async (
+    includeCancelled: boolean = false
+  ): Promise<RetryAllDownloadsResult> => {
+    return ipcRenderer.invoke("python:retryAllDownloads", includeCancelled);
   },
   cancelAllDownloads: async (): Promise<CancelAllDownloadsResult> => {
     return ipcRenderer.invoke("python:cancelAllDownloads");

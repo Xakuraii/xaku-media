@@ -508,6 +508,24 @@ class RpcDispatcher:
             count = default_download_manager.resume_all()
             return {"resumed_count": count}
 
+        def retry_download_handler(params: dict[str, Any]) -> dict[str, Any]:
+            task_id = params.get("task_id")
+            if not task_id or not isinstance(task_id, str):
+                raise TypeError("Parameter 'task_id' is required and must be a string.")
+
+            from ..downloader import default_download_manager
+
+            retried = default_download_manager.retry_download(task_id)
+            return {"task_id": task_id, "retried": retried}
+
+        def retry_all_downloads_handler(params: dict[str, Any]) -> dict[str, Any]:
+            include_cancelled = bool(params.get("include_cancelled", False))
+            from ..downloader import default_download_manager
+
+            return default_download_manager.retry_all_failed(
+                include_cancelled=include_cancelled
+            )
+
         def cancel_all_downloads_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..downloader import default_download_manager
 
@@ -1065,6 +1083,8 @@ class RpcDispatcher:
         self.register("resume_download", resume_download_handler)
         self.register("pause_all_downloads", pause_all_downloads_handler)
         self.register("resume_all_downloads", resume_all_downloads_handler)
+        self.register("retry_download", retry_download_handler)
+        self.register("retry_all_downloads", retry_all_downloads_handler)
         self.register("cancel_all_downloads", cancel_all_downloads_handler)
         self.register("clear_completed_downloads", clear_completed_downloads_handler)
         self.register("set_download_concurrency", set_download_concurrency_handler)

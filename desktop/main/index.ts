@@ -601,6 +601,16 @@ function registerIpcHandlers(): void {
     return pythonBridge.sendRequest("resume_all_downloads");
   });
 
+  ipcMain.handle("python:retryDownload", async (_event, taskId: string) => {
+    return pythonBridge.sendRequest("retry_download", { task_id: taskId });
+  });
+
+  ipcMain.handle("python:retryAllDownloads", async (_event, includeCancelled?: boolean) => {
+    return pythonBridge.sendRequest("retry_all_downloads", {
+      include_cancelled: Boolean(includeCancelled),
+    });
+  });
+
   ipcMain.handle("python:cancelAllDownloads", async () => {
     return pythonBridge.sendRequest("cancel_all_downloads");
   });
@@ -898,8 +908,21 @@ function safeHttpsUrl(raw: unknown): string | null {
         html_url?: string;
         published_at?: string;
         body?: string;
+        draft?: boolean;
+        prerelease?: boolean;
         assets?: Array<{ name?: string; browser_download_url?: string }>;
       };
+      if (data.draft || data.prerelease) {
+        return {
+          currentVersion,
+          latestVersion: null,
+          hasUpdate: false,
+          status: "up_to_date",
+          releaseUrl: safeHttpsUrl(data.html_url) || GITHUB_RELEASES_PAGE,
+          downloadUrl: null,
+          assetName: null,
+        };
+      }
       const tag = (data.tag_name || "").trim();
       const latestVersion = tag ? tag.replace(/^v/i, "") : null;
       const hasUpdate = Boolean(latestVersion && compareSemver(currentVersion, latestVersion) > 0);

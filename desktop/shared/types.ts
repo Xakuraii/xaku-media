@@ -521,6 +521,18 @@ export interface PauseAllDownloadsResult {
   paused_count: number;
 }
 
+export interface RetryDownloadResult {
+  task_id: string;
+  retried: boolean;
+}
+
+export interface RetryAllDownloadsResult {
+  retried_count: number;
+  skipped_count: number;
+  task_ids: string[];
+  tasks: DownloadTaskRecord[];
+}
+
 export interface CookieProfileRecord {
   id: string;
   domain: string;
@@ -869,6 +881,16 @@ export interface DesktopApi {
    * Resume all paused download tasks.
    */
   resumeAllDownloads?: () => Promise<ResumeAllDownloadsResult>;
+
+  /**
+   * Retry a single failed or cancelled download task in-place.
+   */
+  retryDownload?: (taskId: string) => Promise<RetryDownloadResult>;
+
+  /**
+   * Retry all eligible failed download tasks.
+   */
+  retryAllDownloads?: (includeCancelled?: boolean) => Promise<RetryAllDownloadsResult>;
 
   /**
    * Cancel all active and queued download tasks.

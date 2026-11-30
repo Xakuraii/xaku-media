@@ -674,6 +674,229 @@ class DownloadManager:
         logger.info(f"resume_all re-enqueued {resumed_count} tasks.")
         return resumed_count
 
+    @staticmethod
+    def _task_signature(task: DownloadTask) -> tuple[str, str | None]:
+        fmt_id = task.selected_format.format_id if task.selected_format else None
+        return (task.media_item.id, fmt_id)
+
+    @staticmethod
+    def _pick_non_colliding_destination(dest: Path) -> Path:
+        if not dest.exists():
+            return dest
+        stem = dest.stem
+        suffix = dest.suffix
+        parent = dest.parent
+        counter = 1
+        while True:
+            candidate = parent / f"{stem} ({counter}){suffix}"
+            if not candidate.exists():
+                return candidate
+            counter += 1
+
+    def _prepare_task_for_retry(self, task: DownloadTask) -> str:
+        """Revalidate destination & partial files and reset stale error telemetry."""
+        url = (
+            task.selected_format.url
+            if (task.selected_format and task.selected_format.url)
+            else task.media_item.original_url
+        )
+        err_lower = f"{task.error_message or ''} {task.last_error or ''}".lower()
+
+        if task.destination_path is None:
+            item_dir = destination_directory(task.media_item, None)
+            item_dir.mkdir(parents=True, exist_ok=True)
+            username = user_folder(task.media_item)
+            is_image = task.media_item.media_type == MediaType.IMAGE
+            ext = "jpg" if is_image else "mp4"
+            if task.selected_format and task.selected_format.container:
+                ext = task.selected_format.container.lstrip(".")
+            elif (
+                task.media_item.available_formats
+                and task.media_item.available_formats[0].container
+            ):
+                ext = task.media_item.available_formats[0].container.lstrip(".")
+            seq = self._next_available_sequence(item_dir, username, task.media_item.media_type)
+            task.destination_path = item_dir / format_sequential_filename(
+                username, task.media_item.media_type, seq, ext
+            )
+
+        dest = Path(task.destination_path)
+        orig_temp = (
+            Path(task.temp_path)
+            if task.temp_path
+            else dest.with_suffix(dest.suffix + ".part")
+        )
+        if dest.exists() and dest.is_file() and dest.stat().st_size > 0:
+            if orig_temp.exists() and orig_temp.is_file():
+                orig_temp.unlink(missing_ok=True)
+            dest = self._pick_non_colliding_destination(dest)
+            task.destination_path = dest
+            task.temp_path = dest.with_suffix(dest.suffix + ".part")
+
+        temp_path = (
+            Path(task.temp_path)
+            if task.temp_path
+            else dest.with_suffix(dest.suffix + ".part")
+        )
+        task.temp_path = temp_path
+        temp_path.parent.mkdir(parents=True, exist_ok=True)
+
+        drop_partial = any(
+            marker in err_lower
+            for marker in ("416", "range", "corrupt", "mismatch", "checksum", "truncated")
+        )
+        valid_partial_bytes = 0
+        if temp_path.exists() and temp_path.is_file():
+            try:
+                part_size = temp_path.stat().st_size
+            except OSError:
+                part_size = 0
+            if (
+                drop_partial
+                or part_size <= 0
+                or (task.total_bytes and task.total_bytes > 0 and part_size > task.total_bytes)
+            ):
+                temp_path.unlink(missing_ok=True)
+                valid_partial_bytes = 0
+            else:
+                valid_partial_bytes = part_size
+
+        task.bytes_downloaded = valid_partial_bytes
+        if task.total_bytes and task.total_bytes > 0 and valid_partial_bytes > 0:
+            task.progress_percent = round(
+                min(99.9, (valid_partial_bytes / task.total_bytes) * 100.0), 2
+            )
+        else:
+            task.progress_percent = 0.0
+
+        task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.last_error = None
+        task.current_operation = (
+            f"Retrying (resuming from {valid_partial_bytes} bytes)..."
+            if valid_partial_bytes > 0
+            else "Queued for retry..."
+        )
+        task.speed_bytes_sec = 0.0
+        task.avg_speed_bytes_sec = 0.0
+        task.retry_count = 0
+        task.last_byte_at = None
+        task.completed_at = None
+        task.state_entered_at = datetime.now(UTC)
+        return url
+
+    def retry_download(self, task_id: str, allow_cancelled: bool = True) -> bool:
+        """Re-queue an eligible failed (or optionally cancelled) task safely."""
+        with self._lock:
+            if task_id in self._active_tasks or any(
+                t.id == task_id for t, _ in self._pending_queue
+            ):
+                return False
+
+        task = self.repository.get_download_task(task_id)
+        allowed = (
+            (TaskStatus.FAILED, TaskStatus.CANCELLED)
+            if allow_cancelled
+            else (TaskStatus.FAILED,)
+        )
+        if not task or task.status not in allowed:
+            return False
+
+        url = self._prepare_task_for_retry(task)
+        self.repository.save_download_task(task)
+        self._enqueue(task, url, priority=1)
+        _broadcast(
+            "resumed",
+            {"task_id": task.id, "task": task.model_dump(mode="json")},
+        )
+        logger.info(f"Re-queued failed task {task.id}")
+        return True
+
+    def retry_all_failed(self, include_cancelled: bool = False) -> dict[str, Any]:
+        """Re-queue all eligible failed tasks in bulk without duplicating active work."""
+        candidates = list(
+            self.repository.get_download_tasks(status=TaskStatus.FAILED, limit=5000)
+        )
+        if include_cancelled:
+            candidates.extend(
+                self.repository.get_download_tasks(status=TaskStatus.CANCELLED, limit=5000)
+            )
+
+        with self._lock:
+            in_flight_ids = set(self._active_tasks.keys()) | {
+                t.id for t, _ in self._pending_queue
+            }
+            in_flight_sigs = {
+                self._task_signature(t) for t in self._active_tasks.values()
+            } | {self._task_signature(t) for t, _ in self._pending_queue}
+
+        seen_ids: set[str] = set()
+        seen_sigs: set[tuple[str, str | None]] = set()
+        prepared: list[tuple[DownloadTask, str]] = []
+        skipped_count = 0
+
+        for task in candidates:
+            if task.status != TaskStatus.FAILED and not (
+                include_cancelled and task.status == TaskStatus.CANCELLED
+            ):
+                skipped_count += 1
+                continue
+            if task.id in seen_ids or task.id in in_flight_ids:
+                skipped_count += 1
+                continue
+            sig = self._task_signature(task)
+            if sig in in_flight_sigs or sig in seen_sigs:
+                skipped_count += 1
+                continue
+            seen_ids.add(task.id)
+            seen_sigs.add(sig)
+            try:
+                url = self._prepare_task_for_retry(task)
+                prepared.append((task, url))
+            except Exception as exc:
+                logger.warning(f"Skipping retry preparation for task {task.id}: {exc}")
+                skipped_count += 1
+
+        if not prepared:
+            return {
+                "retried_count": 0,
+                "skipped_count": skipped_count,
+                "task_ids": [],
+                "tasks": [],
+            }
+
+        prepared_tasks = [t for t, _ in prepared]
+        with self._lock:
+            self._ensure_queue_capacity_locked(len(prepared))
+
+        if hasattr(self.repository, "save_download_tasks"):
+            self.repository.save_download_tasks(prepared_tasks)
+        else:
+            for task in prepared_tasks:
+                self.repository.save_download_task(task)
+
+        with self._lock:
+            for task, url in prepared:
+                self._enqueue_locked(task, url, priority=1)
+
+        for task in prepared_tasks:
+            _broadcast(
+                "resumed",
+                {"task_id": task.id, "task": task.model_dump(mode="json")},
+            )
+        self._schedule_next()
+
+        logger.info(
+            f"retry_all_failed re-enqueued {len(prepared_tasks)} tasks "
+            f"({skipped_count} skipped)."
+        )
+        return {
+            "retried_count": len(prepared_tasks),
+            "skipped_count": skipped_count,
+            "task_ids": [t.id for t in prepared_tasks],
+            "tasks": [t.model_dump(mode="json") for t in prepared_tasks],
+        }
+
     def cancel_all(self) -> int:
         """Cancel all active and pending download tasks."""
         count = 0
