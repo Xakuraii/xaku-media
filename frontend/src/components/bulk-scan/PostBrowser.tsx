@@ -18,7 +18,6 @@ import {
   X,
 } from "lucide-react";
 import type { DiscoveredMediaItem } from "../../../../desktop/shared/types";
-import { VirtualGrid } from "../common/VirtualGrid";
 import { itemMatchesReviewFilter } from "./filterUtils";
 import {
   isItemDownloaded,
@@ -29,8 +28,9 @@ import {
 } from "./types";
 import { chooseFormat, formatBytes, hostOf, visibleMedia } from "./utils";
 
-/** Keep initial group list crisp while virtual grids handle 1k–10k items cleanly. */
-const POST_PAGE_SIZE = 32;
+/** Keep DOM footprint compact on large channels while preserving responsive grid density. */
+const POST_PAGE_SIZE = 24;
+const VIDEO_PAGE_SIZE = 120;
 const GROUP_MEDIA_PAGE_SIZE = 12;
 
 function cleanCreatorHandle(raw?: string | null): string | null {
@@ -741,6 +741,20 @@ const VideoShelf = memo(function VideoShelf({
   onSelectVideos: () => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
 }) {
+  const [videoLimit, setVideoLimit] = useState(VIDEO_PAGE_SIZE);
+
+  useEffect(() => {
+    if (entries.length === 0) {
+      setVideoLimit(VIDEO_PAGE_SIZE);
+    }
+  }, [entries.length]);
+
+  const shownVideos = useMemo(
+    () => (entries.length > videoLimit ? entries.slice(0, videoLimit) : entries),
+    [entries, videoLimit]
+  );
+  const remainingVideos = Math.max(0, entries.length - shownVideos.length);
+
   return (
     <section
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 240px" }}
@@ -762,47 +776,58 @@ const VideoShelf = memo(function VideoShelf({
           Select all videos
         </button>
       </header>
-      <div className="p-3">
-        <VirtualGrid
-          items={entries}
-          variant="video"
-          gapPx={12}
-          chromeHeightPx={50}
-          virtualizeThreshold={24}
-          getKey={({ item }) => item.id}
-          renderItem={({ item, post }) => {
-            const chosen = chooseFormat(item, preferredResolution);
-            const source = mainSourceFor(post, item);
-            const thumb = avatarThumbFor(item);
-            const isAvatarMatch = Boolean(
-              source.url &&
-                thumb &&
-                savedLinks.has(source.url) &&
-                savedAvatars?.get(source.url) === thumb
-            );
-            return (
-              <MediaCard
-                item={item}
-                index={0}
-                variant="video"
-                caption={source.author || post.author || post.title}
-                isSelected={selected.has(item.id)}
-                wasDownloaded={isItemDownloaded(item, downloaded)}
-                isSkipped={isItemSkipped(item, skipped)}
-                chosenFormat={chosen}
-                isLinkSaved={isAvatarMatch}
-                sourceUrl={source.url || undefined}
-                sourceTitle={source.title}
-                sourceAuthor={source.author}
-                avatarThumb={thumb}
-                onToggleItem={onToggleMedia}
-                onPreviewItem={onPreviewItem}
-                onSaveLink={onSaveLink}
-              />
-            );
-          }}
-        />
+      <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {shownVideos.map(({ item, post }, index) => {
+          const chosen = chooseFormat(item, preferredResolution);
+          const source = mainSourceFor(post, item);
+          const thumb = avatarThumbFor(item);
+          const isAvatarMatch = Boolean(
+            source.url &&
+              thumb &&
+              savedLinks.has(source.url) &&
+              savedAvatars?.get(source.url) === thumb
+          );
+          return (
+            <MediaCard
+              key={item.id}
+              item={item}
+              index={index}
+              variant="video"
+              caption={source.author || post.author || post.title}
+              isSelected={selected.has(item.id)}
+              wasDownloaded={isItemDownloaded(item, downloaded)}
+              isSkipped={isItemSkipped(item, skipped)}
+              chosenFormat={chosen}
+              isLinkSaved={isAvatarMatch}
+              sourceUrl={source.url || undefined}
+              sourceTitle={source.title}
+              sourceAuthor={source.author}
+              avatarThumb={thumb}
+              onToggleItem={onToggleMedia}
+              onPreviewItem={onPreviewItem}
+              onSaveLink={onSaveLink}
+            />
+          );
+        })}
       </div>
+      {remainingVideos > 0 && (
+        <div className="flex flex-wrap items-center justify-center gap-3 border-t border-hairline px-3 py-2">
+          <button
+            type="button"
+            onClick={() => setVideoLimit((limit) => limit + VIDEO_PAGE_SIZE)}
+            className="font-mono text-[10px] text-muted transition-colors hover:text-accent"
+          >
+            Show {Math.min(VIDEO_PAGE_SIZE, remainingVideos)} more videos ({remainingVideos} remaining)
+          </button>
+          <button
+            type="button"
+            onClick={() => setVideoLimit(entries.length)}
+            className="font-mono text-[10px] text-accent/80 transition-colors hover:text-accent"
+          >
+            Show all
+          </button>
+        </div>
+      )}
       {downloading && (
         <div className="border-t border-hairline px-3 py-1.5 text-center font-mono text-[10px] text-muted">
           Queueing downloads…
@@ -945,44 +970,37 @@ const PostGroup = memo(function PostGroup({
         </button>
       </header>
 
-      <div className="p-3">
-        <VirtualGrid
-          items={shownItems}
-          variant="image"
-          gapPx={12}
-          chromeHeightPx={50}
-          virtualizeThreshold={24}
-          getKey={(item) => item.id}
-          renderItem={(item, index) => {
-            const chosen = chooseFormat(item, preferredResolution);
-            const itemSource = mainSourceFor(post, item);
-            const itemThumb = avatarThumbFor(item);
-            const isAvatarMatch = Boolean(
-              itemSource.url &&
-                itemThumb &&
-                savedLinks.has(itemSource.url) &&
-                savedAvatars?.get(itemSource.url) === itemThumb
-            );
-            return (
-              <MediaCard
-                item={item}
-                index={index}
-                isSelected={selected.has(item.id)}
-                wasDownloaded={isItemDownloaded(item, downloaded)}
-                isSkipped={isItemSkipped(item, skipped)}
-                chosenFormat={chosen}
-                isLinkSaved={isAvatarMatch}
-                sourceUrl={itemSource.url || undefined}
-                sourceTitle={itemSource.title}
-                sourceAuthor={itemSource.author}
-                avatarThumb={itemThumb}
-                onToggleItem={onToggleMedia}
-                onPreviewItem={onPreviewItem}
-                onSaveLink={itemSource.url && itemThumb ? onSaveLink : undefined}
-              />
-            );
-          }}
-        />
+      <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        {shownItems.map((item, index) => {
+          const chosen = chooseFormat(item, preferredResolution);
+          const itemSource = mainSourceFor(post, item);
+          const itemThumb = avatarThumbFor(item);
+          const isAvatarMatch = Boolean(
+            itemSource.url &&
+              itemThumb &&
+              savedLinks.has(itemSource.url) &&
+              savedAvatars?.get(itemSource.url) === itemThumb
+          );
+          return (
+            <MediaCard
+              key={item.id}
+              item={item}
+              index={index}
+              isSelected={selected.has(item.id)}
+              wasDownloaded={isItemDownloaded(item, downloaded)}
+              isSkipped={isItemSkipped(item, skipped)}
+              chosenFormat={chosen}
+              isLinkSaved={isAvatarMatch}
+              sourceUrl={itemSource.url || undefined}
+              sourceTitle={itemSource.title}
+              sourceAuthor={itemSource.author}
+              avatarThumb={itemThumb}
+              onToggleItem={onToggleMedia}
+              onPreviewItem={onPreviewItem}
+              onSaveLink={itemSource.url && itemThumb ? onSaveLink : undefined}
+            />
+          );
+        })}
       </div>
 
       {hiddenCount > 0 && (

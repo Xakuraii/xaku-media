@@ -29,7 +29,8 @@ import type {
   LibraryPlatformFolder,
   LibraryUserFolder,
 } from "../../../desktop/shared/types";
-import { VirtualGrid } from "./common/VirtualGrid";
+
+const LIBRARY_PAGE_SIZE = 48;
 
 interface DownloadLibraryViewProps {
   onPreviewItem: (item: DiscoveredMediaItem, localPath?: string | null) => void;
@@ -104,6 +105,7 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [visibleLimit, setVisibleLimit] = useState<number>(LIBRARY_PAGE_SIZE);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntryItem | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
@@ -216,6 +218,16 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
       return haystack.includes(query);
     });
   }, [currentFolder, currentUser, filter, searchQuery]);
+
+  useEffect(() => {
+    setVisibleLimit(LIBRARY_PAGE_SIZE);
+  }, [selectedPlatform, selectedUser, selectedFolder, filter, searchQuery]);
+
+  const visibleFolderItems = useMemo(
+    () => (activeFolderItems.length > visibleLimit ? activeFolderItems.slice(0, visibleLimit) : activeFolderItems),
+    [activeFolderItems, visibleLimit]
+  );
+  const remainingFolderItems = Math.max(0, activeFolderItems.length - visibleFolderItems.length);
 
   const filteredPlatforms = useMemo(() => {
     if (!snapshot) return [];
@@ -651,68 +663,74 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               No items match this filter.
             </div>
           ) : (
-            <VirtualGrid
-              items={activeFolderItems}
-              variant="library"
-              gapPx={16}
-              chromeHeightPx={96}
-              virtualizeThreshold={24}
-              getKey={({ item, folderPath }) =>
-                `${folderPath}:${item.identity}:${item.filename || ""}`
-              }
-              renderItem={({ item, folderPath }) => {
-                const isSkipped = item.status === "skipped";
-                const mediaUrl =
-                  item.file_path && window.api?.toMediaLoaderUrl
-                    ? window.api.toMediaLoaderUrl(item.file_path)
-                    : null;
-                const discovered = toDiscoveredItem(item);
-                const busy = busyKey === item.identity;
+            <>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {visibleFolderItems.map(({ item, folderPath }) => {
+                  const isSkipped = item.status === "skipped";
+                  const mediaUrl =
+                    item.file_path && window.api?.toMediaLoaderUrl
+                      ? window.api.toMediaLoaderUrl(item.file_path)
+                      : null;
+                  const discovered = toDiscoveredItem(item);
+                  const busy = busyKey === item.identity;
 
-                return (
-                  <div
-                    style={{ contain: "layout style paint" }}
-                    className={`flex h-full flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors ${
-                      isSkipped
-                        ? "border-amber-500/35 bg-amber-500/[0.03]"
-                        : "border-hairline hover:border-hairline-strong"
-                    }`}
-                  >
-                    {/* Thumbnail / Preview Area */}
+                  return (
                     <div
-                      onClick={() => {
-                        if (!isSkipped && item.file_path) {
-                          onPreviewItem(discovered, item.file_path);
-                        }
+                      key={`${folderPath}:${item.identity}:${item.filename || ""}`}
+                      style={{
+                        contentVisibility: "auto",
+                        containIntrinsicSize: "auto 240px",
+                        contain: "layout style paint",
                       }}
-                      className={`relative aspect-video w-full overflow-hidden bg-band ${
-                        !isSkipped && item.file_path ? "cursor-pointer group" : ""
+                      className={`flex flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors ${
+                        isSkipped
+                          ? "border-amber-500/35 bg-amber-500/[0.03]"
+                          : "border-hairline hover:border-hairline-strong"
                       }`}
                     >
-                      {!isSkipped && mediaUrl && item.media_type === "image" ? (
-                        <img
-                          src={mediaUrl}
-                          alt={item.title || item.filename || "Image"}
-                          loading="lazy"
-                          decoding="async"
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-muted">
-                          {isSkipped ? (
-                            <EyeOff className="h-7 w-7 text-amber-600 dark:text-amber-400" />
-                          ) : item.media_type === "video" ? (
-                            <Film className="h-7 w-7" />
-                          ) : item.media_type === "audio" ? (
-                            <Music className="h-7 w-7" />
-                          ) : (
-                            <ImageIcon className="h-7 w-7" />
-                          )}
-                          <span className="font-mono text-[10px] uppercase">
-                            {isSkipped ? "Skipped Item" : item.extension || item.media_type}
-                          </span>
-                        </div>
-                      )}
+                      {/* Thumbnail / Preview Area */}
+                      <div
+                        onClick={() => {
+                          if (!isSkipped && item.file_path) {
+                            onPreviewItem(discovered, item.file_path);
+                          }
+                        }}
+                        className={`relative aspect-video w-full overflow-hidden bg-band ${
+                          !isSkipped && item.file_path ? "cursor-pointer group" : ""
+                        }`}
+                      >
+                        {!isSkipped && mediaUrl && item.media_type === "image" ? (
+                          <img
+                            src={mediaUrl}
+                            alt={item.title || item.filename || "Image"}
+                            loading="lazy"
+                            decoding="async"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                        ) : !isSkipped && mediaUrl && item.media_type === "video" ? (
+                          <video
+                            src={`${mediaUrl}#t=0.5`}
+                            preload="metadata"
+                            muted
+                            playsInline
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-muted">
+                            {isSkipped ? (
+                              <EyeOff className="h-7 w-7 text-amber-600 dark:text-amber-400" />
+                            ) : item.media_type === "video" ? (
+                              <Film className="h-7 w-7" />
+                            ) : item.media_type === "audio" ? (
+                              <Music className="h-7 w-7" />
+                            ) : (
+                              <ImageIcon className="h-7 w-7" />
+                            )}
+                            <span className="font-mono text-[10px] uppercase">
+                              {isSkipped ? "Skipped Item" : item.extension || item.media_type}
+                            </span>
+                          </div>
+                        )}
 
                       {!isSkipped && item.file_path && (
                         <div className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
@@ -834,8 +852,27 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                     </div>
                   </div>
                 );
-              }}
-            />
+              })}
+              </div>
+              {remainingFolderItems > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((limit) => limit + LIBRARY_PAGE_SIZE)}
+                    className="rounded-lg border border-hairline bg-surface px-4 py-2 font-mono text-xs text-muted transition-colors hover:border-accent/40 hover:text-ink"
+                  >
+                    Show {Math.min(LIBRARY_PAGE_SIZE, remainingFolderItems)} more items ({remainingFolderItems} remaining)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit(activeFolderItems.length)}
+                    className="font-mono text-xs text-accent hover:underline"
+                  >
+                    Show all ({activeFolderItems.length})
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

@@ -1245,12 +1245,14 @@ export const App: React.FC = () => {
                 className="h-9 w-9 shrink-0 rounded-lg object-contain"
                 draggable={false}
               />
-              <span className="min-w-0 truncate text-[15px] font-bold tracking-tight text-ink">
-                Xaku<span className="text-accent">Media</span>
-              </span>
-              <span className="ml-auto shrink-0 rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                V{systemInfo?.version || "1.5.0"}
-              </span>
+              <div className="min-w-0">
+                <span className="block truncate text-[15px] font-bold tracking-tight text-ink">
+                  Xaku<span className="text-accent">Media</span>
+                </span>
+                <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
+                  V{systemInfo?.version || "1.5.0"}
+                </span>
+              </div>
             </div>
           </div>
 
