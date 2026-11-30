@@ -550,6 +550,29 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    "python:deleteLibraryUserFolder",
+    async (_event, userFolderPath: string) => {
+      const res = await pythonBridge.sendRequest("delete_library_user_folder", {
+        user_folder_path: userFolderPath,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    "python:mergeLibraryUserFolders",
+    async (_event, userFolderPaths: string[], targetUsername: string) => {
+      const res = await pythonBridge.sendRequest("merge_library_user_folders", {
+        user_folder_paths: userFolderPaths,
+        target_username: targetUsername,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+
   // Download Manager IPC Handlers
   ipcMain.handle(
     "python:startDownload",

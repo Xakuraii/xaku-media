@@ -67,6 +67,7 @@ import {
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
 import { shouldShowUpdateButton } from "./desktop/updateUtils";
+import { RELEASE_CONFIG } from "./landing/downloadConfig";
 
 const ACTIVE_TASK_STATUSES = new Set<string>([
   "queued",
@@ -1250,7 +1251,7 @@ export const App: React.FC = () => {
                   Xaku<span className="text-accent">Media</span>
                 </span>
                 <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                  V{systemInfo?.version || "1.5.0"}
+                  V{RELEASE_CONFIG.version || "1.5.0"}
                 </span>
               </div>
             </div>

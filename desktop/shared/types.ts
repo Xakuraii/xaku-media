@@ -802,6 +802,34 @@ export interface DesktopApi {
   ) => Promise<{ removed: boolean; identity: string }>;
 
   /**
+   * Permanently delete an entire user folder (media files, manifests, and DB records).
+   */
+  deleteLibraryUserFolder?: (userFolderPath: string) => Promise<{
+    deleted: boolean;
+    user_path: string;
+    platform: string;
+    user: string;
+    removed_db_tasks: number;
+  }>;
+
+  /**
+   * Merge two or more user folders under one platform into a single unified user folder.
+   */
+  mergeLibraryUserFolders?: (
+    userFolderPaths: string[],
+    targetUsername: string
+  ) => Promise<{
+    merged: boolean;
+    platform: string;
+    target_username: string;
+    target_path: string;
+    deleted_sources: string[];
+    files_moved: number;
+    manifest_entries: number;
+    remapped_db_tasks: number;
+  }>;
+
+  /**
    * Subscribe to live updates when the download library folder changes on disk.
    */
   onLibraryChanged?: (callback: () => void) => () => void;

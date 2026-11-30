@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Check,
   ChevronRight,
   Download,
   ExternalLink,
@@ -9,6 +10,7 @@ import {
   Film,
   Folder,
   FolderOpen,
+  GitMerge,
   HardDrive,
   Image as ImageIcon,
   Loader2,
@@ -108,6 +110,11 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
   const [visibleLimit, setVisibleLimit] = useState<number>(LIBRARY_PAGE_SIZE);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntryItem | null>(null);
+  const [deleteUserTarget, setDeleteUserTarget] = useState<LibraryUserFolder | null>(null);
+  const [mergeMode, setMergeMode] = useState<boolean>(false);
+  const [mergeSelectedPaths, setMergeSelectedPaths] = useState<string[]>([]);
+  const [mergeModalOpen, setMergeModalOpen] = useState<boolean>(false);
+  const [mergeTargetName, setMergeTargetName] = useState<string>("");
   const refreshTimerRef = useRef<number | null>(null);
   const loadingInFlightRef = useRef<boolean>(false);
 
@@ -291,6 +298,79 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
     }
   };
 
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteUserTarget?.path || !window.api?.deleteLibraryUserFolder) return;
+    setBusyKey(deleteUserTarget.path);
+    try {
+      await window.api.deleteLibraryUserFolder(deleteUserTarget.path);
+      if (selectedUser === deleteUserTarget.name) {
+        setSelectedUser(null);
+        setSelectedFolder(null);
+      }
+      setDeleteUserTarget(null);
+      await loadLibrary(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const selectedMergeUsers: LibraryUserFolder[] = useMemo(() => {
+    if (!currentPlatform || mergeSelectedPaths.length === 0) return [];
+    const byPath = new Map(currentPlatform.users.map((u) => [u.path, u]));
+    return mergeSelectedPaths
+      .map((p) => byPath.get(p))
+      .filter((u): u is LibraryUserFolder => Boolean(u));
+  }, [currentPlatform, mergeSelectedPaths]);
+
+  const toggleMergeSelection = (userPath: string) => {
+    setMergeSelectedPaths((prev) =>
+      prev.includes(userPath) ? prev.filter((p) => p !== userPath) : [...prev, userPath]
+    );
+  };
+
+  const openMergeModal = () => {
+    if (selectedMergeUsers.length < 2) return;
+    const defaultName =
+      selectedMergeUsers[selectedMergeUsers.length - 1]?.name ||
+      selectedMergeUsers[0]?.name ||
+      "";
+    setMergeTargetName(defaultName);
+    setMergeModalOpen(true);
+  };
+
+  const handleConfirmMerge = async () => {
+    const trimmed = mergeTargetName.trim();
+    if (
+      !trimmed ||
+      mergeSelectedPaths.length < 2 ||
+      !window.api?.mergeLibraryUserFolders
+    ) {
+      return;
+    }
+    setBusyKey("merge-users");
+    try {
+      const result = await window.api.mergeLibraryUserFolders(
+        mergeSelectedPaths,
+        trimmed
+      );
+      setMergeModalOpen(false);
+      setMergeMode(false);
+      setMergeSelectedPaths([]);
+      setMergeTargetName("");
+      if (result?.target_username) {
+        setSelectedUser(result.target_username);
+        setSelectedFolder(null);
+      }
+      await loadLibrary(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   return (
     <div className="mx-auto w-full max-w-5xl space-y-6">
       {/* Header */}
@@ -331,6 +411,40 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span>Open Folder</span>
+            </button>
+          )}
+          {currentPlatform &&
+            !currentUser &&
+            currentPlatform.users.length >= 2 &&
+            window.api?.mergeLibraryUserFolders && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMergeMode((prev) => {
+                    if (prev) setMergeSelectedPaths([]);
+                    return !prev;
+                  });
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 font-mono text-xs transition-colors ${
+                  mergeMode
+                    ? "border-accent bg-accent/15 text-accent font-semibold"
+                    : "border-hairline bg-surface text-ink/80 hover:bg-raised hover:text-ink"
+                }`}
+                title="Merge two or more user folders when a creator changed username"
+              >
+                <GitMerge className="h-3.5 w-3.5" />
+                <span>{mergeMode ? "Exit Merge" : "Merge Folders"}</span>
+              </button>
+            )}
+          {currentUser && !currentFolder && window.api?.deleteLibraryUserFolder && (
+            <button
+              type="button"
+              onClick={() => setDeleteUserTarget(currentUser)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs font-medium text-red-700 transition-colors hover:bg-red-500/20 dark:text-red-300"
+              title="Permanently delete this entire user folder and its database records"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Delete User</span>
             </button>
           )}
           <button
@@ -525,65 +639,137 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
         </div>
       ) : !currentUser ? (
         /* LEVEL 1: USER FOLDERS INSIDE PLATFORM */
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredUsers.map((user) => {
-            const previewUrl =
-              user.preview_path && window.api?.toMediaLoaderUrl
-                ? window.api.toMediaLoaderUrl(user.preview_path)
-                : null;
-            return (
-              <button
-                key={user.path}
-                type="button"
-                onClick={() => {
-                  setSelectedUser(user.name);
-                  setSearchQuery("");
-                  setFilter("all");
-                }}
-                className="group flex flex-col justify-between space-y-4 rounded-2xl border border-hairline bg-surface p-4 text-left shadow-card transition-all hover:border-accent/40 hover:bg-raised/40"
-              >
-                <div className="flex items-center gap-3">
-                  {previewUrl ? (
-                    <img
-                      src={previewUrl}
-                      alt={user.name}
-                      className="h-12 w-12 shrink-0 rounded-xl border border-hairline object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-hairline bg-raised text-muted">
-                      <User className="h-5 w-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <h3 className="truncate text-sm font-bold text-ink" title={user.name}>
-                      {user.name}
-                    </h3>
-                    <p className="font-mono text-[11px] text-muted">
-                      {user.folders.map((f) => f.name).join(" · ")}
-                    </p>
-                  </div>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-faint transition-transform group-hover:translate-x-0.5 group-hover:text-accent" />
-                </div>
+        <div className="space-y-4">
+          {mergeMode && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/35 bg-accent/10 px-4 py-3">
+              <div className="flex items-center gap-2 font-mono text-xs text-ink">
+                <GitMerge className="h-4 w-4 text-accent" />
+                <span>
+                  Select 2 or more creator folders to merge into one ({mergeSelectedPaths.length}{" "}
+                  selected)
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMergeMode(false);
+                    setMergeSelectedPaths([]);
+                  }}
+                  className="rounded-lg border border-hairline bg-surface px-3 py-1.5 font-mono text-xs text-muted hover:text-ink"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={mergeSelectedPaths.length < 2}
+                  onClick={openMergeModal}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 font-mono text-xs font-semibold text-on-accent hover:bg-accent-vivid disabled:opacity-45"
+                >
+                  <GitMerge className="h-3.5 w-3.5" />
+                  <span>Merge Selected ({mergeSelectedPaths.length})</span>
+                </button>
+              </div>
+            </div>
+          )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 font-mono text-[11px] text-muted">
-                  <div className="flex items-center gap-2">
-                    <span>{user.video_count} vid</span>
-                    <span>·</span>
-                    <span>{user.image_count} img</span>
-                    {user.skipped_count > 0 && (
-                      <>
-                        <span>·</span>
-                        <span className="text-amber-700 dark:text-amber-300">
-                          {user.skipped_count} skipped
-                        </span>
-                      </>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {filteredUsers.map((user) => {
+              const previewUrl =
+                user.preview_path && window.api?.toMediaLoaderUrl
+                  ? window.api.toMediaLoaderUrl(user.preview_path)
+                  : null;
+              const isSelectedForMerge = mergeSelectedPaths.includes(user.path);
+              return (
+                <div
+                  key={user.path}
+                  className={`group flex flex-col justify-between space-y-4 rounded-2xl border p-4 text-left shadow-card transition-all ${
+                    isSelectedForMerge
+                      ? "border-accent bg-accent/10"
+                      : "border-hairline bg-surface hover:border-accent/40 hover:bg-raised/40"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (mergeMode) {
+                        toggleMergeSelection(user.path);
+                        return;
+                      }
+                      setSelectedUser(user.name);
+                      setSearchQuery("");
+                      setFilter("all");
+                    }}
+                    className="flex w-full items-center gap-3 text-left"
+                  >
+                    {previewUrl ? (
+                      <img
+                        src={previewUrl}
+                        alt={user.name}
+                        className="h-12 w-12 shrink-0 rounded-xl border border-hairline object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-hairline bg-raised text-muted">
+                        <User className="h-5 w-5" />
+                      </div>
                     )}
+                    <div className="min-w-0 flex-1">
+                      <h3 className="truncate text-sm font-bold text-ink" title={user.name}>
+                        {user.name}
+                      </h3>
+                      <p className="font-mono text-[11px] text-muted">
+                        {user.folders.map((f) => f.name).join(" · ")}
+                      </p>
+                    </div>
+                    {mergeMode ? (
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                          isSelectedForMerge
+                            ? "border-accent bg-accent text-on-accent"
+                            : "border-hairline bg-page text-transparent"
+                        }`}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </span>
+                    ) : (
+                      <ChevronRight className="h-4 w-4 shrink-0 text-faint transition-transform group-hover:translate-x-0.5 group-hover:text-accent" />
+                    )}
+                  </button>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 font-mono text-[11px] text-muted">
+                    <div className="flex items-center gap-2">
+                      <span>{user.video_count} vid</span>
+                      <span>·</span>
+                      <span>{user.image_count} img</span>
+                      {user.skipped_count > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="text-amber-700 dark:text-amber-300">
+                            {user.skipped_count} skipped
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-ink/80">
+                        {formatBytes(user.size_bytes)}
+                      </span>
+                      {!mergeMode && window.api?.deleteLibraryUserFolder && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteUserTarget(user)}
+                          className="rounded-md p-1 text-red-600/80 transition-colors hover:bg-red-500/10 hover:text-red-500 dark:text-red-400"
+                          title={`Delete ${user.name} folder completely`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <span className="font-semibold text-ink/80">{formatBytes(user.size_bytes)}</span>
                 </div>
-              </button>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       ) : (
         /* LEVEL 2 (USER PARENT) & LEVEL 3 (LEAF FOLDER) */
@@ -909,6 +1095,124 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               >
                 {busyKey === deleteTarget.identity && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>Delete File</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Whole User Folder Confirmation Modal */}
+      {deleteUserTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setDeleteUserTarget(null)}
+        >
+          <div
+            className="w-full max-w-md space-y-4 rounded-2xl border border-red-500/30 bg-page p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-ink">Delete Entire User Folder?</h3>
+            <p className="font-mono text-xs text-muted">
+              This will permanently delete the{" "}
+              <span className="font-semibold text-ink">{deleteUserTarget.name}</span> folder (
+              {deleteUserTarget.downloaded_count} files, {deleteUserTarget.skipped_count} skipped),
+              all <span className="text-ink">xakumedia-library.json</span> manifests inside it, and
+              matching database download records.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteUserTarget(null)}
+                className="rounded-xl bg-raised px-4 py-2 font-mono text-xs text-ink/80 hover:text-ink"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteUser()}
+                disabled={busyKey === deleteUserTarget.path}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 font-mono text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {busyKey === deleteUserTarget.path && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                <span>Delete Whole Folder</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Merge User Folders Modal */}
+      {mergeModalOpen && selectedMergeUsers.length >= 2 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setMergeModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-accent/30 bg-page p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2">
+              <GitMerge className="h-5 w-5 text-accent" />
+              <h3 className="text-base font-bold text-ink">Merge User Folders</h3>
+            </div>
+            <p className="font-mono text-xs text-muted">
+              Files from {selectedMergeUsers.length} folders will be combined and numbered into one
+              folder, their <span className="text-ink">xakumedia-library.json</span> manifests will
+              be merged so rescanning detects already-downloaded and skipped items, and older source
+              folders will be removed.
+            </p>
+            <div className="space-y-2">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-wide text-muted">
+                Folders to Merge
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {selectedMergeUsers.map((u) => (
+                  <button
+                    key={u.path}
+                    type="button"
+                    onClick={() => setMergeTargetName(u.name)}
+                    className={`rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors ${
+                      mergeTargetName.trim() === u.name
+                        ? "border-accent bg-accent/15 font-semibold text-accent"
+                        : "border-hairline bg-surface text-ink/80 hover:border-accent/40"
+                    }`}
+                    title="Click to use this folder name as target"
+                  >
+                    {u.name} ({u.downloaded_count}f)
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[11px] font-semibold uppercase tracking-wide text-muted">
+                Merged Target Folder Name
+              </label>
+              <input
+                type="text"
+                value={mergeTargetName}
+                onChange={(e) => setMergeTargetName(e.target.value)}
+                placeholder="Enter unified username / folder name..."
+                className="w-full rounded-xl border border-hairline bg-surface px-3 py-2 font-mono text-xs text-ink placeholder-faint focus:border-accent focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setMergeModalOpen(false)}
+                className="rounded-xl bg-raised px-4 py-2 font-mono text-xs text-ink/80 hover:text-ink"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmMerge()}
+                disabled={!mergeTargetName.trim() || busyKey === "merge-users"}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 font-mono text-xs font-semibold text-on-accent hover:bg-accent-vivid disabled:opacity-50"
+              >
+                {busyKey === "merge-users" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Merge &amp; Clean Up</span>
               </button>
             </div>
           </div>

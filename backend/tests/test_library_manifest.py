@@ -653,3 +653,122 @@ def test_portable_manifest_matches_across_moved_child_folders_and_new_pc(
     assert status_for(rescan_img) is None
 
 
+def test_delete_and_merge_user_folders(isolated_download_dir: Path, tmp_path: Path) -> None:
+    """Deleting a user folder removes files+DB; merging combines files, manifests, and paths."""
+    from xakumedia.db.repository import MediaRepository
+    from xakumedia.downloader.library import delete_user_folder, merge_user_folders
+    from xakumedia.models.queue import DownloadTask, TaskStatus
+
+    repo = MediaRepository(db_path=tmp_path / "lib.db")
+    old_img_1 = MediaItem(
+        id="old-1",
+        source_url="https://www.instagram.com/old_name",
+        post_url="https://www.instagram.com/p/PostOld1/",
+        original_url="https://cdn.example.com/old1.jpg",
+        media_type=MediaType.IMAGE,
+        author="old_name",
+        provider="instagram",
+        provider_media_id="ig_1",
+        metadata_extra={"extractor": "instagram"},
+    )
+    old_skip = MediaItem(
+        id="old-skip",
+        source_url="https://www.instagram.com/old_name",
+        post_url="https://www.instagram.com/p/PostSkip/",
+        original_url="https://cdn.example.com/skip.jpg",
+        media_type=MediaType.IMAGE,
+        author="old_name",
+        provider="instagram",
+        provider_media_id="ig_skip",
+        metadata_extra={"extractor": "instagram"},
+    )
+    new_img_1 = MediaItem(
+        id="new-1",
+        source_url="https://www.instagram.com/new_name",
+        post_url="https://www.instagram.com/p/PostNew1/",
+        original_url="https://cdn.example.com/new1.jpg",
+        media_type=MediaType.IMAGE,
+        author="new_name",
+        provider="instagram",
+        provider_media_id="ig_2",
+        metadata_extra={"extractor": "instagram"},
+    )
+
+    old_file = isolated_download_dir / "Instagram" / "old_name" / "Images" / "old_name-img-1.jpg"
+    new_file = isolated_download_dir / "Instagram" / "new_name" / "Images" / "new_name-img-1.jpg"
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    new_file.parent.mkdir(parents=True, exist_ok=True)
+    old_file.write_bytes(b"oldbytes")
+    new_file.write_bytes(b"newbytes")
+
+    record_download(old_img_1, old_file)
+    record_skipped([old_skip])
+    record_download(new_img_1, new_file)
+
+    repo.save_media_item(old_img_1)
+    repo.save_download_task(
+        DownloadTask(
+            id="task-old-1",
+            media_item=old_img_1,
+            status=TaskStatus.COMPLETED,
+            destination_path=old_file,
+        )
+    )
+
+    merge_res = merge_user_folders(
+        [
+            isolated_download_dir / "Instagram" / "old_name",
+            isolated_download_dir / "Instagram" / "new_name",
+        ],
+        "new_name",
+        base_dir=isolated_download_dir,
+        repository=repo,
+    )
+    assert merge_res["merged"] is True
+    assert not (isolated_download_dir / "Instagram" / "old_name").exists()
+    target_images = isolated_download_dir / "Instagram" / "new_name" / "Images"
+    assert (target_images / "new_name-img-1.jpg").is_file()
+    assert (target_images / "new_name-img-2.jpg").is_file()
+    assert merge_res["remapped_db_tasks"] == 1
+    remapped_task = repo.get_download_task("task-old-1")
+    assert remapped_task is not None
+    assert remapped_task.destination_path == target_images / "new_name-img-2.jpg"
+
+    # Merged JSON manifest still recognizes both old and new downloaded/skipped items
+    old_rescan = MediaItem(
+        id="rs-old",
+        source_url="https://www.instagram.com/new_name",
+        post_url="https://www.instagram.com/p/PostOld1/",
+        original_url="https://cdn.example.com/old1_new.jpg",
+        media_type=MediaType.IMAGE,
+        author="new_name",
+        provider="instagram",
+        provider_media_id="ig_1",
+        metadata_extra={"extractor": "instagram"},
+    )
+    skip_rescan = MediaItem(
+        id="rs-skip",
+        source_url="https://www.instagram.com/new_name",
+        post_url="https://www.instagram.com/p/PostSkip/",
+        original_url="https://cdn.example.com/skip_new.jpg",
+        media_type=MediaType.IMAGE,
+        author="new_name",
+        provider="instagram",
+        provider_media_id="ig_skip",
+        metadata_extra={"extractor": "instagram"},
+    )
+    annotate_items([old_rescan, skip_rescan])
+    assert old_rescan.library_status == "downloaded"
+    assert skip_rescan.library_status == "skipped"
+
+    # Deleting the unified user folder cleans disk + SQLite tasks completely
+    del_res = delete_user_folder(
+        isolated_download_dir / "Instagram" / "new_name",
+        base_dir=isolated_download_dir,
+        repository=repo,
+    )
+    assert del_res["deleted"] is True
+    assert not (isolated_download_dir / "Instagram" / "new_name").exists()
+    assert repo.get_download_task("task-old-1") is None
+
+

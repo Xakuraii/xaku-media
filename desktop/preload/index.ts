@@ -219,6 +219,19 @@ const api: DesktopApi = {
   ): Promise<{ removed: boolean; identity: string }> => {
     return ipcRenderer.invoke("python:unskipLibraryEntry", folderPath, identity);
   },
+  deleteLibraryUserFolder: async (userFolderPath: string) => {
+    return ipcRenderer.invoke("python:deleteLibraryUserFolder", userFolderPath);
+  },
+  mergeLibraryUserFolders: async (
+    userFolderPaths: string[],
+    targetUsername: string
+  ) => {
+    return ipcRenderer.invoke(
+      "python:mergeLibraryUserFolders",
+      userFolderPaths,
+      targetUsername
+    );
+  },
   onLibraryChanged: (callback: () => void): (() => void) => {
     const handler = () => callback();
     ipcRenderer.on("library:changed", handler);
