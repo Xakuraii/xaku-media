@@ -773,3 +773,166 @@ def test_story_creation_time_and_canonical_saved_source() -> None:
     assert u3 == "https://www.facebook.com/slkemneakag66"
     assert a3 == "slkemneakag66"
     assert t3 == "NI CH"
+
+    # Singular subtabs /photo, /photo_by, /reel also canonicalize offline
+    assert (
+        canonicalize_facebook_source_url(
+            "https://www.facebook.com/61557041364418/reel", fetch_remote=False
+        )[0]
+        == "https://www.facebook.com/61557041364418"
+    )
+    assert (
+        canonicalize_facebook_source_url(
+            "https://www.facebook.com/61557041364418/photo_by", fetch_remote=False
+        )[0]
+        == "https://www.facebook.com/61557041364418"
+    )
+
+
+def test_photos_of_and_album_grid_graphql_pagination() -> None:
+    """`/photos_of` and `/media/set/?set=a....` paginate completely via GraphQL."""
+    from xakumedia.providers.platforms.facebook import (
+        ALBUM_GRID_PAGINATION_QUERY_NAME,
+        ALBUM_VIEW_ROOT_QUERY_NAME,
+        ALBUMS_PAGINATION_QUERY_NAME,
+    )
+
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/sampleuser"
+    album_url = "https://www.facebook.com/media/set/?set=a.777777&type=3"
+
+    photos_by_html = _tokens_html(
+        json.dumps(
+            {
+                "id": "col_by",
+                "pageItems": {
+                    "edges": [
+                        {
+                            "node": {
+                                "id": "ph_by_1",
+                                "viewer_image": {"uri": "https://cdn.example.com/by_1.jpg"},
+                            }
+                        }
+                    ],
+                    "page_info": {"has_next_page": False, "end_cursor": None},
+                },
+            }
+        )[1:-1]
+    )
+    photos_of_html = _tokens_html(
+        json.dumps(
+            {
+                "id": "col_of",
+                "pageItems": {
+                    "edges": [
+                        {
+                            "node": {
+                                "id": "ph_of_1",
+                                "viewer_image": {"uri": "https://cdn.example.com/of_1.jpg"},
+                            }
+                        }
+                    ],
+                    "page_info": {"has_next_page": False, "end_cursor": None},
+                },
+            }
+        )[1:-1]
+    )
+    albums_html = _tokens_html(
+        json.dumps(
+            {
+                "id": "col_albums",
+                "pageItems": {
+                    "edges": [{"node": {"url": album_url}}],
+                    "page_info": {"has_next_page": False, "end_cursor": None},
+                },
+            }
+        )[1:-1]
+    )
+    album_html = _tokens_html(
+        '"adp_ProfileCometLegacyAlbumViewRootQueryRelayPreloader_1",'
+        '"queryID":"123456","variables":{"mediaSetToken":"a.777777"}'
+    )
+
+    gql_responses = {
+        ALBUM_VIEW_ROOT_QUERY_NAME: {
+            "data": {
+                "__isMediaSet": "Album",
+                "id": "777777",
+                "grid_media": {
+                    "edges": [
+                        {
+                            "node": {
+                                "__typename": "Photo",
+                                "id": "alb_1",
+                                "viewer_image": {"uri": "https://cdn.example.com/alb_1.jpg"},
+                            }
+                        }
+                    ],
+                    "page_info": {"has_next_page": True, "end_cursor": "cur_alb_2"},
+                },
+            }
+        },
+        ALBUM_GRID_PAGINATION_QUERY_NAME: {
+            "data": {
+                "node": {
+                    "grid_media": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "__typename": "Photo",
+                                    "id": "alb_2",
+                                    "viewer_image": {"uri": "https://cdn.example.com/alb_2.jpg"},
+                                }
+                            }
+                        ],
+                        "page_info": {"has_next_page": False, "end_cursor": None},
+                    }
+                }
+            }
+        },
+        ALBUMS_PAGINATION_QUERY_NAME: {"data": {}},
+    }
+
+    def handle_gql(call: dict[str, Any]) -> FakeResponse:
+        fname = call.get("friendly_name") or ""
+        return FakeResponse(json.dumps(gql_responses.get(fname, {"data": {}})))
+
+    extractor = FakeExtractor(
+        {
+            f"{profile_base}/photos_by": FakeResponse(photos_by_html),
+            f"{profile_base}/photos_of": FakeResponse(photos_of_html),
+            f"{profile_base}/photos_albums": FakeResponse(albums_html),
+            album_url: FakeResponse(album_html),
+        },
+        graphql_handler=handle_gql,
+    )
+
+    gdl_calls: list[str] = []
+
+    def fail_gdl(self: Any, safe_url: str, *args: Any, **kwargs: Any) -> Any:
+        gdl_calls.append(safe_url)
+        return iter(())
+
+    state = _DiscoveryState(options=ScanOptions(include_images=True, include_videos=False))
+    warnings: list[str] = []
+    with (
+        patch.object(provider, "_warm_facebook_session", return_value=extractor),
+        patch.object(GalleryDlProvider, "_discover", new=fail_gdl),
+    ):
+        posts = list(
+            provider._iter_profile_photos_and_albums(
+                profile_base,
+                include_photos_tab=True,
+                include_albums_tab=True,
+                include_avatar=False,
+                cancel_event=threading.Event(),
+                warn=warnings.append,
+                on_page=None,
+                state=state,
+            )
+        )
+
+    ids = [p.provider_post_id for p in posts]
+    assert ids == ["ph_by_1", "ph_of_1", "alb_1", "alb_2"]
+    assert gdl_calls == []
+    assert warnings == []

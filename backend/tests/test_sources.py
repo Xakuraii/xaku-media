@@ -662,3 +662,47 @@ def test_tiktok_avatar_extraction_local_cache_and_rescan_refresh(
         default_config.cache_dir = orig_cache
         srv.shutdown()
         srv.server_close()
+
+
+def test_repair_saved_facebook_sources_merges_legacy_suffixes(repo: MediaRepository) -> None:
+    """Legacy suffixed Facebook saved rows canonicalize and merge duplicates cleanly."""
+    from xakumedia.sources.rescan import repair_saved_facebook_sources
+
+    repo.save_source(
+        SavedSource(
+            id="fb-dup-1",
+            url="https://www.facebook.com/61557041364418",
+            title="Creator",
+            platform="Facebook",
+            author="61557041364418",
+            tags=["keep"],
+            last_item_count=5,
+        )
+    )
+    repo.save_source(
+        SavedSource(
+            id="fb-dup-2",
+            url="https://www.facebook.com/61557041364418/reels",
+            title="Creator Reels",
+            platform="Facebook",
+            author="61557041364418",
+            tags=["reels"],
+            last_item_count=12,
+        )
+    )
+    repo.save_source(
+        SavedSource(
+            id="fb-sub-3",
+            url="https://www.facebook.com/sampleprofile/photos_by",
+            title="Sample Profile",
+            platform="Facebook",
+        )
+    )
+    repaired_count = repair_saved_facebook_sources(repo, fetch_remote=False)
+    assert repaired_count == 2
+    merged_root = repo.get_source_by_url("https://www.facebook.com/61557041364418")
+    assert merged_root is not None
+    assert merged_root.last_item_count == 12
+    assert set(merged_root.tags) == {"keep", "reels"}
+    assert repo.get_source("fb-dup-2") is None
+    assert repo.get_source("fb-sub-3").url == "https://www.facebook.com/sampleprofile"

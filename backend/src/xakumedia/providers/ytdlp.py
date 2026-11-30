@@ -910,12 +910,14 @@ class YtDlpProvider(BaseProvider):
             page_url, source_url, info, video_id, warn
         )
 
-    def _resolve_tiktok_author_id(
+    def _resolve_tiktok_identity(
         self,
         ydl: yt_dlp.YoutubeDL,
         username: str,
-    ) -> str | None:
-        """Resolve a numeric TikTok user/author ID for story enumeration."""
+    ) -> tuple[str | None, str | None]:
+        """Resolve numeric author ID and ``secUid`` for TikTok story enumeration."""
+        uid: str | None = None
+        sec_uid: str | None = None
         try:
             res = ydl.urlopen(f"https://www.tiktok.com/embed/@{username}")
             html = res.read().decode("utf-8", errors="replace")
@@ -925,8 +927,11 @@ class YtDlpProvider(BaseProvider):
             )
             if m:
                 uid = next((g for g in m.groups() if g), None)
-                if uid:
-                    return uid
+            m_sec = re.search(r'"secUid":"([^"]+)"', html)
+            if m_sec and m_sec.group(1):
+                sec_uid = m_sec.group(1)
+            if uid and sec_uid:
+                return uid, sec_uid
         except Exception:
             pass
         try:
@@ -934,9 +939,10 @@ class YtDlpProvider(BaseProvider):
             if extractor:
                 headers_fn = getattr(extractor, "_generate_blockbuster_headers", None)
                 headers = headers_fn() if callable(headers_fn) else {}
+                user_url = f"https://www.tiktok.com/@{username}"
                 webpage = (
                     extractor._download_webpage(
-                        f"https://www.tiktok.com/@{username}",
+                        user_url,
                         username,
                         note=False,
                         errnote=False,
@@ -947,6 +953,29 @@ class YtDlpProvider(BaseProvider):
                     or ""
                 )
                 universal = extractor._get_universal_data(webpage, username) if webpage else None
+                solve_waf = getattr(extractor, "_solve_challenge_and_set_cookies", None)
+                if not universal and webpage and callable(solve_waf):
+                    try:
+                        solve_waf(webpage)
+                        webpage = (
+                            extractor._download_webpage(
+                                user_url,
+                                username,
+                                note=False,
+                                errnote=False,
+                                fatal=False,
+                                impersonate=True,
+                                headers=headers,
+                            )
+                            or ""
+                        )
+                        universal = (
+                            extractor._get_universal_data(webpage, username)
+                            if webpage
+                            else None
+                        )
+                    except ExtractorError as exc:
+                        logger.debug("TikTok story WAF solve failed for @%s: %s", username, exc)
                 user_obj = (
                     ((universal or {}).get("webapp.user-detail") or {})
                     .get("userInfo", {})
@@ -954,11 +983,23 @@ class YtDlpProvider(BaseProvider):
                     if isinstance(universal, dict)
                     else {}
                 )
-                if isinstance(user_obj, dict) and user_obj.get("id"):
-                    return str(user_obj["id"])
+                if isinstance(user_obj, dict):
+                    if user_obj.get("id"):
+                        uid = str(user_obj["id"])
+                    if user_obj.get("secUid"):
+                        sec_uid = str(user_obj["secUid"])
         except Exception:
             pass
-        return None
+        return uid, sec_uid
+
+    def _resolve_tiktok_author_id(
+        self,
+        ydl: yt_dlp.YoutubeDL,
+        username: str,
+    ) -> str | None:
+        """Resolve a numeric TikTok user/author ID for story enumeration."""
+        uid, _sec_uid = self._resolve_tiktok_identity(ydl, username)
+        return uid
 
     def _tiktok_story_post(
         self,
@@ -1150,6 +1191,7 @@ class YtDlpProvider(BaseProvider):
         warn: Callable[[str], None],
         seen_ids: set[str],
         known_author_id: str | None = None,
+        known_sec_uid: str | None = None,
         best_effort: bool = True,
     ) -> Iterator[Post]:
         """Discover active TikTok Stories via TikTok's web story endpoint using impersonation."""
@@ -1157,92 +1199,118 @@ class YtDlpProvider(BaseProvider):
             return
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                author_id = known_author_id or self._resolve_tiktok_author_id(ydl, username)
+                author_id = known_author_id
+                sec_uid = known_sec_uid
+                if not author_id or not sec_uid:
+                    resolved_uid, resolved_sec = self._resolve_tiktok_identity(ydl, username)
+                    author_id = author_id or resolved_uid
+                    sec_uid = sec_uid or resolved_sec
                 if not author_id:
                     if not best_effort:
                         warn(f"Could not resolve TikTok account ID for @{username} stories.")
                     return
                 ext = ydl.get_info_extractor("TikTokUser")
                 device_id = getattr(ext, "_DEVICE_ID", "7298765432109876543")
-                cursor: int | str = int(time.time() * 1000)
-                seen_cursors: set[str] = set()
-                for _page in range(10):
-                    if cancel_event.is_set():
-                        return
-                    cur_str = str(cursor)
-                    if cur_str in seen_cursors:
+                profile_ref = f"https://www.tiktok.com/@{username}"
+                # TikTok story/item_list expects cursor="0" with loadBackward="false"
+                # (passing current epoch ms with loadBackward="false" asks for future stories).
+                passes: list[tuple[str, int | str]] = [
+                    ("false", "0"),
+                    ("true", int(time.time() * 1000)),
+                ]
+                yielded_any = False
+                for pass_idx, (load_backward, initial_cursor) in enumerate(passes):
+                    if pass_idx > 0 and yielded_any:
                         break
-                    seen_cursors.add(cur_str)
-                    query = {
-                        "aid": "1988",
-                        "app_language": "en",
-                        "app_name": "tiktok_web",
-                        "browser_language": "en-US",
-                        "browser_name": "Mozilla",
-                        "browser_online": "true",
-                        "browser_platform": "Win32",
-                        "browser_version": "5.0 (Windows)",
-                        "channel": "tiktok_web",
-                        "cookie_enabled": "true",
-                        "count": "30",
-                        "cursor": cur_str,
-                        "device_id": device_id,
-                        "device_platform": "web_pc",
-                        "focus_state": "true",
-                        "from_page": "user",
-                        "history_len": "2",
-                        "is_fullscreen": "false",
-                        "is_page_visible": "true",
-                        "language": "en",
-                        "os": "windows",
-                        "priority_region": "",
-                        "referer": "",
-                        "region": "US",
-                        "screen_height": "1080",
-                        "screen_width": "1920",
-                        "tz_name": "UTC",
-                        "verifyFp": "verify_0123456",
-                        "webcast_language": "en",
-                        "authorId": author_id,
-                        "loadBackward": "false",
-                    }
-                    data = ext._download_json(
-                        "https://www.tiktok.com/api/story/item_list/",
-                        username,
-                        note=False,
-                        errnote=False,
-                        query=query,
-                        fatal=False,
-                    )
-                    if not isinstance(data, dict):
-                        break
-                    items = data.get("itemList") or data.get("stories") or []
-                    if not isinstance(items, list) or not items:
-                        break
-                    for raw_item in items:
+                    cursor: int | str = initial_cursor
+                    seen_cursors: set[str] = set()
+                    for _page in range(10):
                         if cancel_event.is_set():
                             return
-                        if not isinstance(raw_item, dict):
-                            continue
-                        sid = str(raw_item.get("id") or "")
-                        if sid and sid in seen_ids:
-                            continue
-                        if sid:
-                            seen_ids.add(sid)
-                        post = self._tiktok_story_post(
-                            raw_item,
-                            username=username,
-                            source_url=source_url,
-                            options=options,
+                        cur_str = str(cursor)
+                        if cur_str in seen_cursors:
+                            break
+                        seen_cursors.add(cur_str)
+                        query = {
+                            "aid": "1988",
+                            "app_language": "en",
+                            "app_name": "tiktok_web",
+                            "browser_language": "en-US",
+                            "browser_name": "Mozilla",
+                            "browser_online": "true",
+                            "browser_platform": "Win32",
+                            "browser_version": "5.0 (Windows)",
+                            "channel": "tiktok_web",
+                            "cookie_enabled": "true",
+                            "count": "30",
+                            "cursor": cur_str,
+                            "device_id": device_id,
+                            "device_platform": "web_pc",
+                            "focus_state": "true",
+                            "from_page": "user",
+                            "history_len": "2",
+                            "is_fullscreen": "false",
+                            "is_page_visible": "true",
+                            "language": "en",
+                            "os": "windows",
+                            "priority_region": "",
+                            "referer": profile_ref,
+                            "region": "US",
+                            "screen_height": "1080",
+                            "screen_width": "1920",
+                            "secUid": sec_uid or "",
+                            "tz_name": "UTC",
+                            "verifyFp": "verify_0123456",
+                            "webcast_language": "en",
+                            "authorId": author_id,
+                            "loadBackward": load_backward,
+                        }
+                        data = ext._download_json(
+                            "https://www.tiktok.com/api/story/item_list/",
+                            username,
+                            note=False,
+                            errnote=False,
+                            query=query,
+                            headers={"Referer": profile_ref},
+                            fatal=False,
                         )
-                        if post is not None:
-                            yield post
-                    if not data.get("HasMoreBefore"):
-                        break
-                    next_cur = data.get("MinCursor")
-                    if not next_cur:
-                        break
-                    cursor = next_cur
+                        if not isinstance(data, dict):
+                            break
+                        items = data.get("itemList") or data.get("stories") or []
+                        if not isinstance(items, list) or not items:
+                            if data.get("TotalCount") in (0, "0"):
+                                return
+                            break
+                        for raw_item in items:
+                            if cancel_event.is_set():
+                                return
+                            if not isinstance(raw_item, dict):
+                                continue
+                            sid = str(raw_item.get("id") or "")
+                            if sid and sid in seen_ids:
+                                continue
+                            if sid:
+                                seen_ids.add(sid)
+                            post = self._tiktok_story_post(
+                                raw_item,
+                                username=username,
+                                source_url=source_url,
+                                options=options,
+                            )
+                            if post is not None:
+                                yielded_any = True
+                                yield post
+                        if load_backward == "false":
+                            if not data.get("HasMoreAfter"):
+                                break
+                            next_cur = data.get("MaxCursor")
+                        else:
+                            if not data.get("HasMoreBefore"):
+                                break
+                            next_cur = data.get("MinCursor")
+                        if not next_cur:
+                            break
+                        cursor = next_cur
         except Exception as exc:
             if not best_effort:
                 warn(f"Could not fetch TikTok stories for @{username}: {exc}")
@@ -1567,6 +1635,16 @@ class YtDlpProvider(BaseProvider):
                         ),
                         None,
                     )
+                    known_sec_uid = next(
+                        (
+                            str(e.get("channel_id"))
+                            for e in entries
+                            if isinstance(e, dict)
+                            and isinstance(e.get("channel_id"), str)
+                            and str(e.get("channel_id")).startswith("MS4")
+                        ),
+                        None,
+                    )
                     emitted_stories = 0
                     for story_post in self._iter_tiktok_stories(
                         tt_user,
@@ -1577,6 +1655,7 @@ class YtDlpProvider(BaseProvider):
                         warn=warn,
                         seen_ids=seen_entries,
                         known_author_id=known_uid,
+                        known_sec_uid=known_sec_uid,
                         best_effort=True,
                     ):
                         yield story_post

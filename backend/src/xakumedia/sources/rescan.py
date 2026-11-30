@@ -316,6 +316,76 @@ def refresh_source_avatar(
     return source
 
 
+def _is_facebook_source_url(url: str | None) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    lowered = url.lower()
+    return "facebook.com/" in lowered or "fb.com/" in lowered or "fb.watch/" in lowered
+
+
+def repair_saved_facebook_sources(
+    repository: MediaRepository | None = None,
+    *,
+    fetch_remote: bool = False,
+) -> int:
+    """Canonicalize saved Facebook source URLs to root profile URLs and deduplicate rows."""
+    from ..providers.platforms.facebook import canonicalize_facebook_source_url
+
+    repo = repository or default_repository
+    changed = 0
+    for src in repo.list_saved_sources():
+        if not _is_facebook_source_url(src.url):
+            continue
+        canonical_url, fb_author, fb_title = canonicalize_facebook_source_url(
+            src.url, fetch_remote=fetch_remote
+        )
+        if not canonical_url or canonical_url == src.url:
+            continue
+
+        existing = repo.get_source_by_url(canonical_url)
+        if existing is not None and existing.id != src.id:
+            merged_tags = list(dict.fromkeys([*(existing.tags or []), *(src.tags or [])]))
+            existing.tags = merged_tags
+            if not _is_usable_avatar_url(existing.thumbnail_url) and _is_usable_avatar_url(
+                src.thumbnail_url
+            ):
+                existing.thumbnail_url = src.thumbnail_url
+            if fb_author and (not existing.author or existing.author.isdigit()):
+                existing.author = _clean_author(fb_author, existing.author)
+            if fb_title and (
+                not existing.title
+                or existing.title == existing.url
+                or existing.title.startswith("http")
+            ):
+                existing.title = fb_title
+            if src.last_scanned_at and (
+                not existing.last_scanned_at or src.last_scanned_at > existing.last_scanned_at
+            ):
+                existing.last_scanned_at = src.last_scanned_at
+            existing.last_item_count = max(
+                int(existing.last_item_count or 0),
+                int(src.last_item_count or 0),
+            )
+            enrich_source_metadata(existing, repository=repo, fetch_remote=False)
+            repo.save_source(existing)
+            repo.delete_saved_source(src.id)
+            changed += 1
+            continue
+
+        orig_url = src.url
+        src.url = canonical_url
+        if not src.platform:
+            src.platform = "Facebook"
+        if fb_author:
+            src.author = _clean_author(fb_author, src.author)
+        if fb_title and (not src.title or src.title == orig_url or src.title.startswith("http")):
+            src.title = fb_title
+        enrich_source_metadata(src, repository=repo, fetch_remote=False)
+        repo.save_source(src)
+        changed += 1
+    return changed
+
+
 def scan_source_url(url: str) -> tuple[ClassifiedUrl | None, list[MediaItem]]:
     """Scan and extract media items from a URL via unified providers or fallbacks."""
     classified: ClassifiedUrl | None = None
