@@ -399,8 +399,14 @@ class InstagramProvider(GalleryDlProvider):
         if not caption and title_fallback:
             caption = title_fallback
 
-        raw_ts = post_dict.get("taken_at") or post_dict.get("created_at")
+        raw_ts = (
+            post_dict.get("taken_at")
+            or post_dict.get("created_at")
+            or post_dict.get("imported_taken_at")
+        )
         pub_ts = extract_published_timestamp({"timestamp": raw_ts}) if raw_ts else None
+        if pub_ts is None and is_story and isinstance(post_dict.get("expiring_at"), (int, float)):
+            pub_ts = float(post_dict["expiring_at"]) - 86400.0
         created_at = datetime.fromtimestamp(pub_ts, tz=UTC) if pub_ts is not None else None
 
         product_type = str(post_dict.get("product_type") or "")
@@ -713,12 +719,15 @@ class InstagramProvider(GalleryDlProvider):
         except (AuthenticationError, AuthorizationError):
             if not best_effort:
                 raise
+            warn(
+                f"Skipped active Instagram stories for @{username}: logged-in Instagram "
+                "cookies are required (Settings → Cookies & Sessions)."
+            )
             return
         except Exception as exc:
             if not best_effort and state.posts_emitted == 0:
                 raise
-            if not best_effort:
-                warn(f"Could not fetch Instagram stories for @{username}: {exc}")
+            warn(f"Could not fetch Instagram stories for @{username}: {exc}")
             return
 
         for reel in reels:
@@ -830,12 +839,15 @@ class InstagramProvider(GalleryDlProvider):
         except (AuthenticationError, AuthorizationError):
             if not best_effort:
                 raise
+            warn(
+                f"Skipped Instagram highlights for @{username}: logged-in Instagram "
+                "cookies are required (Settings → Cookies & Sessions)."
+            )
             return
         except Exception as exc:
             if not best_effort and state.posts_emitted == 0:
                 raise
-            if not best_effort:
-                warn(f"Could not fetch Instagram highlights for @{username}: {exc}")
+            warn(f"Could not fetch Instagram highlights for @{username}: {exc}")
             return
 
         reel_ids = [str(hl["id"]) for hl in tray if isinstance(hl, dict) and hl.get("id")]

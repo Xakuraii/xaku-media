@@ -2163,4 +2163,34 @@ def test_facebook_story_highlights_discovery(monkeypatch: pytest.MonkeyPatch) ->
     assert filtered_owner == "AliceFB"
 
 
+def test_tiktok_story_post_extraction_and_date() -> None:
+    from xakumedia.providers.platforms.tiktok import TikTokProvider
+    from xakumedia.providers.ytdlp import is_collection_url
+
+    assert is_collection_url("https://www.tiktok.com/@creator/stories")
+    prov = TikTokProvider()
+    post = prov._tiktok_story_post(
+        {
+            "id": "7411223344",
+            "desc": "Daily story clip",
+            "createTime": 1775857398,
+            "author": {"uniqueId": "creator"},
+            "video": {
+                "playAddr": "https://cdn.example.com/story.mp4",
+                "width": 720,
+                "height": 1280,
+                "duration": 15,
+            },
+        },
+        username="creator",
+        source_url="https://www.tiktok.com/@creator",
+        options=ScanOptions(include_videos=True, include_images=True),
+    )
+    assert post is not None
+    assert post.provider_post_id == "7411223344"
+    assert post.created_at is not None
+    assert post.media_items[0].metadata_extra.get("is_story") is True
+    assert post.media_items[0].metadata_extra.get("published_timestamp") == 1775857398.0
+
+
 

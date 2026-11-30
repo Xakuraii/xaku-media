@@ -643,6 +643,21 @@ def test_tiktok_avatar_extraction_local_cache_and_rescan_refresh(
         assert rpc_res.error is None
         assert rpc_res.result["source"]["id"] == "tt-av-1"
         assert Path(rpc_res.result["source"]["cached_avatar_path"]).is_file()
+
+        # Saving a Facebook /reels or /photos URL stores canonical root profile URL
+        monkeypatch.setattr(
+            "xakumedia.providers.platforms.facebook.canonicalize_facebook_source_url",
+            lambda _u, **_kw: ("https://www.facebook.com/slkemneakag66", "slkemneakag66", "NI CH"),
+        )
+        fb_save = dispatcher.dispatch(
+            JsonRpcRequest(
+                id="fb-save",
+                method="save_source",
+                params={"url": "https://www.facebook.com/slkemneakag66/reels"},
+            )
+        )
+        assert fb_save.error is None
+        assert fb_save.result["source"]["url"] == "https://www.facebook.com/slkemneakag66"
     finally:
         default_config.cache_dir = orig_cache
         srv.shutdown()

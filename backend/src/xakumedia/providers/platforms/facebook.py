@@ -18,7 +18,7 @@ import httpx
 
 from ...core.logging import get_logger
 from ...exceptions.base import ExtractionError, XakuMediaError
-from ...models.media import MediaFormatInfo, MediaType
+from ...models.media import MediaFormatInfo, MediaItem, MediaType
 from ...models.post import Post, ProviderCapabilities, ScanOptions
 from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
@@ -58,6 +58,12 @@ VIDEOS_PAGINATION_DEFAULT_DOC_ID = "29643863005208862"
 TIMELINE_ROOT_QUERY_NAME = "ProfileCometTimelineListViewRootQuery"
 TIMELINE_ROOT_DEFAULT_DOC_ID = "29875146502090540"
 
+TIMELINE_FEED_QUERY_NAME = "ProfileCometTimelineFeedQuery"
+TIMELINE_FEED_DEFAULT_DOC_ID = "29130548556616574"
+
+TIMELINE_REFETCH_QUERY_NAME = "ProfileCometTimelineFeedRefetchQuery"
+TIMELINE_REFETCH_DEFAULT_DOC_ID = "29533161072987000"
+
 TILES_PAGINATION_QUERY_NAME = "ProfileCometTilesFeedPaginationQuery"
 TILES_PAGINATION_DEFAULT_DOC_ID = "28137111635965845"
 
@@ -80,6 +86,8 @@ _DOC_ID_CACHE: dict[str, str] = {
     REELS_PAGINATION_QUERY_NAME: REELS_PAGINATION_DEFAULT_DOC_ID,
     VIDEOS_PAGINATION_QUERY_NAME: VIDEOS_PAGINATION_DEFAULT_DOC_ID,
     TIMELINE_ROOT_QUERY_NAME: TIMELINE_ROOT_DEFAULT_DOC_ID,
+    TIMELINE_FEED_QUERY_NAME: TIMELINE_FEED_DEFAULT_DOC_ID,
+    TIMELINE_REFETCH_QUERY_NAME: TIMELINE_REFETCH_DEFAULT_DOC_ID,
     TILES_PAGINATION_QUERY_NAME: TILES_PAGINATION_DEFAULT_DOC_ID,
     HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME: HIGHLIGHTS_VIEW_PAGINATION_DEFAULT_DOC_ID,
     PHOTOS_PAGINATION_QUERY_NAME: PHOTOS_PAGINATION_DEFAULT_DOC_ID,
@@ -687,19 +695,31 @@ def _extract_caption_and_timestamp(
 
     ts: float | None = None
     tracking_raw = story.get("tracking")
-    if isinstance(tracking_raw, str) and "publish_time" in tracking_raw:
-        m = re.search(r'"publish_time":(\d+)', tracking_raw)
+    if isinstance(tracking_raw, str) and (
+        "publish_time" in tracking_raw or "creation_time" in tracking_raw
+    ):
+        m = re.search(r'"(?:publish_time|creation_time)":(\d+)', tracking_raw)
         if m:
             ts = float(m.group(1))
     if ts is None:
         for candidate in (
             media.get("created_time"),
             media.get("publish_time"),
+            media.get("creation_time"),
+            story.get("creation_time"),
+            story.get("created_time"),
             story.get("publish_time"),
         ):
+            if isinstance(candidate, bool) or candidate is None:
+                continue
             if isinstance(candidate, (int, float)) and candidate > 0:
                 ts = float(candidate)
                 break
+            if isinstance(candidate, str) and candidate.strip().isdigit():
+                num = float(candidate.strip())
+                if num > 0:
+                    ts = num
+                    break
     return caption, ts
 
 
@@ -1033,6 +1053,15 @@ class FacebookProvider(GalleryDlProvider):
         vdr = (media.get("videoDeliveryResponseFragment") or {}).get(
             "videoDeliveryResponseResult"
         ) or {}
+        if not formats:
+            for dm in vdr.get("dash_manifests") or []:
+                if not isinstance(dm, dict):
+                    continue
+                dm_xml = dm.get("manifest_xml")
+                if isinstance(dm_xml, str) and "<MPD" in dm_xml:
+                    formats, duration = parse_facebook_dash_mpd(dm_xml)
+                    if formats:
+                        break
         for item in vdr.get("progressive_urls") or []:
             if not isinstance(item, dict):
                 continue
@@ -1516,6 +1545,7 @@ class FacebookProvider(GalleryDlProvider):
                 dtsg=dtsg,
                 lsd=lsd,
                 query_name=REELS_PAGINATION_QUERY_NAME,
+                fallback_query_names=(GRID_PAGINATION_QUERY_NAME, VIDEOS_PAGINATION_QUERY_NAME),
                 node_id=col_id,
                 initial_conn=shorts_conn,
                 conn_keys=("aggregated_fb_shorts",),
@@ -1623,6 +1653,8 @@ class FacebookProvider(GalleryDlProvider):
         author_fallback = profile_base.rsplit("/", 1)[-1]
 
         all_videos_conn, page_id = _extract_connection_info(clean, "all_videos")
+        if all_videos_conn is None:
+            all_videos_conn, page_id = _extract_connection_info(clean, "latest_videos")
         if all_videos_conn and page_id:
             if not resume_cursor:
                 ssr_ids = [
@@ -1643,9 +1675,10 @@ class FacebookProvider(GalleryDlProvider):
                 dtsg=dtsg,
                 lsd=lsd,
                 query_name=VIDEOS_PAGINATION_QUERY_NAME,
+                fallback_query_names=(GRID_PAGINATION_QUERY_NAME,),
                 node_id=page_id,
                 initial_conn=all_videos_conn,
-                conn_keys=("all_videos",),
+                conn_keys=("all_videos", "latest_videos"),
                 variables_factory=lambda nid, cur: {
                     "alwaysIncludeAudioRooms": False,
                     "count": 20,
@@ -1672,9 +1705,13 @@ class FacebookProvider(GalleryDlProvider):
                     state=state,
                     seen_video_ids=seen_video_ids,
                 )
-            return
+            if cancel_event.is_set() or state.limit_reached():
+                return
 
-        # Personal profiles expose uploaded videos under /videos_by.
+        # Personal profiles expose uploaded videos under /videos_by (distinct pageItems
+        # collection). Avoid re-scraping suggested footer IDs when /videos already ran.
+        if all_videos_conn and page_id:
+            return
         videos_by_url = f"{profile_base}/videos_by"
         try:
             vb_resp = extractor.request(videos_by_url, fatal=False)
@@ -1692,7 +1729,7 @@ class FacebookProvider(GalleryDlProvider):
             if vb_conn is None or not vb_col_id:
                 vb_conn, vb_col_id = _extract_connection_info(vb_clean, "all_videos")
 
-            if vb_conn and vb_col_id:
+            if vb_conn and vb_col_id and vb_col_id != page_id:
                 base_vb_vars = {
                     k: v
                     for k, v in (vb_preload or preload_vars).items()
@@ -1863,7 +1900,7 @@ class FacebookProvider(GalleryDlProvider):
         needs_gql = not initial_stories or any(
             not (s.get("attachments") or s.get("media")) for s in initial_stories
         )
-        if needs_gql and dtsg and lsd:
+        if needs_gql and lsd:
             m_pre = re.search(
                 r'"adp_StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader_[^"]+",'
                 r'"queryID":"(\d+)","variables":(\{.*?\}),'
@@ -1895,7 +1932,7 @@ class FacebookProvider(GalleryDlProvider):
                 }
             raw_gql = self._graphql_post_raw(
                 extractor,
-                fb_dtsg=dtsg,
+                fb_dtsg=dtsg or "",
                 lsd=lsd,
                 friendly_name=STORIES_CONTENT_QUERY_NAME,
                 doc_id=doc_id,
@@ -2138,8 +2175,28 @@ class FacebookProvider(GalleryDlProvider):
             r'"queryName":"ProfileCometTimelineListViewRootQuery"',
             clean,
         )
-        if dtsg and lsd:
+        m_hdr_pre = re.search(
+            r'"adp_ProfileCometHeaderQueryRelayPreloader_[^"]+",'
+            r'"queryID":"(\d+)","variables":(\{.*?\}),'
+            r'"queryName":"ProfileCometHeaderQuery"',
+            clean,
+        )
+        if lsd:
+            dtsg_token = dtsg or ""
             try:
+                if m_hdr_pre:
+                    hdr_raw = self._graphql_post_raw(
+                        extractor,
+                        fb_dtsg=dtsg_token,
+                        lsd=lsd,
+                        friendly_name="ProfileCometHeaderQuery",
+                        doc_id=m_hdr_pre.group(1),
+                        variables=json.loads(m_hdr_pre.group(2)),
+                        referer=profile_base,
+                    )
+                    if hdr_raw:
+                        payloads.extend(_parse_ndjson_chunks(hdr_raw))
+
                 variables = json.loads(m_pre.group(2)) if m_pre else {}
                 target_uid = str(variables.get("userID") or "")
                 has_next, cursor, ssr_uid = _find_tile_page_info(payloads)
@@ -2148,7 +2205,7 @@ class FacebookProvider(GalleryDlProvider):
                 if not cursor and m_pre:
                     raw_gql = self._graphql_post_raw(
                         extractor,
-                        fb_dtsg=dtsg,
+                        fb_dtsg=dtsg_token,
                         lsd=lsd,
                         friendly_name=TIMELINE_ROOT_QUERY_NAME,
                         doc_id=m_pre.group(1),
@@ -2166,12 +2223,16 @@ class FacebookProvider(GalleryDlProvider):
                     "ProfileCometFeaturedHighlightsPortraitAspectRatioGKrelayprovider"
                 )
                 tiles_doc_id = _resolve_doc_id_from_bundles(clean, TILES_PAGINATION_QUERY_NAME)
-                for _ in range(8):
+                seen_tile_cursors: set[str] = set()
+                for _ in range(40):
                     if not has_next or not cursor or not target_uid or cancel_event.is_set():
                         break
+                    if cursor in seen_tile_cursors:
+                        break
+                    seen_tile_cursors.add(cursor)
                     tile_raw = self._graphql_post_raw(
                         extractor,
-                        fb_dtsg=dtsg,
+                        fb_dtsg=dtsg_token,
                         lsd=lsd,
                         friendly_name=TILES_PAGINATION_QUERY_NAME,
                         doc_id=tiles_doc_id,
@@ -2196,18 +2257,20 @@ class FacebookProvider(GalleryDlProvider):
                     cursor = next_cursor
                     has_next = next_has
 
-                # Paginate horizontal Featured Highlights carousel when >3 highlights exist.
+                # Paginate horizontal Featured Highlights carousel safely.
                 hscroll_doc_id = _resolve_doc_id_from_bundles(
                     clean, HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME
                 )
                 for view_id, h_cursor in _find_highlight_hscroll_views(payloads):
                     cur_h: str | None = h_cursor
-                    for _ in range(5):
-                        if not cur_h or cancel_event.is_set():
+                    seen_h_cursors: set[str] = set()
+                    for _ in range(40):
+                        if not cur_h or cur_h in seen_h_cursors or cancel_event.is_set():
                             break
+                        seen_h_cursors.add(cur_h)
                         h_raw = self._graphql_post_raw(
                             extractor,
-                            fb_dtsg=dtsg,
+                            fb_dtsg=dtsg_token,
                             lsd=lsd,
                             friendly_name=HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME,
                             doc_id=hscroll_doc_id,
@@ -2687,9 +2750,11 @@ class FacebookProvider(GalleryDlProvider):
         on_page: PageCallback | None,
         state: _DiscoveryState,
         extractor: Any | None = None,
+        seen_photo_keys: set[str] | None = None,
     ) -> Iterator[Post]:
         """Discover profile photos, albums, and avatars quickly without dropping media."""
-        seen_photo_keys: set[str] = set()
+        if seen_photo_keys is None:
+            seen_photo_keys = set()
         seen_album_keys: set[str] = set()
         photos_status: dict[str, Any] = {"count": 0, "complete": False}
 
@@ -2745,6 +2810,298 @@ class FacebookProvider(GalleryDlProvider):
             except Exception as exc:
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc}")
 
+    def _iter_profile_timeline_media(
+        self,
+        profile_base: str,
+        extractor: Any,
+        *,
+        options: ScanOptions,
+        cancel_event: threading.Event,
+        warn: WarningCallback,
+        on_page: PageCallback | None,
+        state: _DiscoveryState,
+        seen_video_ids: set[str],
+        seen_photo_keys: set[str],
+    ) -> Iterator[Post]:
+        """Discover own timeline photos, albums, videos, and reels missed by tabs."""
+        try:
+            resp = extractor.request(profile_base, fatal=False)
+        except Exception:
+            return
+        if getattr(resp, "status_code", 200) >= 400:
+            return
+
+        html_text = getattr(resp, "text", "") or ""
+        clean = html_text.replace("\\/", "/")
+        dtsg, lsd, _ = _extract_tokens_and_preload_vars(clean)
+        if not lsd:
+            return
+
+        m_pre = re.search(
+            r'"adp_ProfileCometTimelineFeedQueryRelayPreloader_[^"]+",'
+            r'"queryID":"(\d+)","variables":(\{.*?\}),'
+            r'"queryName":"ProfileCometTimelineFeedQuery"',
+            clean,
+        )
+        if not m_pre:
+            return
+
+        try:
+            feed_vars = json.loads(m_pre.group(2))
+        except Exception:
+            return
+        if not isinstance(feed_vars, dict):
+            return
+
+        profile_uid = str(
+            feed_vars.get("userID") or feed_vars.get("id") or ""
+        ).strip()
+        if not profile_uid:
+            m_uid = re.search(r'"userID":"(\d+)"', clean)
+            profile_uid = m_uid.group(1) if m_uid else ""
+
+        author_fallback = profile_base.rsplit("/", 1)[-1]
+        m_title = re.search(r"<title>([^<|]+)", html_text)
+        if m_title:
+            candidate = html_lib.unescape(m_title.group(1)).strip()
+            if candidate and candidate.lower() != "facebook":
+                author_fallback = candidate
+
+        def _extract_feed_page_info(chunks: list[Any]) -> dict[str, Any] | None:
+            found: dict[str, Any] | None = None
+            stack = list(chunks)
+            while stack:
+                node = stack.pop()
+                if isinstance(node, list):
+                    stack.extend(node)
+                elif isinstance(node, dict):
+                    pinfo = node.get("page_info")
+                    if isinstance(pinfo, dict) and "has_next_page" in pinfo:
+                        found = pinfo
+                    for val in node.values():
+                        if isinstance(val, (dict, list)):
+                            stack.append(val)
+            return found
+
+        def _collect_own_timeline_nodes(
+            chunks: list[dict[str, Any]],
+        ) -> Iterator[tuple[dict[str, Any], float | None, str | None]]:
+            for chunk in chunks:
+                path = chunk.get("path") or []
+                if isinstance(path, list) and any(
+                    seg in ("attached_story", "shared_from") for seg in path
+                ):
+                    continue
+                stack = [chunk.get("data")]
+                while stack:
+                    obj = stack.pop()
+                    if isinstance(obj, list):
+                        stack.extend(obj)
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    tn = obj.get("__typename")
+                    if tn in ("Photo", "Video") and obj.get("id"):
+                        owner = obj.get("owner") if isinstance(obj.get("owner"), dict) else {}
+                        owner_id = str(owner.get("id") or "").strip()
+                        if owner_id and profile_uid and owner_id != profile_uid:
+                            continue
+                        if tn == "Video":
+                            has_inline_streams = bool(
+                                obj.get("videoDeliveryLegacyFields")
+                                or obj.get("videoDeliveryResponseFragment")
+                                or obj.get("playable_url")
+                                or obj.get("browser_native_hd_url")
+                            )
+                            if not has_inline_streams and owner_id != profile_uid:
+                                continue
+                        _, node_ts = _extract_caption_and_timestamp(obj, obj)
+                        yield obj, node_ts, (
+                            str(owner.get("name"))
+                            if owner.get("name")
+                            else None
+                        )
+                        continue
+                    for k, val in obj.items():
+                        if k in ("attached_story", "shared_from"):
+                            continue
+                        if isinstance(val, (dict, list)):
+                            stack.append(val)
+
+        query_vars = dict(feed_vars)
+        query_vars["count"] = 8
+        dtsg_token = dtsg or ""
+        refetch_doc_id = _resolve_doc_id_from_bundles(clean, TIMELINE_REFETCH_QUERY_NAME)
+
+        raw = self._graphql_post_raw(
+            extractor,
+            fb_dtsg=dtsg_token,
+            lsd=lsd,
+            friendly_name=TIMELINE_FEED_QUERY_NAME,
+            doc_id=m_pre.group(1),
+            variables=query_vars,
+            referer=profile_base,
+        )
+        if not raw:
+            return
+
+        seen_cursors: set[str] = set()
+        page_index = 0
+        current_chunks = _parse_ndjson_chunks(raw)
+        while current_chunks and not cancel_event.is_set() and not state.limit_reached():
+            page_index += 1
+            if on_page is not None:
+                on_page(page_index)
+                state.page_reported = True
+
+            for media, node_ts, owner_name in _collect_own_timeline_nodes(current_chunks):
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                tn = media.get("__typename")
+                mid = str(media.get("id") or "")
+                if not mid:
+                    continue
+                if tn == "Video":
+                    if not options.include_videos or mid in seen_video_ids:
+                        continue
+                    seen_video_ids.add(mid)
+                    formats, duration = self._extract_formats_from_media_dict(media)
+                    post_url = str(
+                        media.get("permalink_url")
+                        or f"https://www.facebook.com/watch/?v={mid}"
+                    )
+                    thumb = _extract_thumbnail_from_media(media)
+                    caption, _ = _extract_caption_and_timestamp(media, media)
+                    post = None
+                    if formats:
+                        post = self._build_video_post_from_formats(
+                            video_id=mid,
+                            source_url=profile_base,
+                            post_url=post_url,
+                            author=owner_name or author_fallback,
+                            title=caption,
+                            thumbnail_url=thumb,
+                            formats=formats,
+                            duration_seconds=duration,
+                            published_ts=node_ts,
+                            width=media.get("width")
+                            if isinstance(media.get("width"), int)
+                            else None,
+                            height=media.get("height")
+                            if isinstance(media.get("height"), int)
+                            else None,
+                        )
+                    if post is None:
+                        fallback_posts = self._extract_single_facebook_video(
+                            post_url,
+                            extractor,
+                            fallback_author=owner_name or author_fallback,
+                            warn=warn,
+                        )
+                        if fallback_posts:
+                            post = fallback_posts[0]
+                    if post is not None:
+                        state.posts_emitted += 1
+                        state.media_count += len(post.media_items)
+                        yield post
+                elif tn == "Photo" and options.include_images:
+                    img_obj = (
+                        media.get("viewer_image")
+                        or media.get("photo_image")
+                        or media.get("image")
+                        or {}
+                    )
+                    img_uri = (
+                        str(img_obj.get("uri"))
+                        if isinstance(img_obj, dict) and img_obj.get("uri")
+                        else ""
+                    )
+                    if not img_uri or mid in seen_photo_keys or img_uri in seen_photo_keys:
+                        continue
+                    seen_photo_keys.add(mid)
+                    seen_photo_keys.add(img_uri)
+                    photo_url = str(
+                        media.get("url")
+                        or f"https://www.facebook.com/photo/?fbid={mid}"
+                    )
+                    caption, _ = _extract_caption_and_timestamp(media, media)
+                    post = self._build_story_image_post(
+                        photo_id=mid,
+                        image_url=img_uri,
+                        source_url=profile_base,
+                        post_url=photo_url,
+                        author=owner_name or author_fallback,
+                        title=caption or f"Facebook Photo {mid}",
+                        published_ts=node_ts,
+                        width=img_obj.get("width")
+                        if isinstance(img_obj, dict) and isinstance(img_obj.get("width"), int)
+                        else None,
+                        height=img_obj.get("height")
+                        if isinstance(img_obj, dict) and isinstance(img_obj.get("height"), int)
+                        else None,
+                    )
+                    group_key = f"facebook:photo:{mid}"
+                    post.metadata_extra["group_key"] = group_key
+                    post.media_items[0].metadata_extra["post_key"] = group_key
+                    state.posts_emitted += 1
+                    state.media_count += len(post.media_items)
+                    yield post
+
+            pinfo = _extract_feed_page_info(current_chunks)
+            next_cur = (pinfo or {}).get("end_cursor")
+            has_next = bool((pinfo or {}).get("has_next_page"))
+            if (
+                not has_next
+                or not isinstance(next_cur, str)
+                or not next_cur
+                or next_cur in seen_cursors
+                or page_index >= 50
+                or not refetch_doc_id
+            ):
+                break
+            seen_cursors.add(next_cur)
+            next_vars = {
+                **query_vars,
+                "cursor": next_cur,
+                "id": profile_uid or query_vars.get("id"),
+            }
+            next_raw = self._graphql_post_raw(
+                extractor,
+                fb_dtsg=dtsg_token,
+                lsd=lsd,
+                friendly_name=TIMELINE_REFETCH_QUERY_NAME,
+                doc_id=refetch_doc_id,
+                variables=next_vars,
+                referer=profile_base,
+            )
+            current_chunks = _parse_ndjson_chunks(next_raw) if next_raw else []
+
+    def hydrate_media_timestamp(self, media_item: MediaItem) -> float | None:
+        """Lazily fetch the publish timestamp for a Facebook photo/reel when missing."""
+        existing = (media_item.metadata_extra or {}).get("published_timestamp")
+        if isinstance(existing, (int, float)) and existing > 0:
+            return float(existing)
+        target_url = media_item.post_url or ""
+        if not target_url or "facebook.com" not in target_url.lower():
+            return None
+        try:
+            extractor = self._prepare_extractor("https://www.facebook.com/reel/0")
+            resp = extractor.request(target_url, fatal=False)
+            html_text = getattr(resp, "text", "") or ""
+            clean = html_text.replace("\\/", "/")
+            m = re.search(
+                r'"publish_time":(\d+)|"created_time":(\d+)|"creation_time":(\d+)',
+                clean,
+            )
+            if m:
+                ts = float(m.group(1) or m.group(2) or m.group(3))
+                if ts > 0:
+                    media_item.metadata_extra["published_timestamp"] = ts
+                    return ts
+        except Exception:
+            return None
+        return None
+
     def iter_posts(
         self,
         url: str,
@@ -2793,6 +3150,7 @@ class FacebookProvider(GalleryDlProvider):
             return
 
         if target.scope in ("reels", "videos", "profile") and target.profile_base:
+            seen_photo_keys: set[str] = set()
             extractor = self._warm_facebook_session(target.profile_base)
             if getattr(extractor, "_xaku_session_expired", False):
                 warn(
@@ -2853,7 +3211,32 @@ class FacebookProvider(GalleryDlProvider):
                     on_page=on_page,
                     state=state,
                     extractor=extractor,
+                    seen_photo_keys=seen_photo_keys,
                 )
+
+            if (
+                target.scope == "profile"
+                and not cancel_event.is_set()
+                and not state.limit_reached()
+            ):
+                try:
+                    yield from self._iter_profile_timeline_media(
+                        target.profile_base,
+                        extractor,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        on_page=on_page,
+                        state=state,
+                        seen_video_ids=seen_video_ids,
+                        seen_photo_keys=seen_photo_keys,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Facebook timeline sweep skipped for %s: %s",
+                        target.profile_base,
+                        exc,
+                    )
 
             if state.posts_emitted == 0:
                 raise self._no_media_error(safe_url)
@@ -2907,3 +3290,158 @@ class FacebookProvider(GalleryDlProvider):
 
         if state.posts_emitted == 0:
             raise self._no_media_error(safe_url)
+
+
+def _extract_profile_slug_or_url_from_html(
+    html_text: str,
+    final_url: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract canonical Facebook profile URL + display title from profile or media HTML."""
+    clean = html_text.replace("\\/", "/") if html_text else ""
+    display_name: str | None = None
+
+    m_title = re.search(r"<title>([^<|]+)", html_text or "")
+    if m_title:
+        cand = html_lib.unescape(m_title.group(1)).strip()
+        if cand and cand.lower() not in ("facebook", "watch", "reels"):
+            display_name = cand
+
+    def _clean_profile_url(raw_url: str | None) -> str | None:
+        if not raw_url or not isinstance(raw_url, str):
+            return None
+        parsed = _parse_facebook_url(raw_url.strip())
+        if parsed.profile_base:
+            return parsed.profile_base
+        try:
+            u = urlsplit(raw_url.strip())
+        except ValueError:
+            return None
+        host = (u.hostname or "").lower()
+        if host not in FACEBOOK_HOSTS and not host.endswith(".facebook.com"):
+            return None
+        segs = [s for s in u.path.split("/") if s]
+        if len(segs) == 1 and segs[0].lower() not in _RE_NON_PROFILE_SEGMENTS:
+            return f"https://www.facebook.com/{segs[0]}"
+        if segs and segs[0].lower() == "profile.php":
+            pid = (parse_qs(u.query).get("id") or [""])[0].strip()
+            if pid:
+                return f"https://www.facebook.com/{pid}"
+        return None
+
+    # Prefer explicit vanity slug / profile_url / canonical link on profile pages.
+    for pat in (
+        r'"profile_url":"(https://(?:www\.)?facebook\.com/[^"]+)"',
+        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?facebook\.com/[^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\'](https://(?:www\.)?facebook\.com/[^"\']+)["\']',
+    ):
+        for match in re.findall(pat, clean, re.IGNORECASE):
+            prof = _clean_profile_url(match)
+            if prof and not prof.rsplit("/", 1)[-1].isdigit():
+                return prof, display_name
+
+    m_vanity = re.search(r'"vanity":"([A-Za-z0-9_.]+)"', clean)
+    if m_vanity and m_vanity.group(1).lower() not in _RE_NON_PROFILE_SEGMENTS:
+        return f"https://www.facebook.com/{m_vanity.group(1)}", display_name
+
+    # Owner / actor / story_bucket_owner objects on album / photo / reel / story pages.
+    for key in ("story_bucket_owner", "video_owner", "owner", "user"):
+        obj = _extract_json_object_after(clean, key)
+        if isinstance(obj, dict):
+            prof = _clean_profile_url(obj.get("url") or obj.get("profile_url"))
+            name = obj.get("name") or obj.get("short_name")
+            if isinstance(name, str) and name.strip() and not display_name:
+                display_name = name.strip()
+            if prof:
+                return prof, display_name
+            oid = obj.get("id")
+            if isinstance(oid, (str, int)) and str(oid).isdigit():
+                return f"https://www.facebook.com/{oid}", display_name
+
+    for m_actor in re.finditer(
+        r'"actors":\[\{"__typename":"(?:User|Page)"[^\}]*"(?:id|url)":"([^"]+)"',
+        clean,
+    ):
+        val = m_actor.group(1)
+        prof = _clean_profile_url(val) if val.startswith("http") else (
+            f"https://www.facebook.com/{val}" if val.isdigit() else None
+        )
+        if prof:
+            return prof, display_name
+
+    if final_url:
+        prof = _clean_profile_url(final_url)
+        if prof:
+            return prof, display_name
+
+    return None, display_name
+
+
+def canonicalize_facebook_source_url(
+    url: str,
+    *,
+    fetch_remote: bool = True,
+    extractor: Any | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Return ``(canonical_profile_url, author_slug, display_title)`` for a Facebook URL.
+
+    Rewrites profile subtabs (``/reels``, ``/photos``, ``/photos_by``, ``/videos``,
+    ``/profile.php?id=...&sk=...``) offline, and when ``fetch_remote=True`` resolves
+    albums (``/media/set/?set=...``), photos, reels, videos, stories, and numeric IDs
+    to the owner's fresh canonical Facebook profile URL (e.g. ``https://www.facebook.com/<user>``).
+    """
+    stripped = (url or "").strip()
+    if not stripped:
+        return stripped, None, None
+    try:
+        host = (urlsplit(stripped).hostname or "").lower()
+    except ValueError:
+        return stripped, None, None
+    if host not in FACEBOOK_HOSTS and not host.endswith(".facebook.com"):
+        return stripped, None, None
+
+    parsed = _parse_facebook_url(stripped)
+    candidate = parsed.profile_base
+    display_title: str | None = None
+
+    needs_remote = fetch_remote and (
+        candidate is None or candidate.rsplit("/", 1)[-1].isdigit()
+    )
+    if needs_remote:
+        try:
+            ext = extractor or FacebookProvider()._prepare_extractor(
+                "https://www.facebook.com/reel/0"
+            )
+            probe_target = candidate or stripped
+            resp = ext.request(probe_target, fatal=False)
+            html_text = getattr(resp, "text", "") or ""
+            final_url = str(getattr(resp, "url", "") or probe_target)
+            resolved_prof, resolved_name = _extract_profile_slug_or_url_from_html(
+                html_text, final_url=final_url
+            )
+            if resolved_name:
+                display_title = resolved_name
+            if resolved_prof:
+                candidate = resolved_prof
+                # If owner resolved to a numeric ID on an album/reel/photo page,
+                # follow once to resolve any public vanity username slug.
+                if candidate.rsplit("/", 1)[-1].isdigit() and probe_target != candidate:
+                    resp2 = ext.request(candidate, fatal=False)
+                    prof2, name2 = _extract_profile_slug_or_url_from_html(
+                        getattr(resp2, "text", "") or "",
+                        final_url=str(getattr(resp2, "url", "") or candidate),
+                    )
+                    if prof2:
+                        candidate = prof2
+                    if name2:
+                        display_title = name2
+        except Exception:
+            pass
+
+    final_url = candidate or stripped
+    tail = final_url.rstrip("/").rsplit("/", 1)[-1]
+    author_slug = (
+        tail
+        if (candidate and tail and tail.lower() not in _RE_NON_PROFILE_SEGMENTS)
+        else None
+    )
+    return final_url, author_slug, display_title

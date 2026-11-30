@@ -96,6 +96,7 @@ _TRANSIENT_YTDLP_MARKERS = (
 )
 _CHANNEL_TABS = ("videos", "shorts", "streams")
 _TIKTOK_PROFILE_PATH = re.compile(r"^/@([^/]+)(?:/videos)?/?$")
+_TIKTOK_STORIES_PATH = re.compile(r"^/@([^/]+)/stor(?:y|ies)/?$", re.IGNORECASE)
 _TIKTOK_PHOTO_PATH = re.compile(r"^/(@[^/]+)/photo/(\d+)")
 
 
@@ -172,7 +173,10 @@ def is_collection_url(url: str) -> bool:
     if host in VIDEO_HOSTS:
         return "/playlist" in parts.path or "/channel" in parts.path or "/user" in parts.path
     if host in TIKTOK_HOSTS:
-        return _TIKTOK_PROFILE_PATH.match(parts.path) is not None
+        return (
+            _TIKTOK_PROFILE_PATH.match(parts.path) is not None
+            or _TIKTOK_STORIES_PATH.match(parts.path) is not None
+        )
     return False
 
 
@@ -181,6 +185,9 @@ def enumerate_url(url: str) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     if host in TIKTOK_HOSTS:
+        story_match = _TIKTOK_STORIES_PATH.match(parts.path)
+        if story_match:
+            return f"https://www.tiktok.com/@{story_match.group(1)}/stories"
         match = _TIKTOK_PROFILE_PATH.match(parts.path)
         if match:
             return f"https://www.tiktok.com/@{match.group(1)}"
@@ -903,6 +910,345 @@ class YtDlpProvider(BaseProvider):
             page_url, source_url, info, video_id, warn
         )
 
+    def _resolve_tiktok_author_id(
+        self,
+        ydl: yt_dlp.YoutubeDL,
+        username: str,
+    ) -> str | None:
+        """Resolve a numeric TikTok user/author ID for story enumeration."""
+        try:
+            res = ydl.urlopen(f"https://www.tiktok.com/embed/@{username}")
+            html = res.read().decode("utf-8", errors="replace")
+            m = re.search(
+                r'"uid":"(\d+)"|"userInfo":\{"user":\{"id":"(\d+)"|"authorId":"(\d+)"',
+                html,
+            )
+            if m:
+                uid = next((g for g in m.groups() if g), None)
+                if uid:
+                    return uid
+        except Exception:
+            pass
+        try:
+            extractor = ydl.get_info_extractor("TikTokUser")
+            if extractor:
+                headers_fn = getattr(extractor, "_generate_blockbuster_headers", None)
+                headers = headers_fn() if callable(headers_fn) else {}
+                webpage = (
+                    extractor._download_webpage(
+                        f"https://www.tiktok.com/@{username}",
+                        username,
+                        note=False,
+                        errnote=False,
+                        fatal=False,
+                        impersonate=True,
+                        headers=headers,
+                    )
+                    or ""
+                )
+                universal = extractor._get_universal_data(webpage, username) if webpage else None
+                user_obj = (
+                    ((universal or {}).get("webapp.user-detail") or {})
+                    .get("userInfo", {})
+                    .get("user", {})
+                    if isinstance(universal, dict)
+                    else {}
+                )
+                if isinstance(user_obj, dict) and user_obj.get("id"):
+                    return str(user_obj["id"])
+        except Exception:
+            pass
+        return None
+
+    def _tiktok_story_post(
+        self,
+        item_data: dict[str, Any],
+        *,
+        username: str,
+        source_url: str,
+        options: ScanOptions,
+    ) -> Post | None:
+        """Build a Post from one TikTok story item returned by ``story/item_list``."""
+        sid = str(item_data.get("id") or "").strip()
+        if not sid:
+            return None
+        author_obj = item_data.get("author") if isinstance(item_data.get("author"), dict) else {}
+        author = str(author_obj.get("uniqueId") or username or "tiktok")
+        page_url = f"https://www.tiktok.com/@{author}/video/{sid}"
+        caption = item_data.get("desc") or f"TikTok Story {sid}"
+        published_ts = extract_published_timestamp(item_data)
+        created_at = (
+            datetime.fromtimestamp(published_ts, tz=UTC)
+            if published_ts is not None
+            else None
+        )
+        avatar = (
+            author_obj.get("avatarLarger")
+            or author_obj.get("avatarMedium")
+            or author_obj.get("avatarThumb")
+        )
+
+        # Photo / slideshow story
+        if isinstance(item_data.get("imagePost"), dict) and options.include_images:
+            slide_items = self._tiktok_slideshow_items(
+                item_data,
+                author,
+                caption,
+                sid,
+                page_url,
+                published_ts=published_ts,
+            )
+            if slide_items:
+                for it in slide_items:
+                    it.metadata_extra["is_story"] = True
+                if isinstance(avatar, str) and avatar.strip():
+                    slide_items[0].metadata_extra["author_avatar"] = avatar.strip()
+                return make_post(
+                    provider=self.name,
+                    source_url=source_url,
+                    post_key=f"tiktok:story:{sid}",
+                    provider_post_id=sid,
+                    author=author,
+                    title=caption,
+                    media_items=slide_items,
+                    post_url=page_url,
+                    created_at=created_at,
+                    metadata_extra={"extractor": "TikTok", "is_story": True},
+                )
+
+        # Video story
+        if not options.include_videos:
+            return None
+        video_obj = item_data.get("video") if isinstance(item_data.get("video"), dict) else {}
+        if not video_obj:
+            return None
+        formats: list[MediaFormatInfo] = []
+        seen_urls: set[str] = set()
+        req_headers = {"Referer": "https://www.tiktok.com/"}
+
+        def _push_url(
+            raw_u: Any,
+            *,
+            fmt_id: str,
+            width: Any = None,
+            height: Any = None,
+            note: str = "story",
+        ) -> None:
+            if isinstance(raw_u, list):
+                for candidate in raw_u:
+                    _push_url(candidate, fmt_id=fmt_id, width=width, height=height, note=note)
+                return
+            if not isinstance(raw_u, str) or not raw_u.startswith("http") or raw_u in seen_urls:
+                return
+            seen_urls.add(raw_u)
+            w_val = int(width) if isinstance(width, int) and width > 0 else None
+            h_val = int(height) if isinstance(height, int) and height > 0 else None
+            existing_ids = {f.format_id for f in formats}
+            safe_fmt_id = fmt_id if fmt_id not in existing_ids else f"{fmt_id}-{len(formats)}"
+            formats.append(
+                MediaFormatInfo(
+                    format_id=safe_fmt_id,
+                    container="mp4",
+                    resolution=f"{h_val}p" if h_val else None,
+                    video_codec="h264",
+                    audio_codec="aac",
+                    width=w_val,
+                    height=h_val,
+                    is_direct_stream=True,
+                    url=raw_u,
+                    requires_merge=False,
+                    format_note=note,
+                    http_headers=req_headers,
+                )
+            )
+
+        for entry in video_obj.get("bitrateInfo") or []:
+            if not isinstance(entry, dict):
+                continue
+            pa = entry.get("PlayAddr") if isinstance(entry.get("PlayAddr"), dict) else {}
+            _push_url(
+                pa.get("UrlList"),
+                fmt_id=str(entry.get("GearName") or "mp4"),
+                width=pa.get("Width") or video_obj.get("width"),
+                height=pa.get("Height") or video_obj.get("height"),
+                note=str(entry.get("QualityType") or "story"),
+            )
+        _push_url(
+            video_obj.get("downloadAddr") or video_obj.get("playAddr"),
+            fmt_id="default",
+            width=video_obj.get("width"),
+            height=video_obj.get("height"),
+        )
+        if not formats:
+            return None
+
+        formats.sort(key=lambda f: f.resolution_sort_key, reverse=True)
+        best = formats[0]
+        thumb = (
+            video_obj.get("cover")
+            or video_obj.get("originCover")
+            or video_obj.get("dynamicCover")
+        )
+        duration = video_obj.get("duration")
+        item_meta: dict[str, Any] = {
+            "extractor": "TikTok",
+            "is_story": True,
+            "formats_available": len(formats),
+        }
+        if published_ts is not None:
+            item_meta["published_timestamp"] = published_ts
+        if isinstance(avatar, str) and avatar.strip():
+            item_meta["author_avatar"] = avatar.strip()
+        thumb_url = str(thumb) if isinstance(thumb, str) and thumb.startswith("http") else None
+        dur_secs = (
+            float(duration)
+            if isinstance(duration, (int, float)) and duration > 0
+            else None
+        )
+        item = make_media_item(
+            provider=self.name,
+            source_url=source_url,
+            media_url=best.url or page_url,
+            media_type=MediaType.VIDEO,
+            post_id="",
+            title=caption,
+            author=author,
+            thumbnail_url=thumb_url,
+            duration_seconds=dur_secs,
+            width=best.width,
+            height=best.height,
+            extension="mp4",
+            mime_type="video/mp4",
+            format_info=best,
+            provider_media_id=sid,
+            post_url=page_url,
+            attachment_index=0,
+            metadata_extra=item_meta,
+        )
+        item.available_formats = formats
+        return make_post(
+            provider=self.name,
+            source_url=source_url,
+            post_key=f"tiktok:story:{sid}",
+            provider_post_id=sid,
+            author=author,
+            title=caption,
+            media_items=[item],
+            post_url=page_url,
+            created_at=created_at,
+            metadata_extra={"extractor": "TikTok", "is_story": True},
+        )
+
+    def _iter_tiktok_stories(
+        self,
+        username: str,
+        *,
+        source_url: str,
+        ydl_opts: dict[str, Any],
+        options: ScanOptions,
+        cancel_event: threading.Event,
+        warn: Callable[[str], None],
+        seen_ids: set[str],
+        known_author_id: str | None = None,
+        best_effort: bool = True,
+    ) -> Iterator[Post]:
+        """Discover active TikTok Stories via TikTok's web story endpoint using impersonation."""
+        if cancel_event.is_set():
+            return
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                author_id = known_author_id or self._resolve_tiktok_author_id(ydl, username)
+                if not author_id:
+                    if not best_effort:
+                        warn(f"Could not resolve TikTok account ID for @{username} stories.")
+                    return
+                ext = ydl.get_info_extractor("TikTokUser")
+                device_id = getattr(ext, "_DEVICE_ID", "7298765432109876543")
+                cursor: int | str = int(time.time() * 1000)
+                seen_cursors: set[str] = set()
+                for _page in range(10):
+                    if cancel_event.is_set():
+                        return
+                    cur_str = str(cursor)
+                    if cur_str in seen_cursors:
+                        break
+                    seen_cursors.add(cur_str)
+                    query = {
+                        "aid": "1988",
+                        "app_language": "en",
+                        "app_name": "tiktok_web",
+                        "browser_language": "en-US",
+                        "browser_name": "Mozilla",
+                        "browser_online": "true",
+                        "browser_platform": "Win32",
+                        "browser_version": "5.0 (Windows)",
+                        "channel": "tiktok_web",
+                        "cookie_enabled": "true",
+                        "count": "30",
+                        "cursor": cur_str,
+                        "device_id": device_id,
+                        "device_platform": "web_pc",
+                        "focus_state": "true",
+                        "from_page": "user",
+                        "history_len": "2",
+                        "is_fullscreen": "false",
+                        "is_page_visible": "true",
+                        "language": "en",
+                        "os": "windows",
+                        "priority_region": "",
+                        "referer": "",
+                        "region": "US",
+                        "screen_height": "1080",
+                        "screen_width": "1920",
+                        "tz_name": "UTC",
+                        "verifyFp": "verify_0123456",
+                        "webcast_language": "en",
+                        "authorId": author_id,
+                        "loadBackward": "false",
+                    }
+                    data = ext._download_json(
+                        "https://www.tiktok.com/api/story/item_list/",
+                        username,
+                        note=False,
+                        errnote=False,
+                        query=query,
+                        fatal=False,
+                    )
+                    if not isinstance(data, dict):
+                        break
+                    items = data.get("itemList") or data.get("stories") or []
+                    if not isinstance(items, list) or not items:
+                        break
+                    for raw_item in items:
+                        if cancel_event.is_set():
+                            return
+                        if not isinstance(raw_item, dict):
+                            continue
+                        sid = str(raw_item.get("id") or "")
+                        if sid and sid in seen_ids:
+                            continue
+                        if sid:
+                            seen_ids.add(sid)
+                        post = self._tiktok_story_post(
+                            raw_item,
+                            username=username,
+                            source_url=source_url,
+                            options=options,
+                        )
+                        if post is not None:
+                            yield post
+                    if not data.get("HasMoreBefore"):
+                        break
+                    next_cur = data.get("MinCursor")
+                    if not next_cur:
+                        break
+                    cursor = next_cur
+        except Exception as exc:
+            if not best_effort:
+                warn(f"Could not fetch TikTok stories for @{username}: {exc}")
+            else:
+                logger.debug("TikTok stories check skipped for @%s: %s", username, exc)
+
     def fetch_thumbnail(self, url: str) -> str | None:
         """Return the page's primary thumbnail URL, or None when unavailable."""
         opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
@@ -1030,6 +1376,34 @@ class YtDlpProvider(BaseProvider):
             options.include_images and is_tiktok(safe_url)
         ):
             return
+
+        if is_tiktok(safe_url):
+            story_match = _TIKTOK_STORIES_PATH.match(urlsplit(safe_url).path)
+            if story_match:
+                username = story_match.group(1)
+                story_opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
+                self._apply_auth(safe_url, story_opts)
+                emitted_stories = 0
+                for story_post in self._iter_tiktok_stories(
+                    username,
+                    source_url=safe_url,
+                    ydl_opts=story_opts,
+                    options=options,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    seen_ids=set(),
+                    best_effort=False,
+                ):
+                    emitted_stories += 1
+                    yield story_post
+                    if options.max_posts and emitted_stories >= options.max_posts:
+                        break
+                if emitted_stories == 0:
+                    raise MediaUnavailableError(
+                        f"TikTok user '@{username}' does not have any public stories.",
+                        details={"url": safe_url, "site": "tiktok"},
+                    )
+                return
 
         if not collection:
             if on_total:
@@ -1181,6 +1555,34 @@ class YtDlpProvider(BaseProvider):
                 safe_url,
                 options,
             )
+
+            if is_tiktok(safe_url) and not cancel_event.is_set() and len(entries) < limit:
+                tt_user = author_hint(safe_url)
+                if tt_user:
+                    known_uid = next(
+                        (
+                            str(e.get("uploader_id"))
+                            for e in entries
+                            if isinstance(e, dict) and e.get("uploader_id")
+                        ),
+                        None,
+                    )
+                    emitted_stories = 0
+                    for story_post in self._iter_tiktok_stories(
+                        tt_user,
+                        source_url=safe_url,
+                        ydl_opts=hydrate_opts,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        seen_ids=seen_entries,
+                        known_author_id=known_uid,
+                        best_effort=True,
+                    ):
+                        yield story_post
+                        emitted_stories += 1
+                        if options.max_posts and (len(entries) + emitted_stories) >= limit:
+                            break
         except (DownloadError, ExtractorError) as exc:
             raise parse_yt_dlp_error(str(exc), safe_url) from exc
         except ExtractionError:

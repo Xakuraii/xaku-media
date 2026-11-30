@@ -220,19 +220,48 @@ def enrich_source_metadata(
     *,
     fetch_remote: bool = True,
 ) -> SavedSource:
-    """Fill missing platform, author, and profile picture on a SavedSource."""
+    """Fill missing platform, author, canonical URL, and profile picture on a SavedSource."""
+    from ..providers.platforms.facebook import canonicalize_facebook_source_url
+
     repo = repository or default_repository
+    orig_url = source.url
+    canonical_url, fb_author, fb_title = canonicalize_facebook_source_url(
+        orig_url, fetch_remote=fetch_remote
+    )
+    if canonical_url and canonical_url != source.url:
+        source.url = canonical_url
+        if not source.platform:
+            source.platform = "Facebook"
+
     inferred_platform, inferred_author = infer_source_identity(source.url)
     if not source.platform and inferred_platform:
         source.platform = inferred_platform
 
-    cleaned_author = _clean_author(source.author, inferred_author)
+    cleaned_author = _clean_author(
+        fb_author or (source.author if source.url == orig_url else None),
+        inferred_author,
+    )
     if cleaned_author:
         source.author = cleaned_author
 
-    generic_titles = {source.url, "", "facebook.com", "tiktok.com", "instagram.com", "x.com"}
-    if ((source.title or "").strip().lower() in generic_titles) and source.author:
-        source.title = f"@{source.author}" if not source.author.startswith("@") else source.author
+    generic_titles = {
+        orig_url.lower(),
+        source.url.lower(),
+        "",
+        "facebook.com",
+        "facebook",
+        "tiktok.com",
+        "instagram.com",
+        "x.com",
+    }
+    raw_title = (source.title or "").strip()
+    if raw_title.lower() in generic_titles or source.url != orig_url:
+        if fb_title:
+            source.title = fb_title
+        elif source.author:
+            source.title = (
+                f"@{source.author}" if not source.author.startswith("@") else source.author
+            )
 
     if not _is_usable_avatar_url(source.thumbnail_url):
         source.thumbnail_url = None

@@ -721,3 +721,55 @@ def test_guest_lsd_pagination_and_session_expiry_warning() -> None:
     with patch.object(provider, "_prepare_extractor", return_value=exp_ext):
         warmed = provider._warm_facebook_session(profile_base)
     assert getattr(warmed, "_xaku_session_expired", False) is True
+
+
+def test_story_creation_time_and_canonical_saved_source() -> None:
+    """Story cards preserve creation_time, and saved FB URLs canonicalize to profile root."""
+    from xakumedia.providers.platforms.facebook import (
+        _extract_caption_and_timestamp,
+        canonicalize_facebook_source_url,
+    )
+
+    cap, ts = _extract_caption_and_timestamp(
+        {"creation_time": 1775857398, "message": {"text": "Highlight"}},
+        {"id": "1270594668542803", "__typename": "Photo"},
+    )
+    assert cap == "Highlight"
+    assert ts == 1775857398.0
+
+    # Offline stripping of /reels, /photos, and ?sk= tabs
+    u1, a1, _ = canonicalize_facebook_source_url(
+        "https://www.facebook.com/61593500591830/reels", fetch_remote=False
+    )
+    assert u1 == "https://www.facebook.com/61593500591830"
+    assert a1 == "61593500591830"
+
+    u2, a2, _ = canonicalize_facebook_source_url(
+        "https://www.facebook.com/slkemneakag66/photos_by", fetch_remote=False
+    )
+    assert u2 == "https://www.facebook.com/slkemneakag66"
+    assert a2 == "slkemneakag66"
+
+    # Remote resolution of album /media/set/?set=... to owner's vanity profile URL
+    fake_ext = FakeExtractor(
+        {
+            "https://www.facebook.com/media/set/?set=a.100182548917360&type=3": FakeResponse(
+                '<html><title>NI CH | Facebook</title>'
+                '"owner":{"__typename":"User","id":"100067768440349",'
+                '"url":"https://www.facebook.com/100067768440349"}</html>'
+            ),
+            "https://www.facebook.com/100067768440349": FakeResponse(
+                '<html><title>NI CH | Facebook</title>'
+                '<link rel="canonical" href="https://www.facebook.com/slkemneakag66/" />'
+                '</html>'
+            ),
+        }
+    )
+    u3, a3, t3 = canonicalize_facebook_source_url(
+        "https://www.facebook.com/media/set/?set=a.100182548917360&type=3",
+        fetch_remote=True,
+        extractor=fake_ext,
+    )
+    assert u3 == "https://www.facebook.com/slkemneakag66"
+    assert a3 == "slkemneakag66"
+    assert t3 == "NI CH"

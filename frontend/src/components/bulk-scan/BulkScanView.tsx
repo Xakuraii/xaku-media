@@ -364,20 +364,31 @@ export function BulkScanView({
     setError(null);
     try {
       const alreadySaved = savedLinks.has(url);
-      await window.api.saveSource({
+      const res = await window.api.saveSource({
         url,
         title: title || url,
         author: extra?.author || undefined,
         thumbnail_url: extra?.thumbnail_url || undefined,
       });
-      setSavedLinks((prev) => new Set(prev).add(url));
+      const canonicalUrl = res?.source?.url || url;
+      setSavedLinks((prev) => {
+        const next = new Set(prev);
+        next.add(url);
+        next.add(canonicalUrl);
+        return next;
+      });
       if (extra?.thumbnail_url) {
-        setSavedAvatars((prev) => new Map(prev).set(url, extra.thumbnail_url!));
+        setSavedAvatars((prev) => {
+          const next = new Map(prev);
+          next.set(url, extra.thumbnail_url!);
+          next.set(canonicalUrl, extra.thumbnail_url!);
+          return next;
+        });
       }
       setNotice(
         alreadySaved && extra?.thumbnail_url
-          ? `Updated profile avatar for ${title || url} in Saved Sources.`
-          : `Saved source link: ${url}`
+          ? `Updated profile avatar for ${res?.source?.title || title || canonicalUrl} in Saved Sources.`
+          : `Saved source link: ${canonicalUrl}`
       );
     } catch (err) {
       setError(explainStartFailure(err));
@@ -569,13 +580,19 @@ export function BulkScanView({
           ? matchingJob.posts
           : allPosts.filter((p) => p.source_url === url || p.post_url === url);
         const details = pickSourceDetailsFromPosts(url, relatedPosts);
-        await window.api.saveSource({
+        const res = await window.api.saveSource({
           url,
           title: details.title,
           author: details.author,
           thumbnail_url: details.thumbnail_url,
         });
-        setSavedLinks((prev) => new Set(prev).add(url));
+        const canonicalUrl = res?.source?.url || url;
+        setSavedLinks((prev) => {
+          const next = new Set(prev);
+          next.add(url);
+          next.add(canonicalUrl);
+          return next;
+        });
         saved += 1;
       }
       setNotice(`Bookmarked ${saved} link${saved === 1 ? "" : "s"}.`);

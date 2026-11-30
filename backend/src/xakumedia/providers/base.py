@@ -103,7 +103,16 @@ def extract_published_timestamp(raw: dict[str, Any] | None) -> float | None:
     if not isinstance(raw, dict):
         return None
 
-    for key in ("timestamp", "release_timestamp", "createTime", "created_utc"):
+    for key in (
+        "timestamp",
+        "release_timestamp",
+        "createTime",
+        "created_utc",
+        "creation_time",
+        "created_time",
+        "publish_time",
+        "taken_at",
+    ):
         val = raw.get(key)
         if isinstance(val, bool) or val is None:
             continue
