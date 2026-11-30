@@ -84,8 +84,17 @@ class PrivateMediaError(ExtractionError):
 class RateLimitError(ExtractionError):
     """Raised when upstream server or platform throttles or rate limits requests."""
 
-    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
-        super().__init__(message, code="RATE_LIMITED", details=details)
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, Any] | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        merged_details = dict(details or {})
+        if retry_after_seconds is not None:
+            merged_details.setdefault("retry_after_seconds", retry_after_seconds)
+        super().__init__(message, code="RATE_LIMITED", details=merged_details)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class DRMProtectedError(ExtractionError):
@@ -110,6 +119,14 @@ class NetworkTimeoutError(DownloadError):
 
     def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message, code="NETWORK_TIMEOUT", details=details)
+
+
+class TransferStalledError(NetworkTimeoutError):
+    """Raised when an active transfer receives no bytes beyond the stall threshold."""
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, details=details)
+        self.code = "TRANSFER_STALLED"
 
 
 class DownloadCancelledError(DownloadError):

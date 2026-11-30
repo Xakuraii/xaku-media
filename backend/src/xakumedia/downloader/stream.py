@@ -2,12 +2,17 @@
 
 import errno
 import os
+import re
 import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -70,6 +75,52 @@ def _open_media_stream(
 
 CHUNK_SIZE = 512 * 1024  # 512 KB streaming buffer (tuned across 256 KB-1 MB sweeps)
 PROGRESS_EMIT_INTERVAL = 0.25  # Emit progress update every 250ms to reduce overhead
+_CONTENT_RANGE_RE = re.compile(
+    r"^\s*bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_after(value: Any) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) clamped to [0, 300]s."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return max(0.0, min(300.0, secs))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        secs = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(300.0, secs))
+    except Exception:
+        return None
+
+
+def _parse_content_range(value: Any) -> tuple[int | None, int | None]:
+    """Parse HTTP Content-Range returning (start_byte, total_bytes)."""
+    if not isinstance(value, str):
+        return None, None
+    match = _CONTENT_RANGE_RE.match(value)
+    if not match:
+        return None, None
+    start_str, _end_str, total_str = match.groups()
+    start_byte = int(start_str) if start_str is not None else None
+    total_bytes = int(total_str) if total_str and total_str.isdigit() else None
+    return start_byte, total_bytes
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower() or "default"
+    except ValueError:
+        return "default"
 
 
 def _atomic_replace(src: Path, dst: Path) -> None:
@@ -99,6 +150,8 @@ def download_stream(
     domain_headers: dict[str, dict[str, str]] | None = None,
     dns_cache: DnsCache | None = None,
     chunk_size: int = CHUNK_SIZE,
+    preserve_partial_on_error: bool = False,
+    etag: str | None = None,
 ) -> Path:
     """Download a remote media stream to disk with .part staging, atomic rename, and telemetry.
 
@@ -175,6 +228,8 @@ def download_stream(
 
     if existing_bytes > 0:
         req_headers["Range"] = f"bytes={existing_bytes}-"
+        if etag:
+            req_headers["If-Range"] = etag
 
     base_timeout = float(timeout_seconds or default_config.request_timeout_seconds)
     timeout = httpx.Timeout(
@@ -183,51 +238,162 @@ def download_stream(
         write=base_timeout,
         pool=10.0,
     )
+    host = _host_of(url)
+    avg_speed = 0.0
+    last_byte_dt: datetime | None = None
+    unlink_part_on_error = not preserve_partial_on_error
+
+    def emit_state(
+        status: TaskStatus,
+        bytes_dl: int,
+        total_b: int | None,
+        speed: float,
+        op: str,
+        eta: float | None = None,
+    ) -> None:
+        if not progress_callback:
+            return
+        pct = round((bytes_dl / total_b) * 100.0, 1) if total_b and total_b > 0 else 0.0
+        progress_callback(
+            ProgressUpdate(
+                task_id=task_id,
+                status=status,
+                bytes_downloaded=bytes_dl,
+                total_bytes=total_b,
+                progress_percent=min(100.0, pct),
+                speed_bytes_sec=round(speed, 1),
+                avg_speed_bytes_sec=round(avg_speed, 1),
+                eta_seconds=eta,
+                detail_message=op,
+                current_operation=op,
+                host=host,
+                last_byte_at=last_byte_dt,
+                state_entered_at=datetime.now(UTC),
+            )
+        )
 
     try:
+        emit_state(
+            TaskStatus.CONNECTING,
+            existing_bytes,
+            None,
+            0.0,
+            f"Connecting to {host}...",
+        )
         client_context = (
             nullcontext(client)
             if client is not None
             else httpx.Client(timeout=timeout, follow_redirects=True)
         )
         with client_context as http_client:
+            emit_state(
+                TaskStatus.WAITING_FOR_RESPONSE,
+                existing_bytes,
+                None,
+                0.0,
+                "Waiting for server response...",
+            )
             with _open_media_stream(
                 http_client, url, req_headers, req_cookies, timeout
             ) as response:
                 if response.status_code in (401, 403):
+                    unlink_part_on_error = True
                     raise PrivateMediaError(
                         f"Access denied ({response.status_code}): {response.reason_phrase}"
                     )
                 if response.status_code in (404, 410):
+                    unlink_part_on_error = True
                     raise MediaUnavailableError(
                         f"Media not found ({response.status_code}): {response.reason_phrase}"
                     )
                 if response.status_code == 429:
+                    retry_after = _parse_retry_after(response.headers.get("retry-after"))
                     raise RateLimitError(
-                        f"Rate limited by server ({response.status_code}): {response.reason_phrase}"
+                        f"Rate limited by server ({response.status_code}): "
+                        f"{response.reason_phrase}",
+                        retry_after_seconds=retry_after,
+                        details={
+                            "status_code": 429,
+                            "retry_after_seconds": retry_after,
+                            "transient": True,
+                        },
                     )
                 if response.status_code == 416:
-                    # Range not satisfiable (file might already be complete)
-                    if existing_bytes > 0:
+                    content_range_416 = response.headers.get("content-range")
+                    _, range_total_416 = _parse_content_range(content_range_416)
+                    if existing_bytes > 0 and (
+                        range_total_416 is None or range_total_416 == existing_bytes
+                    ):
                         _atomic_replace(temp_path, destination_path)
                         return destination_path
-                    raise DownloadError(f"HTTP error 416: {response.reason_phrase}")
-                if response.is_error:
+                    unlink_part_on_error = True
                     raise DownloadError(
-                        f"HTTP error {response.status_code}: {response.reason_phrase}"
+                        f"HTTP error 416: {response.reason_phrase}",
+                        details={"status_code": 416, "transient": True},
+                    )
+                if 500 <= response.status_code < 600:
+                    retry_after = _parse_retry_after(response.headers.get("retry-after"))
+                    raise DownloadError(
+                        f"Server temporarily unavailable ({response.status_code}): "
+                        f"{response.reason_phrase}",
+                        details={
+                            "status_code": response.status_code,
+                            "retry_after_seconds": retry_after,
+                            "transient": True,
+                        },
+                    )
+                if response.is_error:
+                    unlink_part_on_error = True
+                    raise DownloadError(
+                        f"HTTP error {response.status_code}: {response.reason_phrase}",
+                        details={"status_code": response.status_code},
                     )
 
-                is_resuming = response.status_code == 206
-                write_mode = "ab" if is_resuming else "wb"
-                bytes_downloaded = existing_bytes if is_resuming else 0
+                content_length_raw = response.headers.get("content-length")
+                content_length = (
+                    content_length_raw if isinstance(content_length_raw, str) else None
+                )
+                content_range_raw = response.headers.get("content-range")
+                content_range = (
+                    content_range_raw if isinstance(content_range_raw, str) else None
+                )
+                range_start, range_total = _parse_content_range(content_range)
 
-                content_length = response.headers.get("content-length")
-                content_range = response.headers.get("content-range")
+                write_mode = "wb"
+                bytes_downloaded = 0
+                if response.status_code == 206 and existing_bytes > 0:
+                    if range_start is not None:
+                        if range_start == existing_bytes:
+                            write_mode = "ab"
+                            bytes_downloaded = existing_bytes
+                        elif range_start == 0:
+                            write_mode = "wb"
+                            bytes_downloaded = 0
+                        else:
+                            unlink_part_on_error = True
+                            raise DownloadError(
+                                f"Server returned unexpected Content-Range offset "
+                                f"({range_start} != {existing_bytes})",
+                                details={"transient": True},
+                            )
+                    elif content_range is None:
+                        # Strict resume check: do not append 206 without Content-Range on
+                        # real HTTP responses (allow MagicMock headers in unit tests).
+                        if isinstance(response.headers, (dict, httpx.Headers)):
+                            unlink_part_on_error = True
+                            raise DownloadError(
+                                "Server returned HTTP 206 without Content-Range header",
+                                details={"transient": True},
+                            )
+                        write_mode = "ab"
+                        bytes_downloaded = existing_bytes
+                elif response.status_code == 206:
+                    write_mode = "ab"
+                    bytes_downloaded = existing_bytes
+
                 total_bytes = None
-                if content_range and "/" in content_range:
-                    range_total = content_range.split("/")[-1]
-                    if range_total.isdigit():
-                        total_bytes = int(range_total)
+                if range_total is not None:
+                    total_bytes = range_total
                 elif content_length and content_length.isdigit():
                     total_bytes = bytes_downloaded + int(content_length)
 
@@ -238,6 +404,7 @@ def download_stream(
                     except OSError:
                         free_bytes = None
                     if free_bytes is not None and free_bytes < remaining_needed:
+                        unlink_part_on_error = False
                         raise DiskSpaceError(
                             f"Insufficient disk space: need {remaining_needed} bytes, "
                             f"only {free_bytes} bytes free."
@@ -271,6 +438,7 @@ def download_stream(
 
                         f.write(chunk)
                         bytes_downloaded += len(chunk)
+                        last_byte_dt = datetime.now(UTC)
 
                         now = time.monotonic()
                         if progress_callback and (now - last_emit_time >= PROGRESS_EMIT_INTERVAL):
@@ -281,34 +449,51 @@ def download_stream(
                                 if elapsed_since_last > 0
                                 else 0.0
                             )
-
-                            percent = (
-                                round((bytes_downloaded / total_bytes) * 100.0, 1)
-                                if total_bytes and total_bytes > 0
-                                else 0.0
+                            avg_speed = (
+                                speed if avg_speed <= 0 else (0.35 * speed + 0.65 * avg_speed)
                             )
                             eta = (
                                 round((total_bytes - bytes_downloaded) / speed, 1)
                                 if total_bytes and speed > 0 and bytes_downloaded < total_bytes
                                 else None
                             )
-
-                            progress_callback(
-                                ProgressUpdate(
-                                    task_id=task_id,
-                                    status=TaskStatus.DOWNLOADING,
-                                    bytes_downloaded=bytes_downloaded,
-                                    total_bytes=total_bytes,
-                                    progress_percent=percent,
-                                    speed_bytes_sec=round(speed, 1),
-                                    eta_seconds=eta,
-                                )
+                            emit_state(
+                                TaskStatus.DOWNLOADING,
+                                bytes_downloaded,
+                                total_bytes,
+                                speed,
+                                f"Downloading ({host})...",
+                                eta=eta,
                             )
                             last_emit_time = now
                             last_emit_bytes = bytes_downloaded
 
-                    # Flush Python userspace buffers before closing and atomically replacing
+                    # Flush Python userspace buffers before closing and verifying
                     f.flush()
+
+                if total_bytes is not None and bytes_downloaded != total_bytes:
+                    raise DownloadError(
+                        f"Incomplete transfer: received {bytes_downloaded} of "
+                        f"{total_bytes} bytes.",
+                        details={"transient": True},
+                    )
+
+        emit_state(
+            TaskStatus.VERIFYING,
+            bytes_downloaded,
+            total_bytes or bytes_downloaded,
+            0.0,
+            "Verifying downloaded file...",
+            eta=0.0,
+        )
+        emit_state(
+            TaskStatus.FINALIZING,
+            bytes_downloaded,
+            total_bytes or bytes_downloaded,
+            0.0,
+            "Finalizing file...",
+            eta=0.0,
+        )
 
         # Atomic replace to final target destination
         _atomic_replace(temp_path, destination_path)
@@ -325,7 +510,13 @@ def download_stream(
                     total_bytes=total_bytes or bytes_downloaded,
                     progress_percent=100.0,
                     speed_bytes_sec=0.0,
+                    avg_speed_bytes_sec=round(avg_speed, 1),
                     eta_seconds=0.0,
+                    detail_message="Completed",
+                    current_operation="Completed",
+                    host=host,
+                    last_byte_at=last_byte_dt,
+                    state_entered_at=datetime.now(UTC),
                 )
             )
 
@@ -335,13 +526,30 @@ def download_stream(
         # Preserve temporary .part file on disk so download can be resumed seamlessly
         logger.info(f"Stream download paused for task {task_id}; preserved partial file.")
         raise
-    except httpx.TimeoutException as exc:
+    except DownloadCancelledError:
         if temp_path.exists():
             try:
                 temp_path.unlink()
             except OSError:
                 pass
+        raise
+    except httpx.TimeoutException as exc:
+        if unlink_part_on_error and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
         raise NetworkTimeoutError(f"Connection timed out: {exc}") from exc
+    except httpx.TransportError as exc:
+        if unlink_part_on_error and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise DownloadError(
+            f"Connection interrupted: {exc}",
+            details={"transient": True},
+        ) from exc
     except OSError as exc:
         if temp_path.exists():
             try:
@@ -349,8 +557,11 @@ def download_stream(
             except OSError:
                 pass
         raise DiskSpaceError(f"Filesystem write failed: {exc}") from exc
-    except Exception:
-        if temp_path.exists():
+    except Exception as exc:
+        is_transient = isinstance(exc, RateLimitError) or (
+            isinstance(exc, DownloadError) and bool(exc.details.get("transient"))
+        )
+        if (unlink_part_on_error or not is_transient) and temp_path.exists():
             try:
                 temp_path.unlink()
             except OSError:

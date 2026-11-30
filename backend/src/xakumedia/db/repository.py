@@ -1005,21 +1005,20 @@ class MediaRepository:
 
         Ordered by created_at ASC to allow FIFO recovery resumption.
         """
-        conn = get_db_connection(self.db_path)
-        try:
-            cursor = conn.cursor()
+        with get_db_read_session(self.db_path) as conn:
             query = """
                 SELECT t.*, m.*, t.id AS task_id, m.id AS m_id, m.created_at AS m_created_at
                 FROM download_tasks t
                 JOIN media_items m ON t.media_id = m.id
-                WHERE t.status IN ('downloading', 'merging', 'scanning', 'queued')
+                WHERE t.status IN (
+                    'connecting', 'waiting_for_response', 'downloading',
+                    'retry_scheduled', 'stalled', 'verifying', 'finalizing',
+                    'merging', 'scanning', 'queued'
+                )
                 ORDER BY t.created_at ASC
             """
-            cursor.execute(query)
-            rows = cursor.fetchall()
+            rows = conn.execute(query).fetchall()
             return [self._row_to_download_task(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_download_task(self, task_id: str) -> DownloadTask | None:
         """Query a single download task by ID joined with its media item."""
@@ -1064,8 +1063,20 @@ class MediaRepository:
                 "cancelled": 0,
                 "paused": 0,
             }
+            active_substates = {
+                "connecting",
+                "waiting_for_response",
+                "retry_scheduled",
+                "stalled",
+                "verifying",
+                "finalizing",
+            }
             for r in rows:
-                counts[r["status"]] = r["cnt"]
+                status = str(r["status"])
+                cnt = int(r["cnt"])
+                counts[status] = cnt
+                if status in active_substates:
+                    counts["downloading"] += cnt
             return counts
         finally:
             conn.close()
