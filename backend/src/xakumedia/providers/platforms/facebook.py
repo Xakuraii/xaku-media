@@ -65,10 +65,10 @@ HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME = "ProfileCometFeaturedHighlightsViewPagin
 HIGHLIGHTS_VIEW_PAGINATION_DEFAULT_DOC_ID = "28107877335503332"
 
 PHOTOS_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionPhotosRendererPaginationQuery"
-PHOTOS_PAGINATION_DEFAULT_DOC_ID = "29108245055436350"
+PHOTOS_PAGINATION_DEFAULT_DOC_ID = "27028962643386672"
 
 ALBUMS_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionAlbumsRendererPaginationQuery"
-ALBUMS_PAGINATION_DEFAULT_DOC_ID = "29055794130732629"
+ALBUMS_PAGINATION_DEFAULT_DOC_ID = "27733032642961647"
 
 GRID_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionGridRendererPaginationQuery"
 GRID_PAGINATION_DEFAULT_DOC_ID = "29456384243948155"
@@ -89,6 +89,8 @@ _DOC_ID_CACHE: dict[str, str] = {
 }
 
 MAX_EMPTY_CURSOR_PAGES = 8
+_DOC_ID_PROBE_MISSES: set[str] = set()
+_DOC_ID_BUNDLE_LOCK = threading.Lock()
 
 _RE_NON_PROFILE_SEGMENTS = {
     "reel",
@@ -183,14 +185,17 @@ def _extract_connection_info(
         try:
             conn, end_pos = decoder.raw_decode(clean_html, brace)
             if isinstance(conn, dict) and "page_info" in conn:
-                tail = clean_html[end_pos : end_pos + 800]
-                m_id = re.search(r'"id"\s*:\s*"([^"]+)"', tail)
-                if m_id is None:
-                    head = clean_html[max(0, pos - 600) : pos]
-                    head_ids = re.findall(r'"id"\s*:\s*"([^"]+)"', head)
-                    if head_ids:
-                        return conn, head_ids[-1]
-                return conn, (m_id.group(1) if m_id else None)
+                near_tail = clean_html[end_pos : end_pos + 250]
+                m_id = re.search(r'"id"\s*:\s*"([^"]+)"', near_tail)
+                if m_id is not None:
+                    return conn, m_id.group(1)
+                head = clean_html[max(0, pos - 600) : pos]
+                head_ids = re.findall(r'"id"\s*:\s*"([^"]+)"', head)
+                if head_ids:
+                    return conn, head_ids[-1]
+                far_tail = clean_html[end_pos + 250 : end_pos + 800]
+                m_far = re.search(r'"id"\s*:\s*"([^"]+)"', far_tail)
+                return conn, (m_far.group(1) if m_far else None)
         except Exception:
             # Fallback if truncated/non-JSON before full block closes: find page_info object nearby.
             window = clean_html[brace : brace + 25000]
@@ -366,8 +371,9 @@ def _resolve_doc_id_from_bundles(
 ) -> str:
     if not force_refresh and query_name in _DOC_ID_CACHE:
         return _DOC_ID_CACHE[query_name]
+    if query_name in _DOC_ID_PROBE_MISSES and not force_refresh:
+        return _DOC_ID_CACHE.get(query_name, "")
 
-    marker = f"{query_name}_facebookRelayOperation"
     clean = html_text.replace("\\/", "/")
     js_urls = sorted(
         set(
@@ -378,27 +384,45 @@ def _resolve_doc_id_from_bundles(
         )
     )
     if js_urls:
-        pattern = re.compile(
-            rf'__d\("{re.escape(marker)}",\[\],\(function\([^)]*\)\{{[a-zA-Z0-9_.]+\s*=\s*"(\d+)"'
+        # Multi-module Relay bundles carry long composite filenames (>35 chars);
+        # scan those first so we locate PaginationQuery doc_ids in ~1s without
+        # unnecessarily downloading hundreds of unrelated JS chunks.
+        long_urls = [u for u in js_urls if len(u.rsplit("/", 1)[-1]) > 35]
+        other_urls = [u for u in js_urls if len(u.rsplit("/", 1)[-1]) <= 35]
+        known_pattern = re.compile(
+            r'__d\("([A-Za-z0-9_]+)_facebookRelayOperation",\[\],\(function\([^)]*\)\{[a-zA-Z0-9_.]+\s*=\s*"(\d+)"'
         )
+        target_found: str | None = None
         with httpx.Client(timeout=10.0, follow_redirects=True) as client:
 
-            def _probe(url: str) -> str | None:
+            def _probe(url: str) -> list[tuple[str, str]]:
                 try:
                     resp = client.get(url)
-                    if resp.status_code == 200 and marker in resp.text:
-                        match = pattern.search(resp.text)
-                        if match:
-                            return match.group(1)
+                    if resp.status_code == 200 and "_facebookRelayOperation" in resp.text:
+                        return known_pattern.findall(resp.text)
                 except Exception:
-                    return None
-                return None
+                    return []
+                return []
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-                for found in pool.map(_probe, js_urls[:120]):
-                    if found:
-                        _DOC_ID_CACHE[query_name] = found
-                        return found
+            with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+                for batch in (long_urls, other_urls[:240]):
+                    if not batch:
+                        continue
+                    for matches in pool.map(_probe, batch):
+                        if not matches:
+                            continue
+                        with _DOC_ID_BUNDLE_LOCK:
+                            for q_found, did_found in matches:
+                                if q_found in _DOC_ID_CACHE or q_found == query_name:
+                                    _DOC_ID_CACHE[q_found] = did_found
+                                    _DOC_ID_PROBE_MISSES.discard(q_found)
+                                if q_found == query_name:
+                                    target_found = did_found
+                    if target_found:
+                        return target_found
+
+        with _DOC_ID_BUNDLE_LOCK:
+            _DOC_ID_PROBE_MISSES.add(query_name)
 
     return _DOC_ID_CACHE.get(
         query_name,
@@ -2272,6 +2296,14 @@ class FacebookProvider(GalleryDlProvider):
             post.post_type = Post.infer_type(unique_items)
         return post
 
+    @staticmethod
+    def _album_dedupe_key(album_url: str) -> str:
+        parsed = urlsplit(album_url)
+        set_vals = parse_qs(parsed.query).get("set")
+        if set_vals and set_vals[0]:
+            return f"set:{set_vals[0]}"
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
     def _iter_paginated_photo_collections(
         self,
         profile_base: str,
@@ -2283,98 +2315,32 @@ class FacebookProvider(GalleryDlProvider):
         on_page: PageCallback | None,
         state: _DiscoveryState,
         seen_photo_keys: set[str],
+        seen_album_keys: set[str] | None = None,
+        extractor: Any | None = None,
+        photos_status: dict[str, Any] | None = None,
     ) -> Iterator[Post]:
-        """Paginate Facebook `/photos_albums` and `/photos_by` GraphQL cursors for older media."""
-        try:
-            extractor = self._warm_facebook_session(profile_base)
-        except Exception as exc:
-            warn(f"Could not warm Facebook session for older photo pagination: {exc}")
-            return
+        """Paginate Facebook `/photos_by` and `/photos_albums` GraphQL cursors rapidly."""
+        if extractor is None:
+            try:
+                extractor = self._warm_facebook_session(profile_base)
+            except Exception as exc:
+                warn(f"Could not warm Facebook session for older photo pagination: {exc}")
+                return
 
         author_fallback = profile_base.rsplit("/", 1)[-1]
-
-        if include_albums_tab and not cancel_event.is_set() and not state.limit_reached():
-            albums_url = f"{profile_base}/photos_albums"
-            try:
-                resp = extractor.request(albums_url, fatal=False)
-                if getattr(resp, "status_code", 200) < 400:
-                    html_text = getattr(resp, "text", "") or ""
-                    clean = html_text.replace("\\/", "/")
-                    dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
-                    conn, col_id = _extract_connection_info(clean, "pageItems")
-                    if conn and col_id:
-                        base_vars = {
-                            k: v
-                            for k, v in preload_vars.items()
-                            if k.startswith("__relay_internal__pv__")
-                        }
-                        base_vars.update({"count": 8, "scale": 1})
-                        for edges in self._paginate_connection(
-                            extractor=extractor,
-                            clean_html=clean,
-                            dtsg=dtsg,
-                            lsd=lsd,
-                            query_name=ALBUMS_PAGINATION_QUERY_NAME,
-                            fallback_query_names=(GRID_PAGINATION_QUERY_NAME,),
-                            node_id=col_id,
-                            initial_conn=conn,
-                            conn_keys=("pageItems",),
-                            variables_factory=lambda nid, cur: {
-                                **base_vars,
-                                "id": nid,
-                                "cursor": cur,
-                            },
-                            referer=albums_url,
-                            cancel_event=cancel_event,
-                            warn=warn,
-                            on_page=on_page,
-                            state=state,
-                            label="albums",
-                            fetch_when_empty=True,
-                        ):
-                            for edge in edges:
-                                if cancel_event.is_set() or state.limit_reached():
-                                    return
-                                node = edge.get("node")
-                                if not isinstance(node, dict):
-                                    continue
-                                inner = (
-                                    node.get("node") if isinstance(node.get("node"), dict) else node
-                                )
-                                album_url = (
-                                    (inner.get("url") if isinstance(inner, dict) else None)
-                                    or node.get("url")
-                                )
-                                if (
-                                    not isinstance(album_url, str)
-                                    or not album_url.startswith("http")
-                                ):
-                                    continue
-                                if album_url in state.visited:
-                                    continue
-                                try:
-                                    for post in super()._discover(
-                                        album_url,
-                                        cancel_event,
-                                        warn,
-                                        on_page,
-                                        state,
-                                        depth=1,
-                                    ):
-                                        deduped = self._dedupe_photo_post(
-                                            post, seen_photo_keys, state
-                                        )
-                                        if deduped is not None:
-                                            yield deduped
-                                except XakuMediaError as exc:
-                                    warn(f"Skipped Facebook album {album_url}: {exc.message}")
-                                except Exception as exc:
-                                    warn(f"Skipped Facebook album {album_url}: {exc}")
-            except Exception as exc:
-                warn(f"Facebook older albums pagination failed: {exc}")
+        album_keys = seen_album_keys if seen_album_keys is not None else set()
 
         if include_photos_tab and not cancel_event.is_set() and not state.limit_reached():
             photos_url = f"{profile_base}/photos_by"
+            gql_photo_count = 0
+            gql_had_warning = False
+
+            def _photos_warn(msg: str) -> None:
+                nonlocal gql_had_warning
+                if "stopped early" in msg or "missing" in msg:
+                    gql_had_warning = True
+                warn(msg)
+
             try:
                 resp = extractor.request(photos_url, fatal=False)
                 if getattr(resp, "status_code", 200) < 400:
@@ -2388,7 +2354,7 @@ class FacebookProvider(GalleryDlProvider):
                             for k, v in preload_vars.items()
                             if k.startswith("__relay_internal__pv__")
                         }
-                        base_vars.update({"count": 16, "scale": 1})
+                        base_vars.update({"count": 24, "scale": 1})
                         for edges in self._paginate_connection(
                             extractor=extractor,
                             clean_html=clean,
@@ -2406,7 +2372,7 @@ class FacebookProvider(GalleryDlProvider):
                             },
                             referer=photos_url,
                             cancel_event=cancel_event,
-                            warn=warn,
+                            warn=_photos_warn,
                             on_page=on_page,
                             state=state,
                             label="photos",
@@ -2488,9 +2454,96 @@ class FacebookProvider(GalleryDlProvider):
                                 post.media_items[0].metadata_extra["post_key"] = group_key
                                 state.posts_emitted += 1
                                 state.media_count += len(post.media_items)
+                                gql_photo_count += 1
                                 yield post
             except Exception as exc:
+                gql_had_warning = True
                 warn(f"Facebook older photos pagination failed: {exc}")
+            if photos_status is not None:
+                photos_status["count"] = gql_photo_count
+                photos_status["complete"] = gql_photo_count > 0 and not gql_had_warning
+
+        if include_albums_tab and not cancel_event.is_set() and not state.limit_reached():
+            albums_url = f"{profile_base}/photos_albums"
+            try:
+                resp = extractor.request(albums_url, fatal=False)
+                if getattr(resp, "status_code", 200) < 400:
+                    html_text = getattr(resp, "text", "") or ""
+                    clean = html_text.replace("\\/", "/")
+                    dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
+                    conn, col_id = _extract_connection_info(clean, "pageItems")
+                    if conn and col_id:
+                        base_vars = {
+                            k: v
+                            for k, v in preload_vars.items()
+                            if k.startswith("__relay_internal__pv__")
+                        }
+                        base_vars.update({"count": 8, "scale": 1})
+                        for edges in self._paginate_connection(
+                            extractor=extractor,
+                            clean_html=clean,
+                            dtsg=dtsg,
+                            lsd=lsd,
+                            query_name=ALBUMS_PAGINATION_QUERY_NAME,
+                            fallback_query_names=(GRID_PAGINATION_QUERY_NAME,),
+                            node_id=col_id,
+                            initial_conn=conn,
+                            conn_keys=("pageItems",),
+                            variables_factory=lambda nid, cur: {
+                                **base_vars,
+                                "id": nid,
+                                "cursor": cur,
+                            },
+                            referer=albums_url,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            label="albums",
+                            fetch_when_empty=True,
+                        ):
+                            for edge in edges:
+                                if cancel_event.is_set() or state.limit_reached():
+                                    return
+                                node = edge.get("node")
+                                if not isinstance(node, dict):
+                                    continue
+                                inner = (
+                                    node.get("node") if isinstance(node.get("node"), dict) else node
+                                )
+                                album_url = (
+                                    (inner.get("url") if isinstance(inner, dict) else None)
+                                    or node.get("url")
+                                )
+                                if (
+                                    not isinstance(album_url, str)
+                                    or not album_url.startswith("http")
+                                ):
+                                    continue
+                                akey = self._album_dedupe_key(album_url)
+                                if album_url in state.visited or akey in album_keys:
+                                    continue
+                                album_keys.add(akey)
+                                try:
+                                    for post in super()._discover(
+                                        album_url,
+                                        cancel_event,
+                                        warn,
+                                        on_page,
+                                        state,
+                                        depth=1,
+                                    ):
+                                        deduped = self._dedupe_photo_post(
+                                            post, seen_photo_keys, state
+                                        )
+                                        if deduped is not None:
+                                            yield deduped
+                                except XakuMediaError as exc:
+                                    warn(f"Skipped Facebook album {album_url}: {exc.message}")
+                                except Exception as exc:
+                                    warn(f"Skipped Facebook album {album_url}: {exc}")
+            except Exception as exc:
+                warn(f"Facebook older albums pagination failed: {exc}")
 
     def _iter_profile_photos_and_albums(
         self,
@@ -2503,17 +2556,45 @@ class FacebookProvider(GalleryDlProvider):
         warn: WarningCallback,
         on_page: PageCallback | None,
         state: _DiscoveryState,
+        extractor: Any | None = None,
     ) -> Iterator[Post]:
-        """Discover profile photos, albums, and avatars without losing one tab if another fails."""
+        """Discover profile photos, albums, and avatars quickly without dropping media."""
+        seen_photo_keys: set[str] = set()
+        seen_album_keys: set[str] = set()
+        photos_status: dict[str, Any] = {"count": 0, "complete": False}
+
+        # Run GraphQL /photos_by + /photos_albums first: yields full-res photos incrementally
+        # in seconds instead of blocking minutes on gallery-dl's sequential fbid crawler.
+        if (
+            (include_albums_tab or include_photos_tab)
+            and not cancel_event.is_set()
+            and not state.limit_reached()
+        ):
+            for post in self._iter_paginated_photo_collections(
+                profile_base,
+                include_photos_tab=include_photos_tab,
+                include_albums_tab=include_albums_tab,
+                cancel_event=cancel_event,
+                warn=warn,
+                on_page=on_page,
+                state=state,
+                seen_photo_keys=seen_photo_keys,
+                seen_album_keys=seen_album_keys,
+                extractor=extractor,
+                photos_status=photos_status,
+            ):
+                if post.post_url:
+                    seen_album_keys.add(self._album_dedupe_key(post.post_url))
+                yield post
+
         tab_urls: list[str] = []
-        if include_photos_tab:
+        if include_photos_tab and not photos_status["complete"]:
             tab_urls.append(f"{profile_base}/photos")
         if include_albums_tab:
             tab_urls.append(f"{profile_base}/photos_albums")
         if include_avatar:
             tab_urls.append(f"{profile_base}/avatar")
 
-        seen_photo_keys: set[str] = set()
         for tab_url in tab_urls:
             if cancel_event.is_set() or state.limit_reached():
                 return
@@ -2533,22 +2614,6 @@ class FacebookProvider(GalleryDlProvider):
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc.message}")
             except Exception as exc:
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc}")
-
-        if (
-            (include_albums_tab or include_photos_tab)
-            and not cancel_event.is_set()
-            and not state.limit_reached()
-        ):
-            yield from self._iter_paginated_photo_collections(
-                profile_base,
-                include_photos_tab=include_photos_tab,
-                include_albums_tab=include_albums_tab,
-                cancel_event=cancel_event,
-                warn=warn,
-                on_page=on_page,
-                state=state,
-                seen_photo_keys=seen_photo_keys,
-            )
 
     def iter_posts(
         self,
@@ -2651,6 +2716,7 @@ class FacebookProvider(GalleryDlProvider):
                     warn=warn,
                     on_page=on_page,
                     state=state,
+                    extractor=extractor,
                 )
 
             if state.posts_emitted == 0:

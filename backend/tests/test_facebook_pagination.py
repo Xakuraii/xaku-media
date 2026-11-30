@@ -563,3 +563,71 @@ def test_albums_and_photos_pagination_discovers_older_carousel_and_photos() -> N
     album_post = next(p for p in posts if p.provider_post_id == "album:9999")
     assert len(album_post.media_items) == 3
     assert warnings == []
+
+
+def test_photos_fallback_runs_gallerydl_when_graphql_stops_early() -> None:
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/fallbackuser"
+
+    photos_conn = {
+        "edges": [],
+        "page_info": {"has_next_page": True, "end_cursor": "bad_cur"},
+    }
+    photos_html = _tokens_html(
+        json.dumps({"id": "col_photos", "pageItems": photos_conn})[1:-1]
+    )
+    extractor = FakeExtractor({f"{profile_base}/photos_by": FakeResponse(photos_html)})
+
+    def fake_base_discover(
+        self: Any,
+        safe_url: str,
+        cancel_event: threading.Event,
+        warn: Any,
+        on_page: Any,
+        state: _DiscoveryState,
+        depth: int = 0,
+    ) -> Any:
+        if safe_url.endswith("/photos"):
+            p1 = make_post(
+                provider="gallerydl",
+                source_url=safe_url,
+                post_key="facebook:photo:gdl_1",
+                provider_post_id="gdl_1",
+                author="fallbackuser",
+                title="Fallback Photo",
+                media_items=[
+                    make_media_item(
+                        provider="gallerydl",
+                        source_url=safe_url,
+                        media_url="https://cdn.example.com/gdl_1.jpg",
+                        media_type=MediaType.IMAGE,
+                        post_id="gdl_1",
+                        provider_media_id="gdl_1",
+                    )
+                ],
+            )
+            state.posts_emitted += 1
+            state.media_count += 1
+            yield p1
+
+    warnings: list[str] = []
+    state = _DiscoveryState(options=ScanOptions())
+    with (
+        patch.object(provider, "_warm_facebook_session", return_value=extractor),
+        patch.object(GalleryDlProvider, "_discover", new=fake_base_discover),
+    ):
+        posts = list(
+            provider._iter_profile_photos_and_albums(
+                profile_base,
+                include_photos_tab=True,
+                include_albums_tab=False,
+                include_avatar=False,
+                cancel_event=threading.Event(),
+                warn=warnings.append,
+                on_page=None,
+                state=state,
+            )
+        )
+
+    assert [p.provider_post_id for p in posts] == ["gdl_1"]
+    assert any("stopped early" in w.lower() for w in warnings)
