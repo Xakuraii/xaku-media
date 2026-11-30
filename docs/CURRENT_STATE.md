@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
 **Last Updated:** November 30, 2026
-**Active Milestone:** Performance Engineering — Milestone 0 (Audit & Baseline) Completed; Next: Milestone 1 (Scheduler Optimization)
-**Overall Status:** Milestone 0 Audit & Baseline complete (`docs/PERFORMANCE_AUDIT.md`, `scripts/benchmark_engine.py`); v1.5.0 features & tests intact (`261 passed`, `ruff` clean, `tsc --noEmit` clean)
+**Active Milestone:** Performance Engineering — Milestone 1 (Scheduler Optimization) Completed; Next: Milestone 2 (Python Transfer Optimization)
+**Overall Status:** Milestone 1 Scheduler Optimization complete (`DownloadManager` per-host cap=2, global cap=16, bounded queue=5000 with backpressure, priority preemption, graceful shutdown; non-blocking worker-pooled JSON-RPC loop; `ScanManager` per-host scan throttling)
 
 ---
 
@@ -310,6 +310,7 @@ The system relies on a secure 3-tier desktop architecture:
     - Updated `InstagramProvider` (`providers/platforms/instagram.py`) `_is_static_music_photo` and `_extract_instagram_video_formats` (`is_story=True` / `product_type == "story"`) so music-backed Story and Highlight videos with `frameRate="16384/16384"` are preserved as videos with audio instead of being downgraded to still images (`may._.27th` verified live: all 9 videos + 9 images discovered).
   - **Version 1.5.0 Release Packaging (`package.json`, `pyproject.toml`, `downloadConfig.ts`, `dist-package/`):** Upgraded app/backend/frontend/landing/test versions cleanly to `1.5.0` (`v1.5.0`), updated `ReleaseChangelogSection.tsx` highlights, reinstalled editable backend (`xakumedia-1.5.0`), verified `ruff check`, `tsc --noEmit`, and `261` pytest cases, and built Windows installers (`dist-package/XakuMedia-Setup-1.5.0.exe`, 171 MB / `179,690,580` bytes; `dist-package/XakuMedia-Portable-1.5.0.exe`, 151 MB / `158,798,832` bytes; `dist-package/win-unpacked/XakuMedia.exe`).
   - **Performance Engineering Milestone 0 — Audit & Baseline (`docs/PERFORMANCE_AUDIT.md`, `scripts/benchmark_engine.py`):** Audited full scan, download, SQLite, Electron IPC, and React render paths; identified 7 major bottlenecks (single-threaded stdio RPC loop, per-file SQLite/cookie/DNS/`fsync` overhead in `download_stream`, SQLite `BEGIN IMMEDIATE` contention on reads + 1s progress ticks, unbounded FIFO scheduler with no per-host limits, partial-file unlinking & un-retried HTTP 429s + missing stall states, repeated per-post `os.walk` in `annotate_items`, and IPC/stats fan-out in Electron/React). Recorded deterministic local HTTP baseline benchmarks (`100_files_256KB`: 4.16s / 6.01 MB/s; `single_host_40x256KB_20ms` flatlines at ~6.1 MB/s for c=4..16; `scan_200_posts_400_items_20_manifests`: 9.20s; `rate_limited_429`: 100% failure).
+  - **Performance Engineering Milestone 1 — Scheduler & RPC Loop Optimization (`server/loop.py`, `downloader/manager.py`, `scanning/manager.py`, `core/config.py`, `db/repository.py`):** Converted `run_stdio_server` to a bounded `ThreadPoolExecutor(8)` with graceful shutdown on EOF so control RPCs (`cancel_download`, `pause_download`, `ping`) never stall behind slow directory/rescan RPCs; added per-host download concurrency limit (`max_downloads_per_host=2` default, `1..16`), raised global concurrency cap (`1..16`, default `4`) aligned with `AppConfig`, added bounded queue backpressure (`max_download_queue_size=5000`), added priority preemption (`start_download`/`resume_download` priority `1` over batch `0`), added `ScanManager` per-host throttling and graceful `shutdown()`, and verified 5 new scheduler/RPC concurrency tests in `test_scheduler.py`.
 
 ---
 

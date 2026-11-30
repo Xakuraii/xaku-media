@@ -1042,6 +1042,7 @@ class MediaRepository:
             "image_download_dir": str(default_config.image_download_dir),
             "video_download_dir": str(default_config.video_download_dir),
             "max_concurrent_downloads": default_config.max_concurrent_downloads,
+            "max_downloads_per_host": default_config.max_downloads_per_host,
             "max_download_speed_kbps": default_config.max_download_speed_kbps,
             "max_retries": default_config.max_retries,
             "request_timeout_seconds": default_config.request_timeout_seconds,
@@ -1070,6 +1071,9 @@ class MediaRepository:
                 p = Path(str(v)).expanduser().resolve()
                 validated[k] = str(p)
             elif k == "max_concurrent_downloads":
+                val = max(1, min(16, int(v)))
+                validated[k] = val
+            elif k == "max_downloads_per_host":
                 val = max(1, min(16, int(v)))
                 validated[k] = val
             elif k == "max_download_speed_kbps":
@@ -1124,6 +1128,7 @@ class MediaRepository:
 
         default_config.download_dir = Path(user_downloads_dir()) / "XakuMedia"
         default_config.max_concurrent_downloads = 4
+        default_config.max_downloads_per_host = 2
         default_config.max_download_speed_kbps = 0
         default_config.max_retries = 3
         default_config.request_timeout_seconds = 30.0
@@ -1138,6 +1143,7 @@ class MediaRepository:
             from ..downloader import default_download_manager, default_throttler
 
             default_download_manager.set_concurrency(default_config.max_concurrent_downloads)
+            default_download_manager.set_per_host_concurrency(default_config.max_downloads_per_host)
             default_throttler.set_speed_limit(0)
             set_log_level(default_config.log_level)
         except Exception:
@@ -1166,6 +1172,15 @@ class MediaRepository:
                 from ..downloader import default_download_manager
 
                 default_download_manager.set_concurrency(concurrency)
+            except Exception:
+                pass
+        if "max_downloads_per_host" in preferences:
+            per_host = int(preferences["max_downloads_per_host"])
+            default_config.max_downloads_per_host = per_host
+            try:
+                from ..downloader import default_download_manager
+
+                default_download_manager.set_per_host_concurrency(per_host)
             except Exception:
                 pass
         if "max_download_speed_kbps" in preferences:

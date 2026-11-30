@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ..core.config import default_config
 from ..core.logging import get_logger
 from ..db import default_repository
 from ..exceptions.base import XakuMediaError
@@ -97,18 +98,49 @@ class ScanJob:
 class ScanManager:
     """Owns scan jobs, worker threads, cancellation, and persistence."""
 
-    def __init__(self, repository: Any = None, max_workers: int = 3) -> None:
+    def __init__(
+        self,
+        repository: Any = None,
+        max_workers: int | None = None,
+        max_per_host: int = 1,
+    ) -> None:
         self.repository = repository or default_repository
+        workers = max(1, min(8, max_workers or default_config.max_concurrent_scans))
+        self._max_per_host = max(1, int(max_per_host))
         self._executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="xaku-scan"
+            max_workers=workers, thread_name_prefix="xaku-scan"
         )
         self._lock = threading.Lock()
+        self._host_semaphores: dict[str, threading.Semaphore] = {}
         self._jobs: dict[str, ScanJob] = {}
         self._order: list[str] = []
+        self._shutting_down = False
+
+    def _host_semaphore(self, url: str) -> threading.Semaphore:
+        host = host_of(url) or "default"
+        with self._lock:
+            sem = self._host_semaphores.get(host)
+            if sem is None:
+                sem = threading.Semaphore(self._max_per_host)
+                self._host_semaphores[host] = sem
+            return sem
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Cancel active scan jobs and shut down the scan worker pool."""
+        with self._lock:
+            self._shutting_down = True
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
+                job.cancel_event.set()
+                job.stop_reason = "shutdown"
+        self._executor.shutdown(wait=wait)
 
     # ------------------------------------------------------------------ jobs
     def start(self, url: str, options: ScanOptions | None = None) -> dict[str, Any]:
         """Validate a source, create a scan row, and start discovery in the background."""
+        if self._shutting_down:
+            raise RuntimeError("Scan manager is shutting down.")
         if not url or not isinstance(url, str):
             raise ValueError("A source URL is required.")
         safe_url = validate_url_security(ensure_scheme(url))
@@ -220,6 +252,28 @@ class ScanManager:
 
     # ------------------------------------------------------------------ worker
     def _run(self, job: ScanJob, provider: Any, options: ScanOptions) -> None:
+        sem = self._host_semaphore(job.url)
+        while not sem.acquire(timeout=0.1):
+            if job.cancel_event.is_set() or self._shutting_down:
+                job.status = ScanStatus.CANCELLED
+                job.stop_reason = job.stop_reason or "cancelled"
+                job.finished_at = datetime.now(UTC)
+                try:
+                    self.repository.finalize_scan(
+                        job.scan_id,
+                        str(ScanStatus.CANCELLED),
+                        stop_reason=job.stop_reason,
+                    )
+                except Exception:
+                    pass
+                self._broadcast_job_finished(job)
+                return
+        try:
+            self._run_acquired(job, provider, options)
+        finally:
+            sem.release()
+
+    def _run_acquired(self, job: ScanJob, provider: Any, options: ScanOptions) -> None:
         job.status = ScanStatus.RUNNING
         job.started_at = datetime.now(UTC)
         last_progress = 0.0

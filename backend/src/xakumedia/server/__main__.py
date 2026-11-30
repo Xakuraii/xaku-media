@@ -5,4 +5,4 @@ import sys
 from .loop import run_stdio_server
 
 if __name__ == "__main__":
-    sys.exit(run_stdio_server())
+    sys.exit(run_stdio_server(shutdown_on_exit=True))

@@ -506,13 +506,26 @@ class RpcDispatcher:
 
         def set_download_concurrency_handler(params: dict[str, Any]) -> dict[str, Any]:
             concurrency = params.get("concurrency")
-            if concurrency is None:
+            per_host = params.get("per_host")
+            if concurrency is None and per_host is None:
                 raise TypeError("Parameter 'concurrency' is required.")
 
             from ..downloader import default_download_manager
 
-            actual = default_download_manager.set_concurrency(int(concurrency))
-            return {"max_concurrent": actual}
+            actual = (
+                default_download_manager.set_concurrency(int(concurrency))
+                if concurrency is not None
+                else default_download_manager.max_concurrent
+            )
+            actual_per_host = (
+                default_download_manager.set_per_host_concurrency(int(per_host))
+                if per_host is not None
+                else default_download_manager.max_per_host
+            )
+            return {
+                "max_concurrent": actual,
+                "max_per_host": actual_per_host,
+            }
 
         def set_speed_limit_handler(params: dict[str, Any]) -> dict[str, Any]:
             speed = params.get("speed_limit_kbps")
