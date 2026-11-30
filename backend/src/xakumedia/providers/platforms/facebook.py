@@ -64,6 +64,15 @@ TILES_PAGINATION_DEFAULT_DOC_ID = "28137111635965845"
 HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME = "ProfileCometFeaturedHighlightsViewPaginationQuery"
 HIGHLIGHTS_VIEW_PAGINATION_DEFAULT_DOC_ID = "28107877335503332"
 
+PHOTOS_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionPhotosRendererPaginationQuery"
+PHOTOS_PAGINATION_DEFAULT_DOC_ID = "29108245055436350"
+
+ALBUMS_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionAlbumsRendererPaginationQuery"
+ALBUMS_PAGINATION_DEFAULT_DOC_ID = "29055794130732629"
+
+GRID_PAGINATION_QUERY_NAME = "ProfileCometAppCollectionGridRendererPaginationQuery"
+GRID_PAGINATION_DEFAULT_DOC_ID = "29456384243948155"
+
 STORIES_CONTENT_QUERY_NAME = "StoriesSuspenseContentPaneRootWithEntryPointQuery"
 STORIES_CONTENT_DEFAULT_DOC_ID = "29556157090686900"
 
@@ -73,8 +82,13 @@ _DOC_ID_CACHE: dict[str, str] = {
     TIMELINE_ROOT_QUERY_NAME: TIMELINE_ROOT_DEFAULT_DOC_ID,
     TILES_PAGINATION_QUERY_NAME: TILES_PAGINATION_DEFAULT_DOC_ID,
     HIGHLIGHTS_VIEW_PAGINATION_QUERY_NAME: HIGHLIGHTS_VIEW_PAGINATION_DEFAULT_DOC_ID,
+    PHOTOS_PAGINATION_QUERY_NAME: PHOTOS_PAGINATION_DEFAULT_DOC_ID,
+    ALBUMS_PAGINATION_QUERY_NAME: ALBUMS_PAGINATION_DEFAULT_DOC_ID,
+    GRID_PAGINATION_QUERY_NAME: GRID_PAGINATION_DEFAULT_DOC_ID,
     STORIES_CONTENT_QUERY_NAME: STORIES_CONTENT_DEFAULT_DOC_ID,
 }
+
+MAX_EMPTY_CURSOR_PAGES = 8
 
 _RE_NON_PROFILE_SEGMENTS = {
     "reel",
@@ -169,15 +183,25 @@ def _extract_connection_info(
         try:
             conn, end_pos = decoder.raw_decode(clean_html, brace)
             if isinstance(conn, dict) and "page_info" in conn:
-                tail = clean_html[end_pos : end_pos + 200]
-                m_id = re.search(r'"id":"([^"]+)"', tail)
+                tail = clean_html[end_pos : end_pos + 800]
+                m_id = re.search(r'"id"\s*:\s*"([^"]+)"', tail)
+                if m_id is None:
+                    head = clean_html[max(0, pos - 600) : pos]
+                    head_ids = re.findall(r'"id"\s*:\s*"([^"]+)"', head)
+                    if head_ids:
+                        return conn, head_ids[-1]
                 return conn, (m_id.group(1) if m_id else None)
         except Exception:
             # Fallback if truncated/non-JSON before full block closes: find page_info object nearby.
-            window = clean_html[brace : brace + 20000]
+            window = clean_html[brace : brace + 25000]
             pinfo = _extract_json_object_after(window, "page_info")
             if pinfo is not None:
-                m_id = re.search(r'\},"id":"([^"]+)"', window)
+                m_id = re.search(r'\},\s*"id"\s*:\s*"([^"]+)"', window)
+                if m_id is None:
+                    head = clean_html[max(0, pos - 600) : pos]
+                    head_ids = re.findall(r'"id"\s*:\s*"([^"]+)"', head)
+                    if head_ids:
+                        return {"edges": [], "page_info": pinfo}, head_ids[-1]
                 return {"edges": [], "page_info": pinfo}, (m_id.group(1) if m_id else None)
         idx = pos + len(marker)
 
@@ -382,6 +406,70 @@ def _resolve_doc_id_from_bundles(
         if query_name == REELS_PAGINATION_QUERY_NAME
         else VIDEOS_PAGINATION_DEFAULT_DOC_ID,
     )
+
+
+def _find_nested_connection(obj: Any, conn_keys: tuple[str, ...]) -> dict[str, Any] | None:
+    """Locate a Relay connection dict (`edges` + `page_info`) anywhere in a response tree."""
+    if isinstance(obj, list):
+        for item in obj:
+            found = _find_nested_connection(item, conn_keys)
+            if found is not None:
+                return found
+        return None
+    if not isinstance(obj, dict):
+        return None
+    for key in conn_keys:
+        val = obj.get(key)
+        if isinstance(val, dict) and ("page_info" in val or "edges" in val):
+            return val
+    for val in obj.values():
+        found = _find_nested_connection(val, conn_keys)
+        if found is not None:
+            return found
+    return None
+
+
+def _extract_video_ids_from_edges(edges: Any) -> list[str]:
+    """Collect ordered Facebook Video IDs across edge, nested node, and attachment layouts."""
+    collected: list[str] = []
+    if not isinstance(edges, list):
+        return collected
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node")
+        if not isinstance(node, dict):
+            continue
+        inner = node.get("node") if isinstance(node.get("node"), dict) else node
+        if isinstance(inner, dict):
+            typename = str(inner.get("__typename") or "")
+            raw_id = inner.get("id")
+            inner_url = str(inner.get("url") or "")
+            if raw_id and (
+                typename == "Video"
+                or "/videos/" in inner_url
+                or "/reel/" in inner_url
+            ):
+                collected.append(str(raw_id))
+            for att in inner.get("attachments") or []:
+                media = att.get("media") if isinstance(att, dict) else None
+                if isinstance(media, dict) and media.get("id"):
+                    m_type = str(media.get("__typename") or "")
+                    if (
+                        m_type == "Video"
+                        or media.get("playable_url")
+                        or media.get("browser_native_sd_url")
+                        or media.get("browser_native_hd_url")
+                    ):
+                        collected.append(str(media["id"]))
+        url_field = node.get("url") or (inner.get("url") if isinstance(inner, dict) else None)
+        if isinstance(url_field, str):
+            m_vid = _RE_SINGLE_VIDEO_ID.search(url_field)
+            if m_vid:
+                vid = m_vid.group(1) or m_vid.group(2)
+                if vid:
+                    collected.append(vid)
+    return collected
 
 
 def _parse_ndjson_chunks(text: str) -> list[dict[str, Any]]:
@@ -1133,6 +1221,159 @@ class FacebookProvider(GalleryDlProvider):
         except Exception:
             return []
 
+    def _paginate_connection(
+        self,
+        *,
+        extractor: Any,
+        clean_html: str,
+        dtsg: str | None,
+        lsd: str | None,
+        query_name: str,
+        fallback_query_names: tuple[str, ...] = (),
+        node_id: str | None,
+        initial_conn: dict[str, Any] | None,
+        conn_keys: tuple[str, ...],
+        variables_factory: Any,
+        referer: str,
+        cancel_event: threading.Event,
+        warn: WarningCallback,
+        on_page: PageCallback | None,
+        state: _DiscoveryState,
+        label: str,
+        start_cursor: str | None = None,
+        resume_state: dict[str, str | None] | None = None,
+        fetch_when_empty: bool = False,
+        start_from_null_when_empty: bool = False,
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Iterate Relay edges across SSR + GraphQL cursor pages cleanly."""
+        if initial_conn is None and not start_cursor:
+            return
+
+        init_edges: list[dict[str, Any]] = []
+        if initial_conn is not None and not start_cursor:
+            init_edges = [
+                e for e in (initial_conn.get("edges") or []) if isinstance(e, dict)
+            ]
+            if init_edges:
+                yield init_edges
+
+        pinfo_init = (initial_conn or {}).get("page_info") or {}
+        if start_cursor:
+            cursor: str | None = start_cursor
+            has_next = True
+        elif start_from_null_when_empty and not init_edges:
+            cursor = None
+            has_next = bool(pinfo_init.get("has_next_page")) or fetch_when_empty
+        else:
+            cursor = pinfo_init.get("end_cursor")
+            has_next = bool(pinfo_init.get("has_next_page")) and (
+                bool(cursor) or fetch_when_empty
+            )
+
+        if not has_next:
+            return
+
+        if not (dtsg and lsd and node_id):
+            warn(
+                f"Facebook {label} has additional older pages, but session tokens "
+                "were missing; import updated Facebook cookies if older media is missing."
+            )
+            return
+
+        candidate_queries = (query_name, *fallback_query_names)
+        query_idx = 0
+        current_query = candidate_queries[query_idx]
+        doc_id = _resolve_doc_id_from_bundles(clean_html, current_query)
+        refreshed_doc_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+        if cursor:
+            seen_cursors.add(cursor)
+        page_index = 1 if initial_conn is not None and not start_cursor else 0
+        empty_streak = 0
+        page_attempts = 0
+
+        while has_next and not cancel_event.is_set() and not state.limit_reached():
+            page_index += 1
+            if resume_state is not None:
+                resume_state["cursor"] = cursor
+
+            payload = self._graphql_post(
+                extractor,
+                fb_dtsg=dtsg,
+                lsd=lsd,
+                friendly_name=current_query,
+                doc_id=doc_id,
+                variables=variables_factory(node_id, cursor),
+                referer=referer,
+            )
+            conn = (
+                _find_nested_connection(payload.get("data"), conn_keys)
+                if isinstance(payload, dict) and payload.get("data") is not None
+                else None
+            )
+
+            if conn is None:
+                page_attempts += 1
+                if current_query not in refreshed_doc_ids:
+                    refreshed_doc_ids.add(current_query)
+                    doc_id = _resolve_doc_id_from_bundles(
+                        clean_html, current_query, force_refresh=True
+                    )
+                    page_index -= 1
+                    continue
+                if query_idx + 1 < len(candidate_queries):
+                    query_idx += 1
+                    current_query = candidate_queries[query_idx]
+                    doc_id = _resolve_doc_id_from_bundles(clean_html, current_query)
+                    page_index -= 1
+                    continue
+                if page_attempts < 2:
+                    page_index -= 1
+                    continue
+                warn(
+                    f"Facebook {label} pagination stopped early at page {page_index}; "
+                    "older media may be incomplete."
+                )
+                break
+
+            page_attempts = 0
+            if on_page is not None:
+                on_page(page_index)
+                state.page_reported = True
+
+            edges = [e for e in (conn.get("edges") or []) if isinstance(e, dict)]
+            if edges:
+                empty_streak = 0
+                yield edges
+            else:
+                empty_streak += 1
+
+            pinfo = conn.get("page_info") or {}
+            next_cursor = pinfo.get("end_cursor")
+            has_next_flag = bool(pinfo.get("has_next_page"))
+
+            if not has_next_flag or not isinstance(next_cursor, str) or not next_cursor:
+                if resume_state is not None:
+                    resume_state["cursor"] = None
+                break
+            if next_cursor in seen_cursors:
+                warn(
+                    f"Facebook {label} pagination halted on repeated cursor at page "
+                    f"{page_index}."
+                )
+                break
+            if empty_streak >= MAX_EMPTY_CURSOR_PAGES:
+                warn(
+                    f"Facebook {label} returned {empty_streak} consecutive empty pages; "
+                    "stopping pagination."
+                )
+                break
+
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+            if resume_state is not None:
+                resume_state["cursor"] = cursor
+
     def _iter_paginated_reels(
         self,
         profile_base: str,
@@ -1142,8 +1383,11 @@ class FacebookProvider(GalleryDlProvider):
         on_page: PageCallback | None,
         state: _DiscoveryState,
         seen_video_ids: set[str],
+        *,
+        resume_cursor: str | None = None,
+        resume_state: dict[str, str | None] | None = None,
     ) -> Iterator[Post]:
-        """Discover all Reels from a Facebook profile via GraphQL pagination."""
+        """Discover all Reels from a Facebook profile via SSR + GraphQL pagination."""
         reels_url = f"{profile_base}/reels"
         try:
             resp = extractor.request(reels_url, fatal=False)
@@ -1157,10 +1401,8 @@ class FacebookProvider(GalleryDlProvider):
         html_text = getattr(resp, "text", "") or ""
         clean = html_text.replace("\\/", "/")
         dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
-
         shorts_conn, col_id = _extract_connection_info(clean, "aggregated_fb_shorts")
 
-        # Author hint from profile HTML
         author_fallback = profile_base.rsplit("/", 1)[-1]
         m_title = re.search(r"<title>([^<|]+)", html_text)
         if m_title:
@@ -1168,259 +1410,133 @@ class FacebookProvider(GalleryDlProvider):
             if candidate and candidate.lower() != "facebook":
                 author_fallback = candidate
 
-        if dtsg and lsd and shorts_conn is not None and col_id:
-            doc_id = _resolve_doc_id_from_bundles(clean, REELS_PAGINATION_QUERY_NAME)
+        def _post_from_reel_edge(edge: dict[str, Any]) -> Post | None:
+            story = (edge.get("profile_reel_node") or {}).get("node") or edge.get("node") or {}
+            if not isinstance(story, dict):
+                return None
+            attachments = story.get("attachments") or []
+            media = (
+                attachments[0].get("media")
+                if attachments and isinstance(attachments[0], dict)
+                else story.get("media") or story
+            )
+            if not isinstance(media, dict):
+                media = {}
+
+            vid = str(media.get("id") or "")
+            if not vid or vid in seen_video_ids:
+                return None
+            seen_video_ids.add(vid)
+
+            permalink = str(
+                media.get("permalink_url") or f"https://www.facebook.com/reel/{vid}"
+            )
+            formats, duration = self._extract_formats_from_media_dict(media)
+            caption, pub_ts = _extract_caption_and_timestamp(story, media)
+            thumb = _extract_thumbnail_from_media(media)
+            owner_name = _extract_owner_name(story, media, author_fallback)
+
+            post = None
+            if formats:
+                post = self._build_video_post_from_formats(
+                    video_id=vid,
+                    source_url=reels_url,
+                    post_url=permalink,
+                    author=owner_name,
+                    title=caption,
+                    thumbnail_url=thumb,
+                    formats=formats,
+                    duration_seconds=duration,
+                    published_ts=pub_ts,
+                    width=media.get("width") if isinstance(media.get("width"), int) else None,
+                    height=media.get("height") if isinstance(media.get("height"), int) else None,
+                )
+            if post is None:
+                fallback_posts = self._extract_single_facebook_video(
+                    permalink,
+                    extractor,
+                    fallback_author=owner_name,
+                    warn=warn,
+                )
+                if fallback_posts:
+                    post = fallback_posts[0]
+            return post
+
+        if shorts_conn is not None and col_id:
             base_vars = {
                 k: v for k, v in preload_vars.items() if k.startswith("__relay_internal__pv__")
             }
             base_vars.update(
                 {
                     "count": 20,
-                    "id": col_id,
                     "scale": 1,
                     "useDefaultActor": False,
                     "renderLocation": "TIMELINE",
                 }
             )
-            cursor: str | None = None
-            has_next = True
-            page_index = 0
-            retried_doc_lookup = False
-
-            while has_next and not cancel_event.is_set() and not state.limit_reached():
-                page_index += 1
-                variables = {**base_vars, "cursor": cursor}
-                payload = self._graphql_post(
-                    extractor,
-                    fb_dtsg=dtsg,
-                    lsd=lsd,
-                    friendly_name=REELS_PAGINATION_QUERY_NAME,
-                    doc_id=doc_id,
-                    variables=variables,
-                    referer=reels_url,
-                )
-                if payload is None or not ((payload.get("data") or {}).get("node") or {}).get(
-                    "aggregated_fb_shorts"
-                ):
-                    if not retried_doc_lookup:
-                        retried_doc_lookup = True
-                        doc_id = _resolve_doc_id_from_bundles(
-                            clean, REELS_PAGINATION_QUERY_NAME, force_refresh=True
-                        )
-                        continue
-                    break
-
-                shorts = payload["data"]["node"]["aggregated_fb_shorts"]
-                edges = shorts.get("edges") or []
-                if on_page is not None:
-                    on_page(page_index)
-                    state.page_reported = True
-
+            for edges in self._paginate_connection(
+                extractor=extractor,
+                clean_html=clean,
+                dtsg=dtsg,
+                lsd=lsd,
+                query_name=REELS_PAGINATION_QUERY_NAME,
+                node_id=col_id,
+                initial_conn=shorts_conn,
+                conn_keys=("aggregated_fb_shorts",),
+                variables_factory=lambda nid, cur: {**base_vars, "id": nid, "cursor": cur},
+                referer=reels_url,
+                cancel_event=cancel_event,
+                warn=warn,
+                on_page=on_page,
+                state=state,
+                label="reels",
+                start_cursor=resume_cursor,
+                resume_state=resume_state,
+                fetch_when_empty=True,
+                start_from_null_when_empty=True,
+            ):
                 for edge in edges:
                     if cancel_event.is_set() or state.limit_reached():
                         return
-                    story = (edge.get("profile_reel_node") or {}).get("node") or {}
-                    attachments = story.get("attachments") or []
-                    media = (
-                        attachments[0].get("media")
-                        if attachments and isinstance(attachments[0], dict)
-                        else {}
-                    )
-                    if not isinstance(media, dict):
-                        media = {}
-
-                    vid = str(media.get("id") or "")
-                    if not vid or vid in seen_video_ids:
-                        continue
-                    seen_video_ids.add(vid)
-
-                    permalink = str(
-                        media.get("permalink_url") or f"https://www.facebook.com/reel/{vid}"
-                    )
-                    formats, duration = self._extract_formats_from_media_dict(media)
-                    caption, pub_ts = _extract_caption_and_timestamp(story, media)
-                    thumb = _extract_thumbnail_from_media(media)
-                    owner_name = _extract_owner_name(story, media, author_fallback)
-
-                    post = None
-                    if formats:
-                        post = self._build_video_post_from_formats(
-                            video_id=vid,
-                            source_url=reels_url,
-                            post_url=permalink,
-                            author=owner_name,
-                            title=caption,
-                            thumbnail_url=thumb,
-                            formats=formats,
-                            duration_seconds=duration,
-                            published_ts=pub_ts,
-                            width=media.get("width")
-                            if isinstance(media.get("width"), int)
-                            else None,
-                            height=media.get("height")
-                            if isinstance(media.get("height"), int)
-                            else None,
-                        )
-                    if post is None:
-                        fallback_posts = self._extract_single_facebook_video(
-                            permalink,
-                            extractor,
-                            fallback_author=owner_name,
-                            warn=warn,
-                        )
-                        if fallback_posts:
-                            post = fallback_posts[0]
+                    post = _post_from_reel_edge(edge)
                     if post is not None:
                         state.posts_emitted += 1
                         state.media_count += len(post.media_items)
                         yield post
 
-                pinfo = shorts.get("page_info") or {}
-                next_cursor = pinfo.get("end_cursor")
-                has_next = (
-                    bool(pinfo.get("has_next_page")) and bool(next_cursor) and next_cursor != cursor
-                )
-                cursor = next_cursor
-            return
+        # Fallback / supplement: pick up SSR HTML reel IDs missed by Relay edges
+        if not resume_cursor:
+            for vid in _facebook_video_ids([html_text]):
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                if vid in seen_video_ids:
+                    continue
+                seen_video_ids.add(vid)
+                for post in self._extract_single_facebook_video(
+                    f"https://www.facebook.com/reel/{vid}",
+                    extractor,
+                    fallback_author=author_fallback,
+                    warn=warn,
+                ):
+                    state.posts_emitted += 1
+                    state.media_count += len(post.media_items)
+                    yield post
 
-        # Fallback: initial SSR HTML video IDs (for Page layouts without aggregated_fb_shorts)
-        for vid in _facebook_video_ids([html_text]):
-            if cancel_event.is_set() or state.limit_reached():
-                return
-            if vid in seen_video_ids:
-                continue
-            seen_video_ids.add(vid)
-            for post in self._extract_single_facebook_video(
-                f"https://www.facebook.com/reel/{vid}",
-                extractor,
-                fallback_author=author_fallback,
-                warn=warn,
-            ):
-                state.posts_emitted += 1
-                state.media_count += len(post.media_items)
-                yield post
-
-    def _iter_paginated_videos(
+    def _emit_video_ids(
         self,
-        profile_base: str,
+        video_ids: list[str],
         extractor: Any,
+        *,
+        author_fallback: str,
         cancel_event: threading.Event,
         warn: WarningCallback,
-        on_page: PageCallback | None,
         state: _DiscoveryState,
         seen_video_ids: set[str],
     ) -> Iterator[Post]:
-        """Discover all videos from a Facebook profile/page Videos tab via GraphQL pagination."""
-        videos_url = f"{profile_base}/videos"
-        try:
-            resp = extractor.request(videos_url, fatal=False)
-        except Exception as exc:
-            warn(f"Could not fetch Facebook videos page: {exc}")
-            return
-        if getattr(resp, "status_code", 200) >= 400:
-            warn(f"Facebook videos page returned HTTP {resp.status_code}.")
-            return
-
-        html_text = getattr(resp, "text", "") or ""
-        clean = html_text.replace("\\/", "/")
-        dtsg, lsd, _ = _extract_tokens_and_preload_vars(clean)
-
-        author_fallback = profile_base.rsplit("/", 1)[-1]
-        ordered_ids: list[str] = []
-        seen_in_tab: set[str] = set()
-
-        def _record_vid(vid: str) -> None:
-            if vid and vid not in seen_in_tab and vid not in seen_video_ids:
-                seen_in_tab.add(vid)
-                ordered_ids.append(vid)
-
-        for vid in _facebook_video_ids([html_text]):
-            _record_vid(vid)
-
-        all_videos_conn, page_id = _extract_connection_info(clean, "all_videos")
-        if all_videos_conn and page_id:
-            for edge in all_videos_conn.get("edges") or []:
-                node = (edge.get("node") if isinstance(edge, dict) else None) or {}
-                if isinstance(node, dict) and node.get("id"):
-                    _record_vid(str(node["id"]))
-
-            pinfo_init = all_videos_conn.get("page_info") or {}
-            cursor: str | None = pinfo_init.get("end_cursor")
-            has_next = bool(pinfo_init.get("has_next_page")) and bool(cursor)
-
-            if has_next and dtsg and lsd:
-                doc_id = _resolve_doc_id_from_bundles(clean, VIDEOS_PAGINATION_QUERY_NAME)
-                retried_doc_lookup = False
-                page_index = 1
-                while has_next and not cancel_event.is_set():
-                    page_index += 1
-                    payload = self._graphql_post(
-                        extractor,
-                        fb_dtsg=dtsg,
-                        lsd=lsd,
-                        friendly_name=VIDEOS_PAGINATION_QUERY_NAME,
-                        doc_id=doc_id,
-                        variables={
-                            "alwaysIncludeAudioRooms": False,
-                            "count": 20,
-                            "cursor": cursor,
-                            "id": page_id,
-                            "scale": 1,
-                        },
-                        referer=videos_url,
-                    )
-                    if payload is None or not ((payload.get("data") or {}).get("node") or {}).get(
-                        "all_videos"
-                    ):
-                        if not retried_doc_lookup:
-                            retried_doc_lookup = True
-                            doc_id = _resolve_doc_id_from_bundles(
-                                clean, VIDEOS_PAGINATION_QUERY_NAME, force_refresh=True
-                            )
-                            continue
-                        break
-
-                    all_videos = payload["data"]["node"]["all_videos"]
-                    for edge in all_videos.get("edges") or []:
-                        node = edge.get("node") or {}
-                        if (
-                            isinstance(node, dict)
-                            and node.get("__typename") == "Video"
-                            and node.get("id")
-                        ):
-                            _record_vid(str(node["id"]))
-
-                    if on_page is not None:
-                        on_page(page_index)
-                        state.page_reported = True
-
-                    pinfo = all_videos.get("page_info") or {}
-                    next_cursor = pinfo.get("end_cursor")
-                    has_next = (
-                        bool(pinfo.get("has_next_page"))
-                        and bool(next_cursor)
-                        and next_cursor != cursor
-                    )
-                    cursor = next_cursor
-                    if (
-                        state.options.max_posts
-                        and len(seen_video_ids) + len(ordered_ids) >= state.options.max_posts
-                    ):
-                        break
-        else:
-            # Personal profiles may expose videos under /videos_by instead of /videos.
-            try:
-                vb_resp = extractor.request(f"{profile_base}/videos_by", fatal=False)
-                if getattr(vb_resp, "status_code", 200) < 400:
-                    for vid in _facebook_video_ids([getattr(vb_resp, "text", "") or ""]):
-                        _record_vid(vid)
-            except Exception:
-                pass
-
-        for vid in ordered_ids:
+        for vid in video_ids:
             if cancel_event.is_set() or state.limit_reached():
                 return
-            if vid in seen_video_ids:
+            if not vid or vid in seen_video_ids:
                 continue
             seen_video_ids.add(vid)
             posts = self._extract_single_facebook_video(
@@ -1440,6 +1556,155 @@ class FacebookProvider(GalleryDlProvider):
                 state.posts_emitted += 1
                 state.media_count += len(post.media_items)
                 yield post
+
+    def _iter_paginated_videos(
+        self,
+        profile_base: str,
+        extractor: Any,
+        cancel_event: threading.Event,
+        warn: WarningCallback,
+        on_page: PageCallback | None,
+        state: _DiscoveryState,
+        seen_video_ids: set[str],
+        *,
+        resume_cursor: str | None = None,
+        resume_state: dict[str, str | None] | None = None,
+    ) -> Iterator[Post]:
+        """Discover all videos from Facebook /videos and personal /videos_by via GraphQL."""
+        videos_url = f"{profile_base}/videos"
+        try:
+            resp = extractor.request(videos_url, fatal=False)
+        except Exception as exc:
+            warn(f"Could not fetch Facebook videos page: {exc}")
+            return
+        if getattr(resp, "status_code", 200) >= 400:
+            warn(f"Facebook videos page returned HTTP {resp.status_code}.")
+            return
+
+        html_text = getattr(resp, "text", "") or ""
+        clean = html_text.replace("\\/", "/")
+        dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
+        author_fallback = profile_base.rsplit("/", 1)[-1]
+
+        all_videos_conn, page_id = _extract_connection_info(clean, "all_videos")
+        if all_videos_conn and page_id:
+            if not resume_cursor:
+                ssr_ids = [
+                    vid for vid in _facebook_video_ids([html_text]) if vid not in seen_video_ids
+                ]
+                yield from self._emit_video_ids(
+                    ssr_ids,
+                    extractor,
+                    author_fallback=author_fallback,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    state=state,
+                    seen_video_ids=seen_video_ids,
+                )
+            for edges in self._paginate_connection(
+                extractor=extractor,
+                clean_html=clean,
+                dtsg=dtsg,
+                lsd=lsd,
+                query_name=VIDEOS_PAGINATION_QUERY_NAME,
+                node_id=page_id,
+                initial_conn=all_videos_conn,
+                conn_keys=("all_videos",),
+                variables_factory=lambda nid, cur: {
+                    "alwaysIncludeAudioRooms": False,
+                    "count": 20,
+                    "cursor": cur,
+                    "id": nid,
+                    "scale": 1,
+                },
+                referer=videos_url,
+                cancel_event=cancel_event,
+                warn=warn,
+                on_page=on_page,
+                state=state,
+                label="videos",
+                start_cursor=resume_cursor,
+                resume_state=resume_state,
+            ):
+                page_vids = _extract_video_ids_from_edges(edges)
+                yield from self._emit_video_ids(
+                    page_vids,
+                    extractor,
+                    author_fallback=author_fallback,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    state=state,
+                    seen_video_ids=seen_video_ids,
+                )
+            return
+
+        # Personal profiles expose uploaded videos under /videos_by.
+        videos_by_url = f"{profile_base}/videos_by"
+        try:
+            vb_resp = extractor.request(videos_by_url, fatal=False)
+        except Exception as exc:
+            warn(f"Could not fetch Facebook personal videos page: {exc}")
+            vb_resp = None
+
+        vb_html = getattr(vb_resp, "text", "") or "" if vb_resp is not None else ""
+        if vb_resp is not None and getattr(vb_resp, "status_code", 200) < 400 and vb_html:
+            vb_clean = vb_html.replace("\\/", "/")
+            vb_dtsg, vb_lsd, vb_preload = _extract_tokens_and_preload_vars(vb_clean)
+            dtsg = vb_dtsg or dtsg
+            lsd = vb_lsd or lsd
+            vb_conn, vb_col_id = _extract_connection_info(vb_clean, "pageItems")
+            if vb_conn is None or not vb_col_id:
+                vb_conn, vb_col_id = _extract_connection_info(vb_clean, "all_videos")
+
+            if vb_conn and vb_col_id:
+                base_vb_vars = {
+                    k: v
+                    for k, v in (vb_preload or preload_vars).items()
+                    if k.startswith("__relay_internal__pv__")
+                }
+                base_vb_vars.update({"count": 16, "scale": 1})
+                for edges in self._paginate_connection(
+                    extractor=extractor,
+                    clean_html=vb_clean,
+                    dtsg=dtsg,
+                    lsd=lsd,
+                    query_name=GRID_PAGINATION_QUERY_NAME,
+                    fallback_query_names=(VIDEOS_PAGINATION_QUERY_NAME,),
+                    node_id=vb_col_id,
+                    initial_conn=vb_conn,
+                    conn_keys=("pageItems", "all_videos"),
+                    variables_factory=lambda nid, cur: {**base_vb_vars, "id": nid, "cursor": cur},
+                    referer=videos_by_url,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    on_page=on_page,
+                    state=state,
+                    label="videos_by",
+                    start_cursor=resume_cursor,
+                    resume_state=resume_state,
+                ):
+                    page_vids = _extract_video_ids_from_edges(edges)
+                    yield from self._emit_video_ids(
+                        page_vids,
+                        extractor,
+                        author_fallback=author_fallback,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        state=state,
+                        seen_video_ids=seen_video_ids,
+                    )
+
+        if not resume_cursor:
+            fallback_vids = _facebook_video_ids([html_text, vb_html])
+            yield from self._emit_video_ids(
+                fallback_vids,
+                extractor,
+                author_fallback=author_fallback,
+                cancel_event=cancel_event,
+                warn=warn,
+                state=state,
+                seen_video_ids=seen_video_ids,
+            )
 
     def _build_story_image_post(
         self,
@@ -1977,6 +2242,256 @@ class FacebookProvider(GalleryDlProvider):
                 seen_story_photo_ids=seen_story_photo_ids,
             )
 
+    def _dedupe_photo_post(
+        self,
+        post: Post,
+        seen_photo_keys: set[str],
+        state: _DiscoveryState,
+    ) -> Post | None:
+        unique_items = []
+        for item in post.media_items:
+            raw_id = item.provider_media_id
+            url_key = item.original_url
+            if (raw_id and str(raw_id) in seen_photo_keys) or (
+                url_key and str(url_key) in seen_photo_keys
+            ):
+                continue
+            if raw_id:
+                seen_photo_keys.add(str(raw_id))
+            if url_key:
+                seen_photo_keys.add(str(url_key))
+            unique_items.append(item)
+        if not unique_items:
+            state.posts_emitted = max(0, state.posts_emitted - 1)
+            state.media_count = max(0, state.media_count - len(post.media_items))
+            return None
+        if len(unique_items) < len(post.media_items):
+            dropped = len(post.media_items) - len(unique_items)
+            state.media_count = max(0, state.media_count - dropped)
+            post.media_items = unique_items
+            post.post_type = Post.infer_type(unique_items)
+        return post
+
+    def _iter_paginated_photo_collections(
+        self,
+        profile_base: str,
+        *,
+        include_photos_tab: bool,
+        include_albums_tab: bool,
+        cancel_event: threading.Event,
+        warn: WarningCallback,
+        on_page: PageCallback | None,
+        state: _DiscoveryState,
+        seen_photo_keys: set[str],
+    ) -> Iterator[Post]:
+        """Paginate Facebook `/photos_albums` and `/photos_by` GraphQL cursors for older media."""
+        try:
+            extractor = self._warm_facebook_session(profile_base)
+        except Exception as exc:
+            warn(f"Could not warm Facebook session for older photo pagination: {exc}")
+            return
+
+        author_fallback = profile_base.rsplit("/", 1)[-1]
+
+        if include_albums_tab and not cancel_event.is_set() and not state.limit_reached():
+            albums_url = f"{profile_base}/photos_albums"
+            try:
+                resp = extractor.request(albums_url, fatal=False)
+                if getattr(resp, "status_code", 200) < 400:
+                    html_text = getattr(resp, "text", "") or ""
+                    clean = html_text.replace("\\/", "/")
+                    dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
+                    conn, col_id = _extract_connection_info(clean, "pageItems")
+                    if conn and col_id:
+                        base_vars = {
+                            k: v
+                            for k, v in preload_vars.items()
+                            if k.startswith("__relay_internal__pv__")
+                        }
+                        base_vars.update({"count": 8, "scale": 1})
+                        for edges in self._paginate_connection(
+                            extractor=extractor,
+                            clean_html=clean,
+                            dtsg=dtsg,
+                            lsd=lsd,
+                            query_name=ALBUMS_PAGINATION_QUERY_NAME,
+                            fallback_query_names=(GRID_PAGINATION_QUERY_NAME,),
+                            node_id=col_id,
+                            initial_conn=conn,
+                            conn_keys=("pageItems",),
+                            variables_factory=lambda nid, cur: {
+                                **base_vars,
+                                "id": nid,
+                                "cursor": cur,
+                            },
+                            referer=albums_url,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            label="albums",
+                            fetch_when_empty=True,
+                        ):
+                            for edge in edges:
+                                if cancel_event.is_set() or state.limit_reached():
+                                    return
+                                node = edge.get("node")
+                                if not isinstance(node, dict):
+                                    continue
+                                inner = (
+                                    node.get("node") if isinstance(node.get("node"), dict) else node
+                                )
+                                album_url = (
+                                    (inner.get("url") if isinstance(inner, dict) else None)
+                                    or node.get("url")
+                                )
+                                if (
+                                    not isinstance(album_url, str)
+                                    or not album_url.startswith("http")
+                                ):
+                                    continue
+                                if album_url in state.visited:
+                                    continue
+                                try:
+                                    for post in super()._discover(
+                                        album_url,
+                                        cancel_event,
+                                        warn,
+                                        on_page,
+                                        state,
+                                        depth=1,
+                                    ):
+                                        deduped = self._dedupe_photo_post(
+                                            post, seen_photo_keys, state
+                                        )
+                                        if deduped is not None:
+                                            yield deduped
+                                except XakuMediaError as exc:
+                                    warn(f"Skipped Facebook album {album_url}: {exc.message}")
+                                except Exception as exc:
+                                    warn(f"Skipped Facebook album {album_url}: {exc}")
+            except Exception as exc:
+                warn(f"Facebook older albums pagination failed: {exc}")
+
+        if include_photos_tab and not cancel_event.is_set() and not state.limit_reached():
+            photos_url = f"{profile_base}/photos_by"
+            try:
+                resp = extractor.request(photos_url, fatal=False)
+                if getattr(resp, "status_code", 200) < 400:
+                    html_text = getattr(resp, "text", "") or ""
+                    clean = html_text.replace("\\/", "/")
+                    dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
+                    conn, col_id = _extract_connection_info(clean, "pageItems")
+                    if conn and col_id:
+                        base_vars = {
+                            k: v
+                            for k, v in preload_vars.items()
+                            if k.startswith("__relay_internal__pv__")
+                        }
+                        base_vars.update({"count": 16, "scale": 1})
+                        for edges in self._paginate_connection(
+                            extractor=extractor,
+                            clean_html=clean,
+                            dtsg=dtsg,
+                            lsd=lsd,
+                            query_name=PHOTOS_PAGINATION_QUERY_NAME,
+                            fallback_query_names=(GRID_PAGINATION_QUERY_NAME,),
+                            node_id=col_id,
+                            initial_conn=conn,
+                            conn_keys=("pageItems",),
+                            variables_factory=lambda nid, cur: {
+                                **base_vars,
+                                "id": nid,
+                                "cursor": cur,
+                            },
+                            referer=photos_url,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            label="photos",
+                        ):
+                            for edge in edges:
+                                if cancel_event.is_set() or state.limit_reached():
+                                    return
+                                node = edge.get("node")
+                                if not isinstance(node, dict):
+                                    continue
+                                inner = (
+                                    node.get("node") if isinstance(node.get("node"), dict) else node
+                                )
+                                if not isinstance(inner, dict):
+                                    inner = node
+                                pid = str(inner.get("id") or node.get("id") or "")
+                                img_obj = (
+                                    inner.get("viewer_image")
+                                    or inner.get("photo_image")
+                                    or inner.get("image")
+                                    or node.get("image")
+                                    or {}
+                                )
+                                img_uri = (
+                                    str(img_obj.get("uri"))
+                                    if isinstance(img_obj, dict) and img_obj.get("uri")
+                                    else ""
+                                )
+                                photo_post_url = str(
+                                    inner.get("url")
+                                    or node.get("url")
+                                    or (
+                                        f"https://www.facebook.com/photo/?fbid={pid}"
+                                        if pid
+                                        else photos_url
+                                    )
+                                )
+                                if not img_uri:
+                                    continue
+                                if (pid and pid in seen_photo_keys) or img_uri in seen_photo_keys:
+                                    continue
+                                if pid:
+                                    seen_photo_keys.add(pid)
+                                seen_photo_keys.add(img_uri)
+
+                                width = (
+                                    img_obj.get("width")
+                                    if isinstance(img_obj, dict)
+                                    and isinstance(img_obj.get("width"), int)
+                                    else None
+                                )
+                                height = (
+                                    img_obj.get("height")
+                                    if isinstance(img_obj, dict)
+                                    and isinstance(img_obj.get("height"), int)
+                                    else None
+                                )
+                                caption, pub_ts = _extract_caption_and_timestamp(node, inner)
+                                post = self._build_story_image_post(
+                                    photo_id=pid or str(len(seen_photo_keys)),
+                                    image_url=img_uri,
+                                    source_url=photos_url,
+                                    post_url=photo_post_url,
+                                    author=author_fallback,
+                                    title=caption
+                                    or f"Facebook Photo {pid}"
+                                    if pid
+                                    else "Facebook Photo",
+                                    published_ts=pub_ts,
+                                    width=width,
+                                    height=height,
+                                )
+                                group_key = (
+                                    f"facebook:photo:{pid}"
+                                    if pid
+                                    else f"facebook:photo:{img_uri}"
+                                )
+                                post.metadata_extra["group_key"] = group_key
+                                post.media_items[0].metadata_extra["post_key"] = group_key
+                                state.posts_emitted += 1
+                                state.media_count += len(post.media_items)
+                                yield post
+            except Exception as exc:
+                warn(f"Facebook older photos pagination failed: {exc}")
+
     def _iter_profile_photos_and_albums(
         self,
         profile_base: str,
@@ -2011,27 +2526,29 @@ class FacebookProvider(GalleryDlProvider):
                     state,
                     depth=0,
                 ):
-                    unique_items = []
-                    for item in post.media_items:
-                        key = str(item.provider_media_id or item.original_url)
-                        if key in seen_photo_keys:
-                            continue
-                        seen_photo_keys.add(key)
-                        unique_items.append(item)
-                    if not unique_items:
-                        state.posts_emitted = max(0, state.posts_emitted - 1)
-                        state.media_count = max(0, state.media_count - len(post.media_items))
-                        continue
-                    if len(unique_items) < len(post.media_items):
-                        dropped = len(post.media_items) - len(unique_items)
-                        state.media_count = max(0, state.media_count - dropped)
-                        post.media_items = unique_items
-                        post.post_type = Post.infer_type(unique_items)
-                    yield post
+                    deduped = self._dedupe_photo_post(post, seen_photo_keys, state)
+                    if deduped is not None:
+                        yield deduped
             except XakuMediaError as exc:
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc.message}")
             except Exception as exc:
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc}")
+
+        if (
+            (include_albums_tab or include_photos_tab)
+            and not cancel_event.is_set()
+            and not state.limit_reached()
+        ):
+            yield from self._iter_paginated_photo_collections(
+                profile_base,
+                include_photos_tab=include_photos_tab,
+                include_albums_tab=include_albums_tab,
+                cancel_event=cancel_event,
+                warn=warn,
+                on_page=on_page,
+                state=state,
+                seen_photo_keys=seen_photo_keys,
+            )
 
     def iter_posts(
         self,

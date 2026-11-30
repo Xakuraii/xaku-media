@@ -1,0 +1,565 @@
+"""Deterministic mock-provider pagination & discovery tests for FacebookProvider."""
+
+import json
+import threading
+from typing import Any
+from unittest.mock import patch
+
+from xakumedia.models.media import MediaFormatInfo, MediaType
+from xakumedia.models.post import Post, ScanOptions
+from xakumedia.providers.base import make_media_item, make_post
+from xakumedia.providers.gallerydl import GalleryDlProvider, _DiscoveryState
+from xakumedia.providers.platforms.facebook import (
+    ALBUMS_PAGINATION_QUERY_NAME,
+    GRID_PAGINATION_QUERY_NAME,
+    PHOTOS_PAGINATION_QUERY_NAME,
+    REELS_PAGINATION_QUERY_NAME,
+    VIDEOS_PAGINATION_QUERY_NAME,
+    FacebookProvider,
+)
+
+
+class FakeResponse:
+    def __init__(self, text: str, status_code: int = 200) -> None:
+        self.text = text
+        self.status_code = status_code
+
+
+class FakeExtractor:
+    """Mock gallery-dl extractor supporting GET HTML pages and POST /api/graphql/."""
+
+    def __init__(
+        self,
+        pages: dict[str, FakeResponse],
+        graphql_handler: Any = None,
+    ) -> None:
+        self.pages = pages
+        self.graphql_handler = graphql_handler
+        self.cookies: list[Any] = []
+        self.graphql_calls: list[dict[str, Any]] = []
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        data: dict[str, Any] | None = None,
+        fatal: bool = False,
+    ) -> FakeResponse:
+        if method == "POST" and "/api/graphql/" in url:
+            call = {
+                "friendly_name": (data or {}).get("fb_api_req_friendly_name"),
+                "doc_id": (data or {}).get("doc_id"),
+                "variables": json.loads((data or {}).get("variables", "{}")),
+            }
+            self.graphql_calls.append(call)
+            if self.graphql_handler is not None:
+                return self.graphql_handler(call)
+            return FakeResponse("", status_code=500)
+        return self.pages.get(url, FakeResponse("", status_code=404))
+
+
+def _tokens_html(extra_json: str) -> str:
+    return (
+        '<html><title>Creator One | Facebook</title>'
+        '"DTSGInitialData",[],{"token":"dtsg_tok"},'
+        '"LSD",[],{"token":"lsd_tok"},'
+        f'{extra_json}'
+        "</html>"
+    )
+
+
+def _reel_edge(vid: str, title: str, pub_ts: int) -> dict[str, Any]:
+    return {
+        "profile_reel_node": {
+            "node": {
+                "tracking": json.dumps({"publish_time": pub_ts}),
+                "actors": [{"name": "Creator One"}],
+                "attachments": [
+                    {
+                        "media": {
+                            "id": vid,
+                            "__typename": "Video",
+                            "permalink_url": f"https://www.facebook.com/reel/{vid}",
+                            "playable_url_quality_hd": f"https://cdn.example.com/reel_{vid}.mp4",
+                            "length_in_second": 32,
+                            "message": {"text": title},
+                            "preferred_thumbnail": {
+                                "image": {"uri": f"https://cdn.example.com/thumb_{vid}.jpg"}
+                            },
+                        }
+                    }
+                ],
+            }
+        }
+    }
+
+
+def _video_edge(vid: str) -> dict[str, Any]:
+    return {"node": {"__typename": "Video", "id": vid}}
+
+
+def _stub_video_post(video_url: str, *args: Any, **kwargs: Any) -> list[Post]:
+    vid = video_url.rstrip("/").rsplit("/", 1)[-1].split("v=")[-1]
+    media = make_media_item(
+        provider="gallerydl",
+        source_url=video_url,
+        media_url=f"https://cdn.example.com/vid_{vid}.mp4",
+        media_type=MediaType.VIDEO,
+        post_id=vid,
+        title=f"Video {vid}",
+        author="Creator One",
+        format_info=MediaFormatInfo(
+            format_id="hd",
+            container="mp4",
+            resolution="720p",
+            is_direct_stream=True,
+            url=f"https://cdn.example.com/vid_{vid}.mp4",
+        ),
+        provider_media_id=vid,
+    )
+    return [
+        make_post(
+            provider="gallerydl",
+            source_url=video_url,
+            post_key=f"facebook:video:{vid}",
+            provider_post_id=vid,
+            author="Creator One",
+            title=f"Video {vid}",
+            media_items=[media],
+        )
+    ]
+
+
+def test_reels_pagination_handles_empty_cursor_page_duplicates_and_resume() -> None:
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/creator1"
+    initial_conn = {
+        "edges": [_reel_edge("101", "Newest Reel", 1700000300)],
+        "page_info": {"has_next_page": True, "end_cursor": "cur_p2"},
+    }
+    html = _tokens_html(
+        json.dumps({"id": "col_reels", "aggregated_fb_shorts": initial_conn})[1:-1]
+    )
+
+    def gql(call: dict[str, Any]) -> FakeResponse:
+        assert call["friendly_name"] == REELS_PAGINATION_QUERY_NAME
+        cur = call["variables"].get("cursor")
+        if cur == "cur_p2":
+            # Empty edges with valid advancing cursor must continue pagination!
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "aggregated_fb_shorts": {
+                                    "edges": [],
+                                    "page_info": {"has_next_page": True, "end_cursor": "cur_p3"},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if cur == "cur_p3":
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "aggregated_fb_shorts": {
+                                    "edges": [
+                                        # Duplicate 101 + older reel 100
+                                        _reel_edge("101", "Duplicate Reel", 1700000300),
+                                        _reel_edge("100", "Older Reel", 1600000100),
+                                        # Malformed edge without media ID is safely skipped
+                                        {"profile_reel_node": {"node": {"attachments": []}}},
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        return FakeResponse("", status_code=400)
+
+    extractor = FakeExtractor({f"{profile_base}/reels": FakeResponse(html)}, gql)
+    warnings: list[str] = []
+    pages_seen: list[int] = []
+    seen_ids: set[str] = set()
+    state = _DiscoveryState(options=ScanOptions())
+    resume_state: dict[str, str | None] = {}
+
+    with patch.object(provider, "_extract_single_facebook_video", return_value=[]):
+        posts = list(
+            provider._iter_paginated_reels(
+                profile_base,
+                extractor,
+                threading.Event(),
+                warnings.append,
+                lambda p, _t=None: pages_seen.append(p),
+                state,
+                seen_ids,
+                resume_state=resume_state,
+            )
+        )
+
+    assert [p.provider_post_id for p in posts] == ["101", "100"]
+    assert len(pages_seen) >= 2
+    assert warnings == []
+    assert resume_state.get("cursor") is None
+
+    # Verify interrupted resume starts cleanly from "cur_p3" without re-fetching "101"
+    seen_resume: set[str] = {"101"}
+    state_resume = _DiscoveryState(options=ScanOptions())
+    with patch.object(provider, "_extract_single_facebook_video", return_value=[]):
+        resumed = list(
+            provider._iter_paginated_reels(
+                profile_base,
+                extractor,
+                threading.Event(),
+                warnings.append,
+                None,
+                state_resume,
+                seen_resume,
+                resume_cursor="cur_p3",
+            )
+        )
+    assert [p.provider_post_id for p in resumed] == ["100"]
+
+
+def test_personal_profile_videos_by_pagination_discovers_older_videos() -> None:
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/personaluser"
+    videos_html = "<html><title>Personal User | Facebook</title><div>no all_videos</div></html>"
+    vb_conn = {
+        "edges": [_video_edge("301")],
+        "page_info": {"has_next_page": True, "end_cursor": "vb_cur_2"},
+    }
+    vb_html = _tokens_html(
+        json.dumps({"id": "col_vb_99", "pageItems": vb_conn})[1:-1]
+    )
+
+    def gql(call: dict[str, Any]) -> FakeResponse:
+        assert call["friendly_name"] in (
+            GRID_PAGINATION_QUERY_NAME,
+            VIDEOS_PAGINATION_QUERY_NAME,
+        )
+        cur = call["variables"].get("cursor")
+        if cur == "vb_cur_2":
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "pageItems": {
+                                    "edges": [
+                                        # Attachment-nested Video layout on older feed
+                                        {
+                                            "node": {
+                                                "node": {
+                                                    "id": "story-x",
+                                                    "attachments": [
+                                                        {
+                                                            "media": {
+                                                                "__typename": "Video",
+                                                                "id": "205",
+                                                            }
+                                                        }
+                                                    ],
+                                                }
+                                            }
+                                        }
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        return FakeResponse("", status_code=500)
+
+    extractor = FakeExtractor(
+        {
+            f"{profile_base}/videos": FakeResponse(videos_html),
+            f"{profile_base}/videos_by": FakeResponse(vb_html),
+        },
+        gql,
+    )
+    seen_ids: set[str] = set()
+    warnings: list[str] = []
+    state = _DiscoveryState(options=ScanOptions())
+
+    with patch.object(provider, "_extract_single_facebook_video", side_effect=_stub_video_post):
+        posts = list(
+            provider._iter_paginated_videos(
+                profile_base,
+                extractor,
+                threading.Event(),
+                warnings.append,
+                None,
+                state,
+                seen_ids,
+            )
+        )
+
+    assert [p.provider_post_id for p in posts] == ["301", "205"]
+    assert warnings == []
+
+
+def test_pagination_failure_and_cursor_loop_emit_explicit_warnings() -> None:
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/pageerr"
+    init_conn = {
+        "edges": [_video_edge("501")],
+        "page_info": {"has_next_page": True, "end_cursor": "stuck_cursor"},
+    }
+    html = _tokens_html(json.dumps({"id": "page_99", "all_videos": init_conn})[1:-1])
+
+    # Case 1: GraphQL returns persistent HTTP 500 -> warns incomplete pagination, keeps initial 501
+    extractor_fail = FakeExtractor(
+        {f"{profile_base}/videos": FakeResponse(html)},
+        lambda _call: FakeResponse("server error", status_code=500),
+    )
+    warnings_fail: list[str] = []
+    with (
+        patch.object(provider, "_extract_single_facebook_video", side_effect=_stub_video_post),
+        patch(
+            "xakumedia.providers.platforms.facebook._resolve_doc_id_from_bundles",
+            return_value="1",
+        ),
+        patch("time.sleep"),
+    ):
+        posts_fail = list(
+            provider._iter_paginated_videos(
+                profile_base,
+                extractor_fail,
+                threading.Event(),
+                warnings_fail.append,
+                None,
+                _DiscoveryState(options=ScanOptions()),
+                set(),
+            )
+        )
+    assert [p.provider_post_id for p in posts_fail] == ["501"]
+    assert any("stopped early" in w.lower() for w in warnings_fail)
+
+    # Case 2: Repeated cursor loop detected and halted cleanly with warning
+    extractor_loop = FakeExtractor(
+        {f"{profile_base}/videos": FakeResponse(html)},
+        lambda _call: FakeResponse(
+            json.dumps(
+                {
+                    "data": {
+                        "node": {
+                            "all_videos": {
+                                "edges": [_video_edge("501")],
+                                "page_info": {"has_next_page": True, "end_cursor": "stuck_cursor"},
+                            }
+                        }
+                    }
+                }
+            )
+        ),
+    )
+    warnings_loop: list[str] = []
+    with (
+        patch.object(provider, "_extract_single_facebook_video", side_effect=_stub_video_post),
+        patch(
+            "xakumedia.providers.platforms.facebook._resolve_doc_id_from_bundles",
+            return_value="1",
+        ),
+    ):
+        list(
+            provider._iter_paginated_videos(
+                profile_base,
+                extractor_loop,
+                threading.Event(),
+                warnings_loop.append,
+                None,
+                _DiscoveryState(options=ScanOptions()),
+                set(),
+            )
+        )
+    assert any("repeated cursor" in w.lower() for w in warnings_loop)
+
+
+def test_albums_and_photos_pagination_discovers_older_carousel_and_photos() -> None:
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/photouser"
+    old_album_url = "https://www.facebook.com/media/set/?set=a.9999"
+
+    albums_conn = {
+        "edges": [],
+        "page_info": {"has_next_page": True, "end_cursor": "alb_cur_2"},
+    }
+    albums_html = _tokens_html(
+        json.dumps({"id": "col_albums", "pageItems": albums_conn})[1:-1]
+    )
+
+    photos_conn = {
+        "edges": [
+            {
+                "node": {
+                    "id": "p_new",
+                    "url": "https://www.facebook.com/photo/?fbid=p_new",
+                    "image": {
+                        "uri": "https://cdn.example.com/p_new.jpg",
+                        "width": 1200,
+                        "height": 900,
+                    },
+                }
+            }
+        ],
+        "page_info": {"has_next_page": True, "end_cursor": "ph_cur_2"},
+    }
+    photos_html = _tokens_html(
+        json.dumps({"id": "col_photos", "pageItems": photos_conn})[1:-1]
+    )
+
+    def gql(call: dict[str, Any]) -> FakeResponse:
+        if call["friendly_name"] == ALBUMS_PAGINATION_QUERY_NAME:
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "pageItems": {
+                                    "edges": [
+                                        {"node": {"node": {"url": old_album_url}}}
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if call["friendly_name"] == PHOTOS_PAGINATION_QUERY_NAME:
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "node": {
+                                "pageItems": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "id": "p_old",
+                                                "url": "https://www.facebook.com/photo/?fbid=p_old",
+                                                "image": {
+                                                    "uri": "https://cdn.example.com/p_old.jpg",
+                                                    "width": 1000,
+                                                    "height": 800,
+                                                },
+                                            }
+                                        }
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        return FakeResponse("", status_code=400)
+
+    extractor = FakeExtractor(
+        {
+            f"{profile_base}/photos_albums": FakeResponse(albums_html),
+            f"{profile_base}/photos_by": FakeResponse(photos_html),
+        },
+        gql,
+    )
+
+    carousel_items = [
+        make_media_item(
+            provider="gallerydl",
+            source_url=old_album_url,
+            media_url=f"https://cdn.example.com/alb_{i}.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="album:9999",
+            attachment_index=i,
+            provider_media_id=f"alb_img_{i}",
+        )
+        for i in range(3)
+    ]
+    carousel_post = make_post(
+        provider="gallerydl",
+        source_url=old_album_url,
+        post_key="album:9999",
+        provider_post_id="album:9999",
+        author="photouser",
+        title="Album 9999",
+        media_items=carousel_items,
+    )
+
+    def fake_base_discover(
+        self: Any,
+        safe_url: str,
+        cancel_event: threading.Event,
+        warn: Any,
+        on_page: Any,
+        state: _DiscoveryState,
+        depth: int = 0,
+    ) -> Any:
+        if safe_url == old_album_url:
+            state.posts_emitted += 1
+            state.media_count += len(carousel_items)
+            yield carousel_post
+            return
+        # Simulate gallery-dl base tab finding only p_new on page 1 before broken chain
+        if safe_url.endswith("/photos"):
+            p1 = make_post(
+                provider="gallerydl",
+                source_url=safe_url,
+                post_key="facebook:photo:p_new",
+                provider_post_id="p_new",
+                author="photouser",
+                title="Photo p_new",
+                media_items=[
+                    make_media_item(
+                        provider="gallerydl",
+                        source_url=safe_url,
+                        media_url="https://cdn.example.com/p_new.jpg",
+                        media_type=MediaType.IMAGE,
+                        post_id="p_new",
+                        provider_media_id="p_new",
+                    )
+                ],
+            )
+            state.posts_emitted += 1
+            state.media_count += 1
+            yield p1
+
+    warnings: list[str] = []
+    state = _DiscoveryState(options=ScanOptions())
+    with (
+        patch.object(provider, "_warm_facebook_session", return_value=extractor),
+        patch.object(GalleryDlProvider, "_discover", new=fake_base_discover),
+    ):
+        posts = list(
+            provider._iter_profile_photos_and_albums(
+                profile_base,
+                include_photos_tab=True,
+                include_albums_tab=True,
+                include_avatar=False,
+                cancel_event=threading.Event(),
+                warn=warnings.append,
+                on_page=None,
+                state=state,
+            )
+        )
+
+    post_ids = [p.provider_post_id for p in posts]
+    # p_new (not duplicated!), 3-image older carousel album:9999, and paginated older p_old!
+    assert "p_new" in post_ids
+    assert "album:9999" in post_ids
+    assert "p_old" in post_ids
+    assert post_ids.count("p_new") == 1
+    album_post = next(p for p in posts if p.provider_post_id == "album:9999")
+    assert len(album_post.media_items) == 3
+    assert warnings == []
