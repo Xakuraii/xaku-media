@@ -88,6 +88,40 @@ async function prepare() {
     console.warn("[package-prepare] WARNING: ffprobe.exe not found on system!");
   }
 
+  // 3.5 Build & Stage Rust Native PyO3 Extension (_xaku_native.pyd) and CLI Worker
+  const rustManifest = path.join(rootDir, "engine-rs/Cargo.toml");
+  const venvPython = path.join(rootDir, "backend/.venv/Scripts/python.exe");
+  const rustTargetDir = path.join(rootDir, "engine-rs/target/release");
+  const nativeDllSrc = path.join(rustTargetDir, "_xaku_native.dll");
+  const nativePydDest = path.join(rootDir, "backend/src/xakumedia/_xaku_native.pyd");
+  const rustWorkerExeSrc = path.join(rustTargetDir, "xakumedia-worker.exe");
+
+  if (fs.existsSync(rustManifest)) {
+    try {
+      log("Building Rust engine-rs release targets (_xaku_native + xakumedia-worker)...");
+      execSync(`cargo build --release --manifest-path "${rustManifest}"`, {
+        cwd: rootDir,
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          PYO3_PYTHON: venvPython,
+        },
+      });
+    } catch (err) {
+      console.warn(`[package-prepare] WARNING: cargo build skipped/failed (${err.message}); checking prebuilt Rust artifacts...`);
+    }
+  }
+  if (fs.existsSync(nativeDllSrc)) {
+    log("Staging native PyO3 module _xaku_native.pyd...");
+    fs.copyFileSync(nativeDllSrc, nativePydDest);
+  } else if (!fs.existsSync(nativePydDest)) {
+    console.warn("[package-prepare] WARNING: _xaku_native.pyd not found; packaged app will fall back to Python transfers.");
+  }
+  if (fs.existsSync(rustWorkerExeSrc)) {
+    log("Staging Rust CLI worker xakumedia-worker.exe to build/bin/...");
+    fs.copyFileSync(rustWorkerExeSrc, path.join(binDir, "xakumedia-worker.exe"));
+  }
+
   // 4. Stage Standalone Python Runtime (build/python)
   const pythonStagingDir = path.join(buildDir, "python");
   fs.mkdirSync(pythonStagingDir, { recursive: true });
@@ -183,7 +217,7 @@ async function prepare() {
   }
 
   // Verify bundled portable python
-  const testCmd = `"${path.join(pythonStagingDir, "python.exe")}" -c "import xakumedia, httpx, pydantic, yt_dlp, gallery_dl, PIL; print('[package-prepare] Portable Python verified OK')"`;
+  const testCmd = `"${path.join(pythonStagingDir, "python.exe")}" -c "import xakumedia, xakumedia._native, httpx, pydantic, yt_dlp, gallery_dl, PIL; print('[package-prepare] Portable Python verified OK (native=' + str(xakumedia._native.is_native_available()) + ')')"`;
   log("Verifying portable Python runtime...");
   execSync(testCmd, { cwd: pythonStagingDir, stdio: "inherit" });
 

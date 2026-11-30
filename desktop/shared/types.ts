@@ -424,21 +424,44 @@ export interface ClassifyUrlResult {
   media_items?: DiscoveredMediaItem[];
 }
 
+export type DownloadTaskStatus =
+  | "queued"
+  | "scanning"
+  | "connecting"
+  | "waiting_for_response"
+  | "downloading"
+  | "retry_scheduled"
+  | "stalled"
+  | "verifying"
+  | "finalizing"
+  | "merging"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "paused";
+
 export interface ProgressUpdatePayload {
   task_id: string;
-  status: "queued" | "downloading" | "merging" | "completed" | "failed" | "cancelled" | "paused";
+  status: DownloadTaskStatus;
   bytes_downloaded: number;
   total_bytes?: number | null;
   progress_percent: number;
   speed_bytes_sec: number;
+  avg_speed_bytes_sec?: number;
   eta_seconds?: number | null;
+  retry_count?: number;
   detail_message?: string | null;
+  current_operation?: string | null;
+  last_error?: string | null;
+  host?: string | null;
+  last_byte_at?: string | null;
+  state_entered_at?: string | null;
 }
 
 export interface DownloadTaskRecord {
   id: string;
   media_item: DiscoveredMediaItem;
-  status: "queued" | "downloading" | "merging" | "completed" | "failed" | "cancelled" | "paused";
+  status: DownloadTaskStatus;
   selected_format?: MediaFormatInfoPayload | null;
   destination_path?: string | null;
   temp_path?: string | null;
@@ -446,7 +469,14 @@ export interface DownloadTaskRecord {
   total_bytes?: number | null;
   progress_percent: number;
   speed_bytes_sec?: number;
+  avg_speed_bytes_sec?: number;
+  eta_seconds?: number | null;
   error_message?: string | null;
+  last_error?: string | null;
+  current_operation?: string | null;
+  host?: string | null;
+  last_byte_at?: string | null;
+  state_entered_at?: string | null;
   retry_count: number;
   created_at: string;
   completed_at?: string | null;

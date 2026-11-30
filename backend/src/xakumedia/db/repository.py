@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +16,12 @@ from ..models.post import Post, PostType
 from ..models.quality import ImageFormat, VideoContainer, VideoResolution
 from ..models.queue import DownloadTask, TaskStatus
 from ..models.url import ClassifiedUrl
-from .connection import ensure_database_initialized, get_db_connection, get_db_session
+from .connection import (
+    ensure_database_initialized,
+    get_db_connection,
+    get_db_read_session,
+    get_db_session,
+)
 
 logger = get_logger("db.repository")
 
@@ -25,6 +31,9 @@ class MediaRepository:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = db_path
+        self._auth_cache_lock = threading.Lock()
+        self._domain_headers_cache: dict[str, dict[str, str]] | None = None
+        self._cookie_profiles_cache: list[Any] | None = None
         ensure_database_initialized(self.db_path)
         self.load_saved_preferences()
 
@@ -563,16 +572,62 @@ class MediaRepository:
                 )
         return deleted
 
+    def _resolve_canonical_media_ids(
+        self, conn: sqlite3.Connection, items: list[MediaItem]
+    ) -> dict[int, str]:
+        """Batch-resolve canonical media_items IDs for items with provider_media_id."""
+        provider_pairs: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for item in items:
+            if item.provider_media_id:
+                pair = (item.provider, item.provider_media_id)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    provider_pairs.append(pair)
+
+        resolved_by_pair: dict[tuple[str, str], str] = {}
+        if provider_pairs:
+            # Query per unique provider to use the (provider, provider_media_id) index cleanly
+            by_provider: dict[str, list[str]] = {}
+            for provider, pm_id in provider_pairs:
+                by_provider.setdefault(provider, []).append(pm_id)
+            for provider, pm_ids in by_provider.items():
+                for i in range(0, len(pm_ids), 200):
+                    chunk = pm_ids[i : i + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT id, provider_media_id FROM media_items "
+                        f"WHERE provider = ? AND provider_media_id IN ({placeholders})",
+                        [provider, *chunk],
+                    ).fetchall()
+                    for row in rows:
+                        resolved_by_pair[(provider, str(row["provider_media_id"]))] = str(row["id"])
+
+        mapping: dict[int, str] = {}
+        for idx, item in enumerate(items):
+            if item.provider_media_id:
+                mapping[idx] = resolved_by_pair.get(
+                    (item.provider, item.provider_media_id), item.id
+                )
+            else:
+                mapping[idx] = item.id
+        return mapping
+
     def save_media_items(self, items: list[MediaItem], is_saved: bool = True) -> None:
         """Persist or update multiple media items in a single batch transaction."""
         if not items:
             return
 
         now = datetime.now(UTC).isoformat()
+        saved_flag = 1 if is_saved else 0
 
         with get_db_session(self.db_path) as conn:
-            for item in items:
-                self._upsert_media(conn, item, now, 1 if is_saved else 0)
+            id_map = self._resolve_canonical_media_ids(conn, items)
+            rows = [
+                self._media_row(item, now, saved_flag, media_id=id_map[idx])
+                for idx, item in enumerate(items)
+            ]
+            conn.executemany(self._MEDIA_INSERT_SQL, rows)
 
     def save_media_item(self, item: MediaItem, is_saved: bool = True) -> None:
         """Persist or bookmark a single media item in the media library."""
@@ -823,6 +878,42 @@ class MediaRepository:
         """Persist or update a single task record in the download queue table."""
         self.save_download_tasks([task])
 
+    def update_download_progress(self, task: DownloadTask) -> None:
+        """Update hot progress and status columns without re-serializing media metadata."""
+        now = datetime.now(UTC).isoformat()
+        completed_at_str = task.completed_at.isoformat() if task.completed_at else None
+
+        with get_db_session(self.db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE download_tasks
+                SET status = ?,
+                    bytes_downloaded = ?,
+                    total_bytes = ?,
+                    progress_percent = ?,
+                    error_message = ?,
+                    retry_count = ?,
+                    updated_at = ?,
+                    completed_at = COALESCE(?, completed_at)
+                WHERE id = ?
+                """,
+                (
+                    str(task.status),
+                    task.bytes_downloaded,
+                    task.total_bytes,
+                    task.progress_percent,
+                    task.error_message,
+                    task.retry_count,
+                    now,
+                    completed_at_str,
+                    task.id,
+                ),
+            )
+            missing = cursor.rowcount == 0
+
+        if missing:
+            self.save_download_task(task)
+
     def remap_download_paths(self, mapping: dict[str, str]) -> int:
         """Point download tasks at renamed files after a sequence compaction.
 
@@ -914,21 +1005,20 @@ class MediaRepository:
 
         Ordered by created_at ASC to allow FIFO recovery resumption.
         """
-        conn = get_db_connection(self.db_path)
-        try:
-            cursor = conn.cursor()
+        with get_db_read_session(self.db_path) as conn:
             query = """
                 SELECT t.*, m.*, t.id AS task_id, m.id AS m_id, m.created_at AS m_created_at
                 FROM download_tasks t
                 JOIN media_items m ON t.media_id = m.id
-                WHERE t.status IN ('downloading', 'merging', 'scanning', 'queued')
+                WHERE t.status IN (
+                    'connecting', 'waiting_for_response', 'downloading',
+                    'retry_scheduled', 'stalled', 'verifying', 'finalizing',
+                    'merging', 'scanning', 'queued'
+                )
                 ORDER BY t.created_at ASC
             """
-            cursor.execute(query)
-            rows = cursor.fetchall()
+            rows = conn.execute(query).fetchall()
             return [self._row_to_download_task(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_download_task(self, task_id: str) -> DownloadTask | None:
         """Query a single download task by ID joined with its media item."""
@@ -973,8 +1063,20 @@ class MediaRepository:
                 "cancelled": 0,
                 "paused": 0,
             }
+            active_substates = {
+                "connecting",
+                "waiting_for_response",
+                "retry_scheduled",
+                "stalled",
+                "verifying",
+                "finalizing",
+            }
             for r in rows:
-                counts[r["status"]] = r["cnt"]
+                status = str(r["status"])
+                cnt = int(r["cnt"])
+                counts[status] = cnt
+                if status in active_substates:
+                    counts["downloading"] += cnt
             return counts
         finally:
             conn.close()
@@ -1042,6 +1144,7 @@ class MediaRepository:
             "image_download_dir": str(default_config.image_download_dir),
             "video_download_dir": str(default_config.video_download_dir),
             "max_concurrent_downloads": default_config.max_concurrent_downloads,
+            "max_downloads_per_host": default_config.max_downloads_per_host,
             "max_download_speed_kbps": default_config.max_download_speed_kbps,
             "max_retries": default_config.max_retries,
             "request_timeout_seconds": default_config.request_timeout_seconds,
@@ -1070,6 +1173,9 @@ class MediaRepository:
                 p = Path(str(v)).expanduser().resolve()
                 validated[k] = str(p)
             elif k == "max_concurrent_downloads":
+                val = max(1, min(16, int(v)))
+                validated[k] = val
+            elif k == "max_downloads_per_host":
                 val = max(1, min(16, int(v)))
                 validated[k] = val
             elif k == "max_download_speed_kbps":
@@ -1124,6 +1230,7 @@ class MediaRepository:
 
         default_config.download_dir = Path(user_downloads_dir()) / "XakuMedia"
         default_config.max_concurrent_downloads = 4
+        default_config.max_downloads_per_host = 2
         default_config.max_download_speed_kbps = 0
         default_config.max_retries = 3
         default_config.request_timeout_seconds = 30.0
@@ -1138,6 +1245,7 @@ class MediaRepository:
             from ..downloader import default_download_manager, default_throttler
 
             default_download_manager.set_concurrency(default_config.max_concurrent_downloads)
+            default_download_manager.set_per_host_concurrency(default_config.max_downloads_per_host)
             default_throttler.set_speed_limit(0)
             set_log_level(default_config.log_level)
         except Exception:
@@ -1166,6 +1274,15 @@ class MediaRepository:
                 from ..downloader import default_download_manager
 
                 default_download_manager.set_concurrency(concurrency)
+            except Exception:
+                pass
+        if "max_downloads_per_host" in preferences:
+            per_host = int(preferences["max_downloads_per_host"])
+            default_config.max_downloads_per_host = per_host
+            try:
+                from ..downloader import default_download_manager
+
+                default_download_manager.set_per_host_concurrency(per_host)
             except Exception:
                 pass
         if "max_download_speed_kbps" in preferences:
@@ -1244,12 +1361,14 @@ class MediaRepository:
                     now,
                 ),
             )
+        with self._auth_cache_lock:
+            self._cookie_profiles_cache = None
 
     def get_cookie_profile(self, profile_id: str) -> Any | None:
         """Retrieve a cookie profile by ID."""
         from ..auth.models import CookieProfileRecord
 
-        with get_db_session(self.db_path) as conn:
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute("SELECT * FROM cookie_profiles WHERE id = ?", (profile_id,))
             row = cursor.fetchone()
             if not row:
@@ -1267,7 +1386,6 @@ class MediaRepository:
     def get_cookie_profile_for_domain(self, domain: str) -> Any | None:
         """Find the active cookie profile matching a domain or parent domain."""
         from ..auth.headers import extract_domain_from_url
-        from ..auth.models import CookieProfileRecord
 
         clean_dom = extract_domain_from_url(domain)
         parts = clean_dom.split(".")
@@ -1276,31 +1394,22 @@ class MediaRepository:
             candidates.append(".".join(parts))
             parts.pop(0)
 
-        with get_db_session(self.db_path) as conn:
-            for cand in candidates:
-                cursor = conn.execute(
-                    "SELECT * FROM cookie_profiles WHERE domain = ? "
-                    "ORDER BY updated_at DESC LIMIT 1",
-                    (cand,),
-                )
-                row = cursor.fetchone()
-                if row:
-                    return CookieProfileRecord(
-                        id=row["id"],
-                        domain=row["domain"],
-                        browser_source=row["browser_source"],
-                        cookie_file_path=row["cookie_file_path"],
-                        cookie_count=row["cookie_count"],
-                        created_at=row["created_at"],
-                        updated_at=row["updated_at"],
-                    )
+        profiles = self.list_cookie_profiles()
+        for cand in candidates:
+            for profile in profiles:
+                if profile.domain == cand:
+                    return profile
         return None
 
     def list_cookie_profiles(self) -> list[Any]:
         """Return all saved cookie profiles ordered by updated timestamp."""
         from ..auth.models import CookieProfileRecord
 
-        with get_db_session(self.db_path) as conn:
+        with self._auth_cache_lock:
+            if self._cookie_profiles_cache is not None:
+                return list(self._cookie_profiles_cache)
+
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute("SELECT * FROM cookie_profiles ORDER BY updated_at DESC")
             records: list[CookieProfileRecord] = []
             for row in cursor.fetchall():
@@ -1315,7 +1424,9 @@ class MediaRepository:
                         updated_at=row["updated_at"],
                     )
                 )
-            return records
+        with self._auth_cache_lock:
+            self._cookie_profiles_cache = list(records)
+        return records
 
     def delete_cookie_profile(self, profile_id: str, delete_file: bool = True) -> bool:
         """Delete a cookie profile and optionally delete its backing file on disk."""
@@ -1338,7 +1449,9 @@ class MediaRepository:
                     logger.warning(f"Could not delete cookie file {file_path}: {exc}")
 
             conn.execute("DELETE FROM cookie_profiles WHERE id = ?", (profile_id,))
-            return True
+        with self._auth_cache_lock:
+            self._cookie_profiles_cache = None
+        return True
 
     # =========================================================================
     # Domain Request Headers
@@ -1361,6 +1474,8 @@ class MediaRepository:
                 """,
                 (clean_dom, headers_json),
             )
+        with self._auth_cache_lock:
+            self._domain_headers_cache = None
 
     def get_domain_headers(self, domain: str) -> dict[str, str]:
         """Retrieve custom headers for a domain, checking subdomains hierarchically."""
@@ -1373,23 +1488,19 @@ class MediaRepository:
             candidates.append(".".join(parts))
             parts.pop(0)
 
-        with get_db_session(self.db_path) as conn:
-            for cand in candidates:
-                cursor = conn.execute(
-                    "SELECT headers_json FROM domain_headers WHERE domain = ?",
-                    (cand,),
-                )
-                row = cursor.fetchone()
-                if row and row["headers_json"]:
-                    try:
-                        return json.loads(row["headers_json"])
-                    except Exception:
-                        pass
+        headers_map = self.list_all_domain_headers()
+        for cand in candidates:
+            if cand in headers_map:
+                return dict(headers_map[cand])
         return {}
 
     def list_all_domain_headers(self) -> dict[str, dict[str, str]]:
         """Return all configured domain headers as a dictionary of {domain: headers}."""
-        with get_db_session(self.db_path) as conn:
+        with self._auth_cache_lock:
+            if self._domain_headers_cache is not None:
+                return {k: dict(v) for k, v in self._domain_headers_cache.items()}
+
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute(
                 "SELECT domain, headers_json FROM domain_headers ORDER BY domain ASC"
             )
@@ -1399,7 +1510,9 @@ class MediaRepository:
                     res[row["domain"]] = json.loads(row["headers_json"] or "{}")
                 except Exception:
                     pass
-            return res
+        with self._auth_cache_lock:
+            self._domain_headers_cache = {k: dict(v) for k, v in res.items()}
+        return res
 
     def delete_domain_headers(self, domain: str) -> bool:
         """Remove custom headers configured for a domain."""
@@ -1411,7 +1524,11 @@ class MediaRepository:
                 "DELETE FROM domain_headers WHERE domain = ?",
                 (clean_dom,),
             )
-            return cursor.rowcount > 0
+            deleted = cursor.rowcount > 0
+        if deleted:
+            with self._auth_cache_lock:
+                self._domain_headers_cache = None
+        return deleted
 
     # =========================================================================
     # Saved Sources & Incremental Discovery
@@ -1495,7 +1612,7 @@ class MediaRepository:
 
     def get_source(self, source_id: str) -> Any | None:
         """Retrieve a saved source by its ID."""
-        with get_db_session(self.db_path) as conn:
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute("SELECT * FROM saved_sources WHERE id = ?", (source_id,))
             row = cursor.fetchone()
             if not row:
@@ -1504,7 +1621,7 @@ class MediaRepository:
 
     def get_source_by_url(self, url: str) -> Any | None:
         """Retrieve a saved source by its URL."""
-        with get_db_session(self.db_path) as conn:
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute("SELECT * FROM saved_sources WHERE url = ?", (url,))
             row = cursor.fetchone()
             if not row:
@@ -1513,7 +1630,7 @@ class MediaRepository:
 
     def list_saved_sources(self, tag: str | None = None) -> list[Any]:
         """List all saved sources, optionally filtered by tag."""
-        with get_db_session(self.db_path) as conn:
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute("SELECT * FROM saved_sources ORDER BY updated_at DESC")
             sources = [self._row_to_saved_source(row) for row in cursor.fetchall()]
             if tag:
@@ -1545,7 +1662,7 @@ class MediaRepository:
     def get_known_item_urls_for_source(self, source_url: str) -> set[str]:
         """Retrieve set of known per-item URLs previously recorded for a source."""
         root_normalized = source_url.rstrip("/")
-        with get_db_session(self.db_path) as conn:
+        with get_db_read_session(self.db_path) as conn:
             cursor = conn.execute(
                 """
                 SELECT mi.original_url, mi.source_url, mi.post_url

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronRight,
@@ -105,12 +105,17 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntryItem | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState<number>(60);
+  const refreshTimerRef = useRef<number | null>(null);
+  const loadingInFlightRef = useRef<boolean>(false);
 
   const loadLibrary = useCallback(async (silent = false) => {
     if (!window.api?.scanDownloadLibrary) {
       setLoading(false);
       return;
     }
+    if (silent && loadingInFlightRef.current) return;
+    loadingInFlightRef.current = true;
     try {
       if (!silent) setLoading(true);
       else setRefreshing(true);
@@ -120,24 +125,43 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      loadingInFlightRef.current = false;
       setLoading(false);
       setRefreshing(false);
     }
   }, []);
 
+  const scheduleLibraryRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void loadLibrary(true);
+    }, 600);
+  }, [loadLibrary]);
+
   useEffect(() => {
     void loadLibrary(false);
     const offLibrary = window.api?.onLibraryChanged?.(() => {
-      void loadLibrary(true);
+      scheduleLibraryRefresh();
     });
     const offDownload = window.api?.onDownloadCompleted?.(() => {
-      void loadLibrary(true);
+      scheduleLibraryRefresh();
     });
     return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       offLibrary?.();
       offDownload?.();
     };
-  }, [loadLibrary]);
+  }, [loadLibrary, scheduleLibraryRefresh]);
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [selectedPlatform, selectedUser, selectedFolder, filter, searchQuery]);
 
   const currentPlatform: LibraryPlatformFolder | null = useMemo(() => {
     if (!snapshot || !selectedPlatform) return null;
@@ -631,8 +655,9 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               No items match this filter.
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-              {activeFolderItems.map(({ item, folderPath }) => {
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {activeFolderItems.slice(0, visibleLimit).map(({ item, folderPath }) => {
                 const isSkipped = item.status === "skipped";
                 const mediaUrl =
                   item.file_path && window.api?.toMediaLoaderUrl
@@ -814,6 +839,18 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                   </div>
                 );
               })}
+              </div>
+              {activeFolderItems.length > visibleLimit && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((prev) => prev + 60)}
+                    className="rounded-xl border border-hairline bg-surface px-4 py-2 font-mono text-xs text-ink/80 transition-colors hover:bg-raised hover:text-ink"
+                  >
+                    Show 60 more ({activeFolderItems.length - visibleLimit} remaining)
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

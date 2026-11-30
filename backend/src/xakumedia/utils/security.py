@@ -2,6 +2,8 @@
 
 import ipaddress
 import socket
+import threading
+import time
 from urllib.parse import urlsplit
 
 from ..exceptions.base import SSRFBlockedError, UrlClassificationError
@@ -92,7 +94,44 @@ def is_ip_private_or_local(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     )
 
 
-def validate_url_security(url: str, allow_private: bool = False) -> str:
+class DnsCache:
+    """Thread-safe TTL cache for DNS hostname resolutions used during SSRF checks."""
+
+    def __init__(self, ttl_seconds: float = 30.0, max_entries: int = 512) -> None:
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[float, list[str]]] = {}
+
+    def get_ips(self, hostname: str) -> list[str] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(hostname)
+            if entry is None:
+                return None
+            expires_at, ips = entry
+            if now >= expires_at:
+                self._entries.pop(hostname, None)
+                return None
+            return list(ips)
+
+    def put_ips(self, hostname: str, ips: list[str]) -> None:
+        expires_at = time.monotonic() + self.ttl_seconds
+        with self._lock:
+            if len(self._entries) >= self.max_entries:
+                self._entries.clear()
+            self._entries[hostname] = (expires_at, list(ips))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def validate_url_security(
+    url: str,
+    allow_private: bool = False,
+    dns_cache: DnsCache | None = None,
+) -> str:
     """Validate that a URL uses safe protocols and does not point to internal/SSRF targets.
 
     Raises:
@@ -151,36 +190,41 @@ def validate_url_security(url: str, allow_private: bool = False) -> str:
         return cleaned_url
 
     # Resolve hostname to verify destination IP addresses
-    try:
-        addr_info = socket.getaddrinfo(hostname_lower, None)
-        for _family, _socktype, _proto, _canonname, sockaddr in addr_info:
-            ip_str = sockaddr[0]
-            try:
-                resolved_ip = ipaddress.ip_address(ip_str)
-                if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped:
-                    if is_ip_private_or_local(resolved_ip.ipv4_mapped):
-                        raise SSRFBlockedError(
-                            f"Hostname '{hostname}' resolves to mapped IP "
-                            f"'{resolved_ip.ipv4_mapped}'.",
-                            details={
-                                "hostname": hostname,
-                                "ip": str(resolved_ip.ipv4_mapped),
-                                "reason": "resolved_private_ip",
-                            },
-                        )
-                if is_ip_private_or_local(resolved_ip):
+    ip_strings = dns_cache.get_ips(hostname_lower) if dns_cache is not None else None
+    if ip_strings is None:
+        try:
+            addr_info = socket.getaddrinfo(hostname_lower, None)
+            ip_strings = [sockaddr[0] for _f, _st, _p, _cn, sockaddr in addr_info if sockaddr]
+            if dns_cache is not None:
+                dns_cache.put_ips(hostname_lower, ip_strings)
+        except socket.gaierror:
+            # DNS resolution failure will be caught as a network error by the HTTP client later
+            ip_strings = []
+
+    for ip_str in ip_strings:
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+            if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped:
+                if is_ip_private_or_local(resolved_ip.ipv4_mapped):
                     raise SSRFBlockedError(
-                        f"Hostname '{hostname}' resolves to private/local IP '{resolved_ip}'.",
+                        f"Hostname '{hostname}' resolves to mapped IP "
+                        f"'{resolved_ip.ipv4_mapped}'.",
                         details={
                             "hostname": hostname,
-                            "ip": str(resolved_ip),
+                            "ip": str(resolved_ip.ipv4_mapped),
                             "reason": "resolved_private_ip",
                         },
                     )
-            except ValueError:
-                continue
-    except socket.gaierror:
-        # DNS resolution failure will be caught as a network error by the HTTP client later
-        pass
+            if is_ip_private_or_local(resolved_ip):
+                raise SSRFBlockedError(
+                    f"Hostname '{hostname}' resolves to private/local IP '{resolved_ip}'.",
+                    details={
+                        "hostname": hostname,
+                        "ip": str(resolved_ip),
+                        "reason": "resolved_private_ip",
+                    },
+                )
+        except ValueError:
+            continue
 
     return cleaned_url

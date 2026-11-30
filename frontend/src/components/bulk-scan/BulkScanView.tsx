@@ -117,8 +117,22 @@ export function BulkScanView({
 
   useEffect(() => {
     void refreshDownloaded();
-    const off = window.api?.onDownloadCompleted?.(() => {
-      void refreshDownloaded();
+    const off = window.api?.onDownloadCompleted?.((completedTask) => {
+      const item = completedTask?.media_item;
+      if (!item) {
+        void refreshDownloaded();
+        return;
+      }
+      const keys = [item.id, item.provider_media_id, item.original_url, ...itemKeys(item)].filter(
+        (k): k is string => Boolean(k)
+      );
+      if (keys.length === 0) return;
+      setDownloaded((prev) => {
+        if (keys.every((k) => prev.has(k))) return prev;
+        const next = new Set(prev);
+        keys.forEach((k) => next.add(k));
+        return next;
+      });
     });
     return () => off?.();
   }, []);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useMemo, useState, useRef } from "react";
 import {
   Search,
   FolderArchive,
@@ -63,6 +63,34 @@ import { BulkScanView } from "./components/bulk-scan/BulkScanView";
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
 
+const ACTIVE_TASK_STATUSES = new Set<string>([
+  "queued",
+  "scanning",
+  "connecting",
+  "waiting_for_response",
+  "downloading",
+  "retry_scheduled",
+  "stalled",
+  "verifying",
+  "finalizing",
+  "merging",
+]);
+
+function isTaskActive(status: string): boolean {
+  return ACTIVE_TASK_STATUSES.has(status);
+}
+
+function formatTaskStatusLabel(status: string): string {
+  switch (status) {
+    case "waiting_for_response":
+      return "Waiting";
+    case "retry_scheduled":
+      return "Retrying";
+    default:
+      return status.replace(/_/g, " ");
+  }
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>("scan");
   const [settingsSection, setSettingsSection] = useState<"cookies" | undefined>(undefined);
@@ -126,6 +154,7 @@ export const App: React.FC = () => {
     rotation: 0,
   });
   const mediaPlayerRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const fetchTasksInFlightRef = useRef<boolean>(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
 
   // Metadata Export Modal State
@@ -607,7 +636,8 @@ export const App: React.FC = () => {
   };
 
   const fetchDownloadTasks = async () => {
-    if (!window.api?.getDownloadTasks) return;
+    if (!window.api?.getDownloadTasks || fetchTasksInFlightRef.current) return;
+    fetchTasksInFlightRef.current = true;
     setDownloadTasksLoading(true);
     try {
       const res = await window.api.getDownloadTasks();
@@ -615,6 +645,7 @@ export const App: React.FC = () => {
     } catch (err) {
       console.error("Failed to load download tasks:", err);
     } finally {
+      fetchTasksInFlightRef.current = false;
       setDownloadTasksLoading(false);
     }
   };
@@ -924,12 +955,23 @@ export const App: React.FC = () => {
   }, []);
 
   // Update active task count
-  useEffect(() => {
-    const active = downloadTasks.filter(
-      (t) => t.status === "downloading" || t.status === "queued" || t.status === "merging"
-    ).length;
-    setActiveTaskCount(active);
+  const queueFilterCounts = useMemo(() => {
+    let active = 0;
+    let paused = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const t of downloadTasks) {
+      if (isTaskActive(t.status)) active += 1;
+      else if (t.status === "paused") paused += 1;
+      else if (t.status === "completed") completed += 1;
+      else if (t.status === "failed" || t.status === "cancelled") failed += 1;
+    }
+    return { all: downloadTasks.length, active, paused, completed, failed };
   }, [downloadTasks]);
+
+  useEffect(() => {
+    setActiveTaskCount(queueFilterCounts.active);
+  }, [queueFilterCounts.active]);
 
   // Real-time JSON-RPC Progress & Completion Event Listeners
   useEffect(() => {
@@ -937,25 +979,31 @@ export const App: React.FC = () => {
 
     const unsubProgress = window.api.onDownloadProgress((payload: ProgressUpdatePayload) => {
       setDownloadTasks((prev) => {
-        const exists = prev.some((t) => t.id === payload.task_id);
-        if (!exists) {
-          fetchDownloadTasks();
+        const idx = prev.findIndex((t) => t.id === payload.task_id);
+        if (idx === -1) {
+          void fetchDownloadTasks();
           return prev;
         }
-        return prev.map((t) =>
-          t.id === payload.task_id
-            ? {
-                ...t,
-                status: payload.status,
-                bytes_downloaded: payload.bytes_downloaded,
-                total_bytes: payload.total_bytes ?? t.total_bytes,
-                progress_percent: payload.progress_percent,
-                speed_bytes_sec: payload.speed_bytes_sec,
-                eta_seconds: payload.eta_seconds,
-                error_message: payload.detail_message ?? t.error_message,
-              }
-            : t
-        );
+        const cur = prev[idx];
+        const next = prev.slice();
+        next[idx] = {
+          ...cur,
+          status: payload.status,
+          bytes_downloaded: payload.bytes_downloaded,
+          total_bytes: payload.total_bytes ?? cur.total_bytes,
+          progress_percent: payload.progress_percent,
+          speed_bytes_sec: payload.speed_bytes_sec,
+          avg_speed_bytes_sec: payload.avg_speed_bytes_sec ?? cur.avg_speed_bytes_sec,
+          eta_seconds: payload.eta_seconds,
+          retry_count: payload.retry_count ?? cur.retry_count,
+          current_operation:
+            payload.current_operation ?? payload.detail_message ?? cur.current_operation,
+          last_error: payload.last_error ?? cur.last_error,
+          host: payload.host ?? cur.host,
+          last_byte_at: payload.last_byte_at ?? cur.last_byte_at,
+          state_entered_at: payload.state_entered_at ?? cur.state_entered_at,
+        };
+        return next;
       });
     });
 
@@ -2275,34 +2323,11 @@ export const App: React.FC = () => {
               {/* Filter Pills */}
               <div className="flex items-center space-x-2 border-b border-hairline pb-3">
                 {[
-                  { id: "all", label: "All Tasks", count: downloadTasks.length },
-                  {
-                    id: "active",
-                    label: "Active",
-                    count: downloadTasks.filter(
-                      (t) =>
-                        t.status === "downloading" ||
-                        t.status === "queued" ||
-                        t.status === "merging"
-                    ).length,
-                  },
-                  {
-                    id: "paused",
-                    label: "Paused",
-                    count: downloadTasks.filter((t) => t.status === "paused").length,
-                  },
-                  {
-                    id: "completed",
-                    label: "Completed",
-                    count: downloadTasks.filter((t) => t.status === "completed").length,
-                  },
-                  {
-                    id: "failed",
-                    label: "Failed / Cancelled",
-                    count: downloadTasks.filter(
-                      (t) => t.status === "failed" || t.status === "cancelled"
-                    ).length,
-                  },
+                  { id: "all", label: "All Tasks", count: queueFilterCounts.all },
+                  { id: "active", label: "Active", count: queueFilterCounts.active },
+                  { id: "paused", label: "Paused", count: queueFilterCounts.paused },
+                  { id: "completed", label: "Completed", count: queueFilterCounts.completed },
+                  { id: "failed", label: "Failed / Cancelled", count: queueFilterCounts.failed },
                 ].map((tab) => (
                   <button
                     key={tab.id}
@@ -2331,11 +2356,7 @@ export const App: React.FC = () => {
               ) : (() => {
                 const filtered = downloadTasks.filter((t) => {
                   if (downloadFilter === "active") {
-                    return (
-                      t.status === "downloading" ||
-                      t.status === "queued" ||
-                      t.status === "merging"
-                    );
+                    return isTaskActive(t.status);
                   }
                   if (downloadFilter === "paused") {
                     return t.status === "paused";
@@ -2381,10 +2402,7 @@ export const App: React.FC = () => {
                 return (
                   <div className="space-y-3">
                     {pagedTasks.map((task) => {
-                      const isRunning =
-                        task.status === "downloading" ||
-                        task.status === "queued" ||
-                        task.status === "merging";
+                      const isRunning = isTaskActive(task.status);
                       const isCompleted = task.status === "completed";
                       const isFailed = task.status === "failed";
                       const isCancelled = task.status === "cancelled";
@@ -2448,10 +2466,22 @@ export const App: React.FC = () => {
                                   <span>FFmpeg Merging</span>
                                 </span>
                               )}
-                              {(task.status === "downloading" || task.status === "queued") && (
+                              {(task.status === "stalled" || task.status === "retry_scheduled") && (
+                                <span className="px-2.5 py-1 rounded-md text-xs font-mono uppercase bg-orange-500/10 border border-orange-500/30 text-orange-700 dark:text-orange-300 flex items-center space-x-1.5">
+                                  <Loader2 className="h-3 w-3 animate-spin text-orange-600 dark:text-orange-400" />
+                                  <span>{formatTaskStatusLabel(task.status)}</span>
+                                </span>
+                              )}
+                              {(task.status === "downloading" ||
+                                task.status === "queued" ||
+                                task.status === "scanning" ||
+                                task.status === "connecting" ||
+                                task.status === "waiting_for_response" ||
+                                task.status === "verifying" ||
+                                task.status === "finalizing") && (
                                 <span className="px-2.5 py-1 rounded-md text-xs font-mono uppercase bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 flex items-center space-x-1.5">
                                   <Loader2 className="h-3 w-3 animate-spin text-amber-600 dark:text-amber-400" />
-                                  <span>{task.status}</span>
+                                  <span>{formatTaskStatusLabel(task.status)}</span>
                                 </span>
                               )}
                               {task.status === "paused" && (
@@ -2664,9 +2694,27 @@ export const App: React.FC = () => {
                             {task.status === "merging" && (
                               <div className="text-[11px] font-mono text-purple-700 dark:text-purple-300 bg-purple-500/10 p-2.5 rounded-lg border border-purple-500/30 flex items-center space-x-2">
                                 <Sparkles className="h-3.5 w-3.5 text-purple-600 dark:text-purple-400 shrink-0 animate-spin" />
-                                <span>{task.error_message || "Multiplexing separate video & audio streams using FFmpeg..."}</span>
+                                <span>{task.current_operation || task.error_message || "Multiplexing separate video & audio streams using FFmpeg..."}</span>
                               </div>
                             )}
+
+                            {/* Active stall / retry / waiting operation notice */}
+                            {(task.status === "stalled" ||
+                              task.status === "retry_scheduled" ||
+                              task.status === "connecting" ||
+                              task.status === "waiting_for_response" ||
+                              task.status === "verifying" ||
+                              task.status === "finalizing") &&
+                              task.current_operation && (
+                                <div className="text-[11px] font-mono text-amber-700 dark:text-amber-300 bg-amber-500/10 p-2 rounded-lg border border-amber-500/30 flex items-center justify-between gap-2">
+                                  <span className="truncate">{task.current_operation}</span>
+                                  {task.retry_count > 0 && (
+                                    <span className="shrink-0 opacity-80">
+                                      Retry #{task.retry_count}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
 
                             {/* Error message detail if failed */}
                             {task.status === "failed" && task.error_message && (

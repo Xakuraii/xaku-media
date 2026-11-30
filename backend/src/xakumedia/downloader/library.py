@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,7 +33,28 @@ logger = get_logger("downloader.library")
 MANIFEST_FILENAME = "xakumedia-library.json"
 MANIFEST_VERSION = 1
 
-_LOCK = threading.Lock()
+_REGISTRY_LOCK = threading.Lock()
+_DIR_LOCKS: dict[str, threading.Lock] = {}
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_MANIFEST_CACHE_MAX_DIRS = 2048
+_PENDING_LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
+_PENDING_RECORDS: dict[Path, list[tuple[MediaItem, str, str | None]]] = {}
+
+
+def _dir_key(directory: Path | str) -> str:
+    return str(manifest_path(directory).resolve())
+
+
+def _dir_lock(directory: Path | str) -> threading.Lock:
+    key = _dir_key(directory)
+    with _REGISTRY_LOCK:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DIR_LOCKS[key] = lock
+        return lock
 
 _GENERIC_URL_STEMS = {
     "video",
@@ -186,9 +208,22 @@ def manifest_path(directory: Path | str) -> Path:
 
 def load_manifest(directory: Path | str) -> dict[str, Any]:
     """Read a folder manifest, returning an empty structure when absent/corrupt."""
-    path = manifest_path(directory)
-    if not path.exists():
+    dir_path = Path(directory)
+    if _PENDING_RECORDS:
+        flush_manifest_writes(dir_path)
+    path = manifest_path(dir_path)
+    try:
+        st = path.stat()
+    except OSError:
         return {"version": MANIFEST_VERSION, "items": {}}
+
+    cache_key = str(path.resolve())
+    with _MANIFEST_CACHE_LOCK:
+        cached = _MANIFEST_CACHE.get(cache_key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            cached_data = cached[2]
+            return {**cached_data, "items": dict(cached_data["items"])}
+
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -197,6 +232,12 @@ def load_manifest(directory: Path | str) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
         return {"version": MANIFEST_VERSION, "items": {}}
     data.setdefault("version", MANIFEST_VERSION)
+    snapshot = {**data, "items": dict(data["items"])}
+    with _MANIFEST_CACHE_LOCK:
+        while len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+            oldest = next(iter(_MANIFEST_CACHE))
+            _MANIFEST_CACHE.pop(oldest, None)
+        _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
     return data
 
 
@@ -225,10 +266,27 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
     data["version"] = MANIFEST_VERSION
     data["updated_at"] = datetime.now(UTC).isoformat()
     data["counts"] = _summarize_counts(data.get("items") or {})
-    temp = path.with_suffix(path.suffix + ".tmp")
+    temp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     try:
         temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, path)
+        for attempt in range(5):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        try:
+            st = path.stat()
+            cache_key = str(path.resolve())
+            snapshot = {**data, "items": dict(data["items"])}
+            with _MANIFEST_CACHE_LOCK:
+                if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+                    _MANIFEST_CACHE.clear()
+                _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
+        except OSError:
+            pass
     except OSError as exc:
         logger.warning(f"Could not write library manifest {path}: {exc}")
         try:
@@ -258,7 +316,7 @@ def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]
 
 def _record(directory: Path, item: MediaItem, status: str, filename: str | None) -> str:
     identity = media_identity(item)
-    with _LOCK:
+    with _dir_lock(directory):
         data = load_manifest(directory)
         previous = data["items"].get(identity)
         entry = _entry(item, status, filename)
@@ -283,6 +341,102 @@ def record_download(item: MediaItem, file_path: Path | str) -> str:
     return identity
 
 
+def record_downloads_batch(
+    pairs: Iterable[tuple[MediaItem, Path | str]],
+) -> list[str]:
+    """Batch-record multiple completed downloads grouped by destination directory."""
+    by_directory: dict[Path, list[tuple[MediaItem, str]]] = {}
+    identities: list[str] = []
+    for item, file_path in pairs:
+        path = Path(file_path)
+        identities.append(media_identity(item))
+        by_directory.setdefault(path.parent, []).append((item, path.name))
+
+    if not by_directory:
+        return identities
+
+    from .._native import get_native_module
+
+    native = get_native_module()
+    if native is not None:
+        native_entries: list[tuple[str, str, str]] = []
+        for directory, entries in by_directory.items():
+            dir_str = str(directory)
+            for item, fname in entries:
+                identity = media_identity(item)
+                payload = _entry(item, "downloaded", fname)
+                native_entries.append(
+                    (dir_str, identity, json.dumps(payload, ensure_ascii=False))
+                )
+        try:
+            native.record_manifest_entries_batch(native_entries)
+            with _MANIFEST_CACHE_LOCK:
+                for directory in by_directory:
+                    _MANIFEST_CACHE.pop(str(manifest_path(directory).resolve()), None)
+            return identities
+        except Exception as exc:
+            logger.debug(f"Native batch manifest write fell back to Python: {exc}")
+
+    for directory, entries in by_directory.items():
+        try:
+            with _dir_lock(directory):
+                data = load_manifest(directory)
+                for item, fname in entries:
+                    identity = media_identity(item)
+                    previous = data["items"].get(identity)
+                    entry = _entry(item, "downloaded", fname)
+                    if isinstance(previous, dict) and previous.get("updated_at"):
+                        entry["first_seen_at"] = (
+                            previous.get("first_seen_at") or previous["updated_at"]
+                        )
+                    else:
+                        entry["first_seen_at"] = entry["updated_at"]
+                    data["items"][identity] = entry
+                _write_manifest(directory, data)
+        except Exception as exc:
+            logger.warning(f"Could not batch-record downloads in manifest: {exc}")
+    return identities
+
+
+def enqueue_record_download(item: MediaItem, file_path: Path | str) -> str:
+    """Queue a completed download for coalesced manifest flush."""
+    path = Path(file_path)
+    identity = media_identity(item)
+    with _PENDING_LOCK:
+        _PENDING_RECORDS.setdefault(path.parent, []).append(
+            (item, "downloaded", path.name)
+        )
+    return identity
+
+
+def flush_manifest_writes(directory: Path | str | None = None) -> int:
+    """Flush queued manifest updates immediately for one directory or all pending folders."""
+    with _FLUSH_LOCK:
+        with _PENDING_LOCK:
+            if not _PENDING_RECORDS:
+                return 0
+            if directory is not None:
+                target = Path(directory)
+                pending_items = _PENDING_RECORDS.pop(target, None)
+                if not pending_items:
+                    return 0
+                drained: dict[Path, list[tuple[MediaItem, str, str | None]]] = {
+                    target: pending_items
+                }
+            else:
+                drained = dict(_PENDING_RECORDS)
+                _PENDING_RECORDS.clear()
+
+        pairs: list[tuple[MediaItem, Path]] = []
+        for folder, entries in drained.items():
+            for item, status, fname in entries:
+                if status == "downloaded" and fname:
+                    pairs.append((item, folder / fname))
+        if pairs:
+            record_downloads_batch(pairs)
+        return len(pairs)
+
+
 def record_skipped(items: Iterable[MediaItem]) -> list[str]:
     """Record explicitly skipped items and return their identities."""
     from .layout import destination_directory
@@ -298,7 +452,7 @@ def record_skipped(items: Iterable[MediaItem]) -> list[str]:
 
     for directory, dir_items in by_directory.items():
         try:
-            with _LOCK:
+            with _dir_lock(directory):
                 data = load_manifest(directory)
                 for item in dir_items:
                     identity = media_identity(item)
@@ -335,7 +489,7 @@ def unskip_items(items: Iterable[MediaItem]) -> list[str]:
     unmatched: list[MediaItem] = []
     for directory, dir_items in by_directory.items():
         try:
-            with _LOCK:
+            with _dir_lock(directory):
                 data = load_manifest(directory)
                 changed = False
                 for item in dir_items:
@@ -360,7 +514,7 @@ def unskip_items(items: Iterable[MediaItem]) -> list[str]:
             if folder in checked_dirs or not unmatched:
                 continue
             try:
-                with _LOCK:
+                with _dir_lock(folder):
                     data = load_manifest(folder)
                     index = _ManifestIndex(data)
                     still_unmatched: list[MediaItem] = []
@@ -613,23 +767,77 @@ def _sibling_kind_indexes(
     return results
 
 
-def _discover_manifest_dirs(base_dir: Path | str | None = None) -> list[Path]:
-    """Walk ``base_dir`` and return every directory containing ``xakumedia-library.json``."""
+def _discover_manifest_dirs(
+    base_dir: Path | str | None = None,
+    max_depth: int = 5,
+) -> list[Path]:
+    """Walk ``base_dir`` (bounded depth via os.scandir) for ``xakumedia-library.json``."""
     root = Path(base_dir) if base_dir else default_config.download_dir
     if not root.is_dir():
         return []
+    from .._native import get_native_module
+
+    native = get_native_module()
+    if native is not None:
+        try:
+            return [Path(p) for p in native.discover_manifest_dirs(str(root), max_depth)]
+        except Exception as exc:
+            logger.debug(f"Native manifest discovery fell back to Python: {exc}")
     discovered: list[Path] = []
-    skip_dirs = {"node_modules", "__pycache__"}
-    try:
-        for cur, dirs, files in os.walk(root):
-            dirs[:] = sorted(
-                d for d in dirs if not d.startswith(".") and d not in skip_dirs
-            )
-            if MANIFEST_FILENAME in files:
-                discovered.append(Path(cur))
-    except OSError:
-        pass
-    return discovered
+    skip_dirs = {"node_modules", "__pycache__", ".git", ".venv", "venv"}
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        subdirs: list[Path] = []
+        has_manifest = False
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == MANIFEST_FILENAME and entry.is_file(follow_symlinks=False):
+                        has_manifest = True
+                    elif (
+                        depth < max_depth
+                        and not name.startswith(".")
+                        and name not in skip_dirs
+                        and entry.is_dir(follow_symlinks=False)
+                    ):
+                        subdirs.append(Path(entry.path))
+        except OSError:
+            continue
+        if has_manifest:
+            discovered.append(cur)
+        for sub in sorted(subdirs, key=lambda p: p.name.lower(), reverse=True):
+            stack.append((sub, depth + 1))
+    return sorted(discovered, key=lambda p: str(p).lower())
+
+
+class LibraryLookupContext:
+    """Per-scan manifest cache avoiding repeated os.walk/JSON scans across posts."""
+
+    def __init__(self, base_dir: Path | str | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir else None
+        self.index_cache: dict[Path, _ManifestIndex] = {}
+        self.folder_sigs: dict[Path, tuple[int, int] | None] = {}
+        self.sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]] = {}
+        self.root_dirs_cache: list[Path] | None = None
+
+    def get_index(self, directory: Path) -> _ManifestIndex:
+        path = manifest_path(directory)
+        try:
+            st = path.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+
+        cached = self.index_cache.get(directory)
+        if cached is not None and self.folder_sigs.get(directory) == sig:
+            return cached
+
+        idx = _ManifestIndex(load_manifest(directory))
+        self.index_cache[directory] = idx
+        self.folder_sigs[directory] = sig
+        return idx
 
 
 def _lookup_manifest_entry(
@@ -637,15 +845,19 @@ def _lookup_manifest_entry(
     index_cache: dict[Path, _ManifestIndex],
     sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]],
     root_dirs_cache: list[Path] | None,
+    context: LibraryLookupContext | None = None,
 ) -> tuple[dict[str, Any] | None, list[Path]]:
     """Find a matching manifest entry across primary, sibling, and any child folders."""
     from .layout import destination_directory
 
     directory = _resolve_existing_manifest_dir(destination_directory(item))
-    index = index_cache.get(directory)
-    if index is None:
-        index = _ManifestIndex(load_manifest(directory))
-        index_cache[directory] = index
+    if context is not None:
+        index = context.get_index(directory)
+    else:
+        index = index_cache.get(directory)
+        if index is None:
+            index = _ManifestIndex(load_manifest(directory))
+            index_cache[directory] = index
 
     matched_key = index.match_key(item, require_global=False)
     if matched_key:
@@ -658,12 +870,14 @@ def _lookup_manifest_entry(
             return sib_index.items.get(sib_key), root_dirs_cache
 
     if root_dirs_cache is None:
-        root_dirs_cache = _discover_manifest_dirs(default_config.download_dir)
+        root_dirs_cache = _discover_manifest_dirs(
+            context.base_dir if context is not None else default_config.download_dir
+        )
 
     for folder in root_dirs_cache:
         if folder in checked:
             continue
-        f_index = index_cache.get(folder)
+        f_index = context.get_index(folder) if context is not None else index_cache.get(folder)
         if f_index is None:
             f_index = _ManifestIndex(load_manifest(folder))
             index_cache[folder] = f_index
@@ -676,15 +890,16 @@ def _lookup_manifest_entry(
     return None, root_dirs_cache
 
 
-def annotate_items(items: Iterable[MediaItem]) -> None:
+def annotate_items(
+    items: Iterable[MediaItem],
+    context: LibraryLookupContext | None = None,
+) -> None:
     """Attach ``downloaded``/``skipped`` status from folder and moved child-folder manifests."""
-    index_cache: dict[Path, _ManifestIndex] = {}
-    sibling_cache: dict[tuple[Path, str], list[_ManifestIndex]] = {}
-    root_dirs_cache: list[Path] | None = None
+    ctx = context or LibraryLookupContext()
     for item in items:
         try:
-            matched_entry, root_dirs_cache = _lookup_manifest_entry(
-                item, index_cache, sibling_cache, root_dirs_cache
+            matched_entry, ctx.root_dirs_cache = _lookup_manifest_entry(
+                item, ctx.index_cache, ctx.sibling_cache, ctx.root_dirs_cache, context=ctx
             )
             if isinstance(matched_entry, dict):
                 status = matched_entry.get("status")
@@ -698,7 +913,7 @@ def remove_file(file_path: Path | str) -> bool:
     """Forget a file's manifest entry after its media file is deleted."""
     path = Path(file_path)
     removed = False
-    with _LOCK:
+    with _dir_lock(path.parent):
         data = load_manifest(path.parent)
         stale = [
             identity
@@ -722,7 +937,7 @@ def apply_renames(renamed: Iterable[tuple[Path, Path]]) -> None:
         by_directory.setdefault(old.parent, {})[old.name] = new.name
 
     for directory, names in by_directory.items():
-        with _LOCK:
+        with _dir_lock(directory):
             data = load_manifest(directory)
             changed = False
             for entry in data["items"].values():
@@ -749,7 +964,7 @@ def status_for(item: MediaItem) -> str | None:
 def unskip_entry_by_id(directory: Path | str, identity: str) -> bool:
     """Remove a single ``skipped`` entry from a folder manifest by identity."""
     folder = Path(directory)
-    with _LOCK:
+    with _dir_lock(folder):
         data = load_manifest(folder)
         entry = data["items"].get(identity)
         if isinstance(entry, dict) and entry.get("status") == "skipped":
@@ -781,13 +996,19 @@ def _infer_media_type(folder_name: str, suffix: str) -> str:
     return "image"
 
 
-def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[str, Any]:
+def _scan_kind_folder(
+    folder: Path,
+    platform_name: str,
+    user_name: str,
+    include_items: bool = True,
+) -> dict[str, Any]:
     """Read one media-kind leaf folder (disk files + xakumedia-library.json)."""
     manifest = load_manifest(folder)
     manifest_items = manifest.get("items") or {}
 
     by_filename: dict[str, dict[str, Any]] = {}
     skipped_entries: list[dict[str, Any]] = []
+    skipped_count = 0
 
     for identity, entry in manifest_items.items():
         if not isinstance(entry, dict):
@@ -795,67 +1016,92 @@ def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[
         status = entry.get("status")
         filename = entry.get("filename")
         if status == "skipped":
-            skipped_entries.append(
-                {
-                    "identity": entry.get("identity") or identity,
-                    "status": "skipped",
-                    "media_type": entry.get("media_type")
-                    or _infer_media_type(folder.name, ""),
-                    "filename": None,
-                    "file_path": None,
-                    "size_bytes": None,
-                    "extension": None,
-                    "title": entry.get("title") or entry.get("provider_media_id") or "Skipped item",
-                    "author": entry.get("author") or user_name,
-                    "platform": platform_name,
-                    "provider": entry.get("provider"),
-                    "provider_media_id": entry.get("provider_media_id"),
-                    "attachment_index": entry.get("attachment_index") or 0,
-                    "source_url": entry.get("source_url"),
-                    "original_url": entry.get("original_url"),
-                    "post_url": entry.get("post_url"),
-                    "updated_at": entry.get("updated_at") or entry.get("first_seen_at"),
-                }
-            )
+            skipped_count += 1
+            if include_items:
+                skipped_entries.append(
+                    {
+                        "identity": entry.get("identity") or identity,
+                        "status": "skipped",
+                        "media_type": entry.get("media_type")
+                        or _infer_media_type(folder.name, ""),
+                        "filename": None,
+                        "file_path": None,
+                        "size_bytes": None,
+                        "extension": None,
+                        "title": entry.get("title")
+                        or entry.get("provider_media_id")
+                        or "Skipped item",
+                        "author": entry.get("author") or user_name,
+                        "platform": platform_name,
+                        "provider": entry.get("provider"),
+                        "provider_media_id": entry.get("provider_media_id"),
+                        "attachment_index": entry.get("attachment_index") or 0,
+                        "source_url": entry.get("source_url"),
+                        "original_url": entry.get("original_url"),
+                        "post_url": entry.get("post_url"),
+                        "updated_at": entry.get("updated_at") or entry.get("first_seen_at"),
+                    }
+                )
         elif status == "downloaded" and isinstance(filename, str) and filename:
             by_filename[filename] = entry
 
     disk_entries: list[dict[str, Any]] = []
+    downloaded_count = 0
+    videos = 0
+    images = 0
     size_bytes = 0
     if folder.is_dir():
+        dir_entries: list[os.DirEntry[str]] = []
         try:
-            children = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+            with os.scandir(folder) as it:
+                for de in it:
+                    if de.is_file(follow_symlinks=False):
+                        dir_entries.append(de)
         except OSError:
-            children = []
-        for child in children:
-            if not child.is_file():
-                continue
-            name = child.name
+            dir_entries = []
+        if include_items:
+            dir_entries.sort(key=lambda d: d.name.lower())
+
+        for de in dir_entries:
+            name = de.name
             if name == MANIFEST_FILENAME or name.startswith(".xakumedia-"):
                 continue
-            suffix = child.suffix.lower()
+            dot = name.rfind(".")
+            suffix = name[dot:].lower() if dot != -1 else ""
             if suffix in (".part", ".tmp") or suffix not in _MEDIA_EXTS:
                 continue
+            entry = by_filename.get(name, {})
+            media_type = entry.get("media_type") or _infer_media_type(folder.name, suffix)
+            downloaded_count += 1
+            if media_type == "video":
+                videos += 1
+            elif media_type == "image":
+                images += 1
+            if not include_items:
+                continue
             try:
-                stat = child.stat()
+                stat = de.stat(follow_symlinks=False)
                 file_size = stat.st_size
-                mtime_iso = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                mtime_iso = (
+                    None
+                    if entry.get("updated_at")
+                    else datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                )
             except OSError:
                 file_size = 0
                 mtime_iso = None
             size_bytes += file_size
-            entry = by_filename.get(name, {})
+            stem = name[:dot] if dot > 0 else name
             disk_entries.append(
                 {
                     "identity": entry.get("identity") or f"file:{name}",
                     "status": "downloaded",
-                    "media_type": entry.get("media_type")
-                    or _infer_media_type(folder.name, suffix),
+                    "media_type": media_type,
                     "filename": name,
-                    "file_path": str(child),
+                    "file_path": de.path,
                     "size_bytes": file_size,
                     "extension": suffix.lstrip("."),
-                    "title": entry.get("title") or child.stem,
+                    "title": entry.get("title") or stem,
                     "author": entry.get("author") or user_name,
                     "platform": platform_name,
                     "provider": entry.get("provider"),
@@ -868,15 +1114,13 @@ def _scan_kind_folder(folder: Path, platform_name: str, user_name: str) -> dict[
                 }
             )
 
-    all_items = disk_entries + skipped_entries
-    videos = sum(1 for item in disk_entries if item["media_type"] == "video")
-    images = sum(1 for item in disk_entries if item["media_type"] == "image")
+    all_items = disk_entries + skipped_entries if include_items else []
     return {
         "name": folder.name,
         "media_type": _infer_media_type(folder.name, ""),
         "path": str(folder),
-        "downloaded_count": len(disk_entries),
-        "skipped_count": len(skipped_entries),
+        "downloaded_count": downloaded_count,
+        "skipped_count": skipped_count,
         "video_count": videos,
         "image_count": images,
         "size_bytes": size_bytes,
@@ -897,7 +1141,10 @@ def _classify_manifest_rel(
     return root_name or "Library", "Root", "Files"
 
 
-def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
+def scan_download_library(
+    base_dir: Path | str | None = None,
+    include_items: bool = True,
+) -> dict[str, Any]:
     """Scan ``download_dir`` by detecting all ``xakumedia-library.json`` files.
 
     Builds the real folder hierarchy (Platform -> User -> Videos/Images/Audio)
@@ -906,6 +1153,18 @@ def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
     recorded in each manifest. Unrelated folders without a manifest are ignored.
     """
     root = Path(base_dir) if base_dir else default_config.download_dir
+    if _PENDING_RECORDS:
+        flush_manifest_writes()
+    if root.exists() and root.is_dir():
+        from .._native import get_native_module
+
+        native = get_native_module()
+        if native is not None:
+            try:
+                raw_json = native.scan_download_library_json(str(root), include_items)
+                return json.loads(raw_json)
+            except Exception as exc:
+                logger.debug(f"Native library scan fell back to Python: {exc}")
     platforms: list[dict[str, Any]] = []
     total_users = 0
     total_downloaded = 0
@@ -915,19 +1174,12 @@ def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
     total_size = 0
 
     if root.exists() and root.is_dir():
-        try:
-            manifest_files = sorted(
-                root.rglob(MANIFEST_FILENAME),
-                key=lambda p: str(p).lower(),
-            )
-        except OSError:
-            manifest_files = []
+        manifest_dirs = _discover_manifest_dirs(root)
 
         # platform_name -> {"path": Path, "users": {user_name -> {"path": Path, "folders": [...]}}}
         tree: dict[str, dict[str, Any]] = {}
 
-        for mf in manifest_files:
-            folder = mf.parent
+        for folder in manifest_dirs:
             try:
                 rel_parts = folder.relative_to(root).parts
             except ValueError:
@@ -936,7 +1188,12 @@ def scan_download_library(base_dir: Path | str | None = None) -> dict[str, Any]:
                 continue
 
             platform_name, user_name, kind_label = _classify_manifest_rel(rel_parts, root.name)
-            folder_info = _scan_kind_folder(folder, platform_name, user_name)
+            folder_info = _scan_kind_folder(
+                folder,
+                platform_name,
+                user_name,
+                include_items=include_items,
+            )
             folder_info["name"] = kind_label
             if folder_info["downloaded_count"] == 0 and folder_info["skipped_count"] == 0:
                 continue
@@ -1045,10 +1302,13 @@ __all__ = [
     "MANIFEST_FILENAME",
     "annotate_items",
     "apply_renames",
+    "enqueue_record_download",
+    "flush_manifest_writes",
     "load_manifest",
     "manifest_path",
     "media_identity",
     "record_download",
+    "record_downloads_batch",
     "record_skipped",
     "remove_file",
     "scan_download_library",

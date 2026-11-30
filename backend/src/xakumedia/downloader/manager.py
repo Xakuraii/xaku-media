@@ -1,11 +1,16 @@
 """Background download queue and worker thread orchestration manager."""
 
+import os
+import random
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -19,6 +24,7 @@ from ..exceptions import (
     MediaUnavailableError,
     NetworkTimeoutError,
     PrivateMediaError,
+    RateLimitError,
 )
 from ..models.media import MediaFormatInfo, MediaItem, MediaType
 from ..models.post import ScanOptions
@@ -31,9 +37,18 @@ from ..utils.naming import (
     format_sequential_filename,
     get_next_sequence_number,
 )
+from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
-from .library import apply_renames, record_download
+from .library import apply_renames, enqueue_record_download, flush_manifest_writes, record_download
+from .rust_worker import (
+    NativeRustTransferClient,
+    RustTransferClient,
+    create_rust_transfer_client,
+)
 from .stream import download_stream
+
+_PYTHON_DOWNLOAD_STREAM = download_stream
+_ORIGINAL_RECORD_DOWNLOAD = record_download
 
 logger = get_logger("downloader.manager")
 
@@ -47,6 +62,15 @@ def _broadcast(name: str, payload: dict[str, Any]) -> None:
             pass
 
 
+def _host_of_url(url: str) -> str:
+    """Return normalized lowercase hostname for per-host concurrency scheduling."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        return host or "default"
+    except ValueError:
+        return "default"
+
+
 class DownloadManager:
     """Orchestrates background download execution, progress broadcasting, and queue state."""
 
@@ -55,23 +79,68 @@ class DownloadManager:
         max_concurrent: int | None = None,
         repository: Any = None,
         throttler: Any = None,
+        max_per_host: int | None = None,
+        max_queue_size: int | None = None,
+        stall_threshold_seconds: float | None = None,
+        use_rust_worker: bool | None = None,
     ) -> None:
         self.max_concurrent = max(
-            1, min(10, max_concurrent or default_config.max_concurrent_downloads)
+            1, min(16, max_concurrent or default_config.max_concurrent_downloads)
+        )
+        self.max_per_host = max(
+            1, min(16, max_per_host or default_config.max_downloads_per_host)
+        )
+        self.max_queue_size = max(
+            1, int(max_queue_size or default_config.max_download_queue_size)
+        )
+        self.stall_threshold_seconds = max(
+            0.5,
+            float(
+                stall_threshold_seconds
+                if stall_threshold_seconds is not None
+                else default_config.stall_threshold_seconds
+            ),
         )
         self.repository = repository or default_repository
         from .throttler import default_throttler
 
         self.throttler = throttler or default_throttler
-        self._executor = ThreadPoolExecutor(max_workers=30, thread_name_prefix="xaku-worker")
+        self._executor = ThreadPoolExecutor(max_workers=24, thread_name_prefix="xaku-worker")
         self._lock = threading.Lock()
         self._sequence_lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._pause_events: dict[str, threading.Event] = {}
         self._active_tasks: dict[str, DownloadTask] = {}
-        self._pending_queue: list[tuple[DownloadTask, str]] = []
+        self._active_by_host: dict[str, int] = {}
+        # Tracks monotonic timestamps for stall detection: (last_byte_mono, last_bytes)
+        self._active_transfer_mono: dict[str, tuple[float, int]] = {}
+        self._pending_queue: deque[tuple[DownloadTask, str]] = deque()
+        self._task_priority: dict[str, int] = {}
+        self._task_hosts: dict[str, str] = {}
+        self._shutting_down = False
         self._stream_http_client: httpx.Client | None = None
         self._stream_client_lock = threading.Lock()
+        self._dns_cache = DnsCache(ttl_seconds=30.0)
+        env_rust = os.environ.get("XAKUMEDIA_USE_RUST_WORKER")
+        self._use_rust_worker = bool(
+            use_rust_worker
+            if use_rust_worker is not None
+            else (
+                False
+                if env_rust == "0"
+                else (env_rust == "1" or default_config.use_rust_worker)
+            )
+        )
+        self._rust_client: NativeRustTransferClient | RustTransferClient | None = (
+            create_rust_transfer_client(
+                max_concurrent=max(self.max_concurrent, 16),
+                max_per_host=max(self.max_per_host, 8),
+            )
+            if self._use_rust_worker
+            else None
+        )
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
     def _stream_client(self) -> httpx.Client:
         """Return the pooled HTTP client shared by every stream download.
@@ -105,32 +174,92 @@ class DownloadManager:
         return self.throttler.get_speed_limit()
 
     def set_concurrency(self, concurrency: int) -> int:
-        """Update maximum concurrent active download workers (clamped between 1 and 10)."""
-        clamped = max(1, min(10, concurrency))
+        """Update maximum concurrent active download workers (clamped between 1 and 16)."""
+        clamped = max(1, min(16, concurrency))
         self.max_concurrent = clamped
+        if self._rust_client is not None:
+            self._rust_client.configure(max_concurrent=max(clamped, 16))
         self._schedule_next()
         logger.info(f"Concurrency set to {self.max_concurrent}")
         return self.max_concurrent
 
-    def _enqueue(self, task: DownloadTask, url: str) -> None:
-        """Add a task to the pending FIFO queue and schedule available workers."""
-        with self._lock:
+    def set_per_host_concurrency(self, per_host: int) -> int:
+        """Update maximum concurrent active downloads per host (clamped between 1 and 16)."""
+        clamped = max(1, min(16, per_host))
+        self.max_per_host = clamped
+        if self._rust_client is not None:
+            self._rust_client.configure(max_per_host=max(clamped, 8))
+        self._schedule_next()
+        logger.info(f"Per-host concurrency set to {self.max_per_host}")
+        return self.max_per_host
+
+    def _ensure_queue_capacity_locked(self, incoming_count: int) -> None:
+        """Enforce bounded queue backpressure so runaway batches cannot exhaust memory."""
+        if self._shutting_down:
+            raise DownloadError("Download manager is shutting down; cannot queue new tasks.")
+        current = len(self._active_tasks) + len(self._pending_queue)
+        if current + incoming_count > self.max_queue_size:
+            raise DownloadError(
+                f"Download queue capacity exceeded ({current} active/queued, "
+                f"limit {self.max_queue_size}). Wait for current downloads to finish."
+            )
+
+    def _enqueue_locked(self, task: DownloadTask, url: str, priority: int = 0) -> None:
+        """Insert a task into the pending queue respecting priority and FIFO order."""
+        host = _host_of_url(url)
+        self._task_priority[task.id] = priority
+        self._task_hosts[task.id] = host
+        if priority > 0:
+            # Place ahead of lower-priority tasks while keeping FIFO within same priority
+            insert_at = 0
+            for idx, (queued_task, _) in enumerate(self._pending_queue):
+                if self._task_priority.get(queued_task.id, 0) < priority:
+                    break
+                insert_at = idx + 1
+            self._pending_queue.insert(insert_at, (task, url))
+        else:
             self._pending_queue.append((task, url))
+
+    def _enqueue(self, task: DownloadTask, url: str, priority: int = 0) -> None:
+        """Add a task to the pending queue and schedule available workers."""
+        with self._lock:
+            self._ensure_queue_capacity_locked(1)
+            self._enqueue_locked(task, url, priority=priority)
         self._schedule_next()
 
     def _schedule_next(self) -> None:
-        """Launch waiting tasks from the pending queue if worker capacity is available."""
+        """Launch waiting tasks respecting global and per-host concurrency limits."""
+        if self._shutting_down:
+            return
         # Build the shared client on the scheduling thread so the first worker
         # does not stall on TLS setup, which would delay pause/cancel response.
         self._stream_client()
         with self._lock:
             while len(self._active_tasks) < self.max_concurrent and self._pending_queue:
-                task, url = self._pending_queue.pop(0)
+                picked_idx: int | None = None
+                picked_host = "default"
+                for idx, (candidate_task, candidate_url) in enumerate(self._pending_queue):
+                    host = self._task_hosts.get(candidate_task.id) or _host_of_url(candidate_url)
+                    if self._active_by_host.get(host, 0) < self.max_per_host:
+                        picked_idx = idx
+                        picked_host = host
+                        break
+                if picked_idx is None:
+                    # Every queued task belongs to a host currently at its per-host cap.
+                    break
+                if picked_idx == 0:
+                    task, url = self._pending_queue.popleft()
+                else:
+                    task, url = self._pending_queue[picked_idx]
+                    del self._pending_queue[picked_idx]
+                self._task_priority.pop(task.id, None)
+                self._task_hosts[task.id] = picked_host
                 cancel_event = threading.Event()
                 pause_event = threading.Event()
                 self._cancel_events[task.id] = cancel_event
                 self._pause_events[task.id] = pause_event
                 self._active_tasks[task.id] = task
+                self._active_by_host[picked_host] = self._active_by_host.get(picked_host, 0) + 1
                 self._executor.submit(
                     self._run_task, task, url, cancel_event, pause_event
                 )
@@ -203,8 +332,12 @@ class DownloadManager:
         media_item: MediaItem,
         selected_format: MediaFormatInfo | None = None,
         destination_path: Path | str | None = None,
+        priority: int = 1,
     ) -> DownloadTask:
         """Enqueue and launch a background download task."""
+        with self._lock:
+            self._ensure_queue_capacity_locked(1)
+
         # 1. Resolve source stream URL
         url = (
             selected_format.url
@@ -252,7 +385,7 @@ class DownloadManager:
         self.repository.save_download_task(task)
 
         # Enqueue task and attempt scheduling
-        self._enqueue(task, url)
+        self._enqueue(task, url, priority=priority)
         logger.info(f"Queued download task {task.id} for {dest.name}")
         return task
 
@@ -267,8 +400,12 @@ class DownloadManager:
         self,
         items: list[dict[str, Any] | tuple[Any, ...]],
         target_dir: Path | str | None = None,
+        priority: int = 0,
     ) -> list[DownloadTask]:
         """Enqueue multiple download tasks with sequential naming and slot scheduling."""
+        with self._lock:
+            self._ensure_queue_capacity_locked(len(items))
+
         parsed_entries: list[
             tuple[MediaItem, MediaFormatInfo | None, Path | str | None, int]
         ] = []
@@ -403,7 +540,9 @@ class DownloadManager:
                 self.repository.save_download_task(task)
 
         with self._lock:
-            self._pending_queue.extend(pending_items)
+            self._ensure_queue_capacity_locked(len(pending_items))
+            for task, url in pending_items:
+                self._enqueue_locked(task, url, priority=priority)
 
         self._schedule_next()
         logger.info(f"Queued batch of {len(created_tasks)} tasks.")
@@ -420,7 +559,9 @@ class DownloadManager:
 
             for i, (task, _) in enumerate(self._pending_queue):
                 if task.id == task_id:
-                    self._pending_queue.pop(i)
+                    del self._pending_queue[i]
+                    self._task_priority.pop(task_id, None)
+                    self._task_hosts.pop(task_id, None)
                     task.status = TaskStatus.CANCELLED
                     self.repository.save_download_task(task)
                     _broadcast("cancelled", {"task_id": task_id})
@@ -446,7 +587,9 @@ class DownloadManager:
 
             for i, (task, _) in enumerate(self._pending_queue):
                 if task.id == task_id:
-                    self._pending_queue.pop(i)
+                    del self._pending_queue[i]
+                    self._task_priority.pop(task_id, None)
+                    self._task_hosts.pop(task_id, None)
                     task.status = TaskStatus.PAUSED
                     self.repository.save_download_task(task)
                     _broadcast(
@@ -488,7 +631,7 @@ class DownloadManager:
             if (task.selected_format and task.selected_format.url)
             else task.media_item.original_url
         )
-        self._enqueue(task, url)
+        self._enqueue(task, url, priority=1)
         _broadcast(
             "resumed",
             {"task_id": task_id, "task": task.model_dump(mode="json")},
@@ -505,6 +648,8 @@ class DownloadManager:
                 count += 1
 
             for task, _ in self._pending_queue:
+                self._task_priority.pop(task.id, None)
+                self._task_hosts.pop(task.id, None)
                 task.status = TaskStatus.PAUSED
                 self.repository.save_download_task(task)
                 _broadcast(
@@ -538,6 +683,8 @@ class DownloadManager:
                 count += 1
 
             for task, _ in self._pending_queue:
+                self._task_priority.pop(task.id, None)
+                self._task_hosts.pop(task.id, None)
                 task.status = TaskStatus.CANCELLED
                 self.repository.save_download_task(task)
                 _broadcast("cancelled", {"task_id": task.id})
@@ -558,13 +705,72 @@ class DownloadManager:
         with self._lock:
             active_count = len(self._active_tasks)
             pending_count = len(self._pending_queue)
+            active_by_host = dict(self._active_by_host)
 
         return {
             "max_concurrent": self.max_concurrent,
+            "max_per_host": self.max_per_host,
+            "max_queue_size": self.max_queue_size,
             "active_count": active_count,
             "pending_count": pending_count,
+            "active_by_host": active_by_host,
             "counts": self.repository.get_queue_counts(),
         }
+
+    def shutdown(self, wait: bool = True, timeout: float | None = None) -> None:
+        """Gracefully pause in-flight downloads, release pool workers, and close HTTP pool."""
+        self._watchdog_stop.set()
+        with self._lock:
+            self._shutting_down = True
+            for event in self._pause_events.values():
+                event.set()
+            # Keep pending tasks persisted as queued in SQLite so TaskRecoveryService
+            # can audit and resume them cleanly on the next launch.
+            self._pending_queue.clear()
+            self._task_priority.clear()
+            self._task_hosts.clear()
+            self._active_transfer_mono.clear()
+
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=1.0)
+
+        if wait and timeout is not None:
+            deadline = time.monotonic() + max(0.0, timeout)
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if not self._active_tasks:
+                        break
+                time.sleep(0.02)
+            self._executor.shutdown(wait=False)
+        else:
+            self._executor.shutdown(wait=wait)
+
+        with self._stream_client_lock:
+            if self._stream_http_client is not None:
+                try:
+                    self._stream_http_client.close()
+                except Exception:
+                    pass
+                self._stream_http_client = None
+
+        if self._rust_client is not None:
+            self._rust_client.shutdown()
+            self._rust_client = None
+        flush_manifest_writes()
+
+    def _transfer_stream(self, **kwargs: Any) -> Path:
+        """Route direct HTTP transfer to Rust worker when enabled, falling back to Python."""
+        if (
+            self._rust_client is not None
+            and self._rust_client.is_available()
+            and download_stream is _PYTHON_DOWNLOAD_STREAM
+            and self.throttler.get_speed_limit() <= 0
+        ):
+            rust_kwargs = dict(kwargs)
+            rust_kwargs.pop("throttler", None)
+            rust_kwargs.pop("client", None)
+            return self._rust_client.download_stream(**rust_kwargs)
+        return download_stream(**kwargs)
 
     def get_tasks(
         self, status: TaskStatus | None = None, limit: int = 50
@@ -945,6 +1151,76 @@ class DownloadManager:
             logger.warning(f"Image format preference skipped: {exc}")
             return final_path
 
+    def _ensure_watchdog_started(self) -> None:
+        """Start the lightweight stall watchdog thread lazily when active transfers exist."""
+        with self._lock:
+            if self._shutting_down:
+                return
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            self._watchdog_stop.clear()
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                name="xaku-stall-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def _watchdog_loop(self) -> None:
+        """Periodically flag truly stalled transfers without misclassifying slow active ones."""
+        interval = min(1.0, max(0.1, self.stall_threshold_seconds / 2.0))
+        while not self._watchdog_stop.wait(interval):
+            now = time.monotonic()
+            stalled_snapshots: list[tuple[DownloadTask, str]] = []
+            with self._lock:
+                if self._shutting_down or not self._active_tasks:
+                    if not self._active_tasks:
+                        return
+                    continue
+                for tid, task in self._active_tasks.items():
+                    if task.status not in (
+                        TaskStatus.CONNECTING,
+                        TaskStatus.WAITING_FOR_RESPONSE,
+                        TaskStatus.DOWNLOADING,
+                    ):
+                        continue
+                    activity = self._active_transfer_mono.get(tid)
+                    if activity is None:
+                        continue
+                    last_activity_mono, _ = activity
+                    if (now - last_activity_mono) >= self.stall_threshold_seconds:
+                        msg = (
+                            "Waiting for server response..."
+                            if task.status == TaskStatus.WAITING_FOR_RESPONSE
+                            and task.bytes_downloaded == 0
+                            else "Download stalled; checking connection."
+                        )
+                        if task.status != TaskStatus.STALLED:
+                            task.status = TaskStatus.STALLED
+                            task.state_entered_at = datetime.now(UTC)
+                        task.current_operation = msg
+                        stalled_snapshots.append((task, msg))
+
+            for task, msg in stalled_snapshots:
+                _broadcast(
+                    "progress",
+                    ProgressUpdate(
+                        task_id=task.id,
+                        status=task.status,
+                        bytes_downloaded=task.bytes_downloaded,
+                        total_bytes=task.total_bytes,
+                        progress_percent=task.progress_percent,
+                        speed_bytes_sec=0.0,
+                        avg_speed_bytes_sec=task.avg_speed_bytes_sec,
+                        retry_count=task.retry_count,
+                        detail_message=msg,
+                        current_operation=msg,
+                        host=task.host,
+                        last_byte_at=task.last_byte_at,
+                        state_entered_at=task.state_entered_at,
+                    ).model_dump(mode="json"),
+                )
+
     def _run_task(
         self,
         task: DownloadTask,
@@ -953,8 +1229,14 @@ class DownloadManager:
         pause_event: threading.Event,
     ) -> None:
         """Worker thread executing the stream download and optional FFmpeg stream merge."""
+        task.host = task.host or _host_of_url(url)
         task.status = TaskStatus.DOWNLOADING
-        self.repository.save_download_task(task)
+        task.current_operation = f"Starting transfer ({task.host})..."
+        task.state_entered_at = datetime.now(UTC)
+        with self._lock:
+            self._active_transfer_mono[task.id] = (time.monotonic(), task.bytes_downloaded)
+        self._ensure_watchdog_started()
+        self.repository.update_download_progress(task)
 
         # Broadcast download started
         _broadcast("started", {"task": task.model_dump(mode="json")})
@@ -963,17 +1245,51 @@ class DownloadManager:
 
         def progress_callback(update: ProgressUpdate) -> None:
             nonlocal last_db_persist
+            now = time.monotonic()
+            prev_bytes = task.bytes_downloaded
             task.bytes_downloaded = update.bytes_downloaded
             task.total_bytes = update.total_bytes
             task.progress_percent = update.progress_percent
             task.speed_bytes_sec = update.speed_bytes_sec
+            if update.avg_speed_bytes_sec > 0:
+                task.avg_speed_bytes_sec = update.avg_speed_bytes_sec
+            if update.host:
+                task.host = update.host
+            if update.last_byte_at is not None:
+                task.last_byte_at = update.last_byte_at
+            if update.current_operation:
+                task.current_operation = update.current_operation
+            task.retry_count = max(task.retry_count, update.retry_count)
 
-            # Broadcast live progress notification
-            _broadcast("progress", update.model_dump(mode="json"))
+            # Defer COMPLETED until _run_task finishes output conversion & DB save
+            effective_status = (
+                TaskStatus.FINALIZING
+                if update.status == TaskStatus.COMPLETED
+                else update.status
+            )
+            if effective_status != task.status:
+                task.status = effective_status
+                task.state_entered_at = datetime.now(UTC)
 
-            now = time.monotonic()
+            # Update stall tracker when bytes advance or explicit transfer transitions occur
+            with self._lock:
+                if (
+                    update.bytes_downloaded > prev_bytes
+                    or effective_status in (TaskStatus.CONNECTING, TaskStatus.DOWNLOADING)
+                ):
+                    self._active_transfer_mono[task.id] = (now, update.bytes_downloaded)
+
+            payload_update = update.model_copy(
+                update={
+                    "status": effective_status,
+                    "retry_count": task.retry_count,
+                    "host": task.host,
+                }
+            )
+            _broadcast("progress", payload_update.model_dump(mode="json"))
+
             if now - last_db_persist >= 1.0:
-                self.repository.save_download_task(task)
+                self.repository.update_download_progress(task)
                 last_db_persist = now
 
         # Pick a complete download plan: a muxed stream when possible, or a
@@ -1059,7 +1375,7 @@ class DownloadManager:
                             )
                         )
 
-                    download_stream(
+                    self._transfer_stream(
                         url=url,
                         destination_path=video_part,
                         task_id=task.id,
@@ -1069,6 +1385,8 @@ class DownloadManager:
                         headers=selected.http_headers if selected else None,
                         throttler=self.throttler,
                         client=self._stream_client(),
+                        dns_cache=self._dns_cache,
+                        preserve_partial_on_error=True,
                     )
                     try:
                         video_bytes = video_part.stat().st_size
@@ -1097,7 +1415,7 @@ class DownloadManager:
                             )
                         )
 
-                    download_stream(
+                    self._transfer_stream(
                         url=audio_format.url,
                         destination_path=audio_part,
                         task_id=task.id,
@@ -1107,12 +1425,14 @@ class DownloadManager:
                         headers=audio_format.http_headers or None,
                         throttler=self.throttler,
                         client=self._stream_client(),
+                        dns_cache=self._dns_cache,
+                        preserve_partial_on_error=True,
                     )
 
                     # 3. Transition to MERGING state
                     task.status = TaskStatus.MERGING
                     task.progress_percent = 97.0
-                    self.repository.save_download_task(task)
+                    self.repository.update_download_progress(task)
                     _broadcast(
                         "progress",
                         ProgressUpdate(
@@ -1167,7 +1487,7 @@ class DownloadManager:
                 ):
                     download_target = dest.with_suffix(f".{source_container}")
 
-                final = download_stream(
+                final = self._transfer_stream(
                     url=url,
                     destination_path=download_target,
                     task_id=task.id,
@@ -1177,6 +1497,8 @@ class DownloadManager:
                     headers=selected.http_headers if selected else None,
                     throttler=self.throttler,
                     client=self._stream_client(),
+                    dns_cache=self._dns_cache,
+                    preserve_partial_on_error=True,
                 )
 
                 if download_target != dest:
@@ -1196,51 +1518,139 @@ class DownloadManager:
                     PrivateMediaError,
                     MediaUnavailableError,
                     NetworkTimeoutError,
+                    RateLimitError,
                     httpx.TransportError,
                 ) as exc:
                     if attempt >= attempts:
                         raise
-                    # Signed CDN URLs expire while a task waits in the queue, or a
-                    # transient HTTP 400/5xx/corrupt chunk fails the transfer. Clean up
-                    # stale parts and ask the owning provider for fresh URLs.
+
+                    details = getattr(exc, "details", {}) or {}
+                    status_code = details.get("status_code")
+                    retry_after = getattr(exc, "retry_after_seconds", None)
+                    if retry_after is None:
+                        retry_after = details.get("retry_after_seconds")
+
+                    is_rate_limit = isinstance(exc, RateLimitError) or status_code == 429
+                    is_transient_http = isinstance(status_code, int) and 500 <= status_code < 600
+                    is_transient_net = isinstance(
+                        exc, (NetworkTimeoutError, httpx.TransportError)
+                    ) or bool(details.get("transient"))
+
+                    base_delay = min(30.0, 0.5 * (2 ** (attempt - 1)))
+                    jittered_delay = base_delay * random.uniform(0.75, 1.25)
+                    if retry_after is not None:
+                        delay = max(0.05, min(60.0, float(retry_after)))
+                    else:
+                        delay = jittered_delay
+
+                    task.retry_count = attempt
+                    task.status = TaskStatus.RETRY_SCHEDULED
+                    task.last_error = str(exc)
+                    task.state_entered_at = datetime.now(UTC)
+
+                    if is_rate_limit:
+                        retry_msg = (
+                            f"Rate limited; retrying in {max(1, int(round(delay)))} seconds."
+                        )
+                    elif is_transient_http:
+                        retry_msg = (
+                            f"Server temporarily unavailable; retrying in {delay:.1f}s."
+                        )
+                    elif is_transient_net:
+                        retry_msg = (
+                            f"Connection interrupted; attempting to resume "
+                            f"(retry {attempt}/{attempts - 1})."
+                        )
+                    else:
+                        retry_msg = f"Retrying download (attempt {attempt}/{attempts - 1})..."
+
+                    task.current_operation = retry_msg
                     logger.warning(
                         f"Task {task.id}: attempt {attempt}/{attempts} failed "
-                        f"({exc}); refreshing media URLs from the source provider."
+                        f"({exc}); {retry_msg}"
                     )
-                    cleanup_parts()
-                    if (
-                        isinstance(exc, DownloadError)
-                        and not isinstance(exc, NetworkTimeoutError)
-                        and dest
-                    ):
-                        try:
-                            dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    refreshed_item = self._refresh_media_item(media_item)
-                    if refreshed_item is not None:
-                        fresh_selected = self._match_format(refreshed_item, selected)
-                        fresh_audio = (
-                            self._match_format(refreshed_item, audio_format)
-                            if audio_format
-                            else None
+
+                    # Refresh URLs on auth/expired-link errors, not 429/5xx/TCP drops
+                    should_refresh_urls = (
+                        isinstance(exc, (PrivateMediaError, MediaUnavailableError))
+                        or status_code in (400, 401, 403, 404, 410)
+                        or (
+                            isinstance(exc, DownloadError)
+                            and not is_rate_limit
+                            and not is_transient_http
+                            and not is_transient_net
                         )
-                        media_item = refreshed_item
-                        task.media_item = media_item
-                        selected = fresh_selected
-                        audio_format = fresh_audio
-                        selected, audio_format, url = self._plan_streams(
-                            media_item, selected
-                        )
-                        task.selected_format = selected
-                        dest = self._align_destination(
-                            task, dest, selected, container=desired_container
-                        )
-                        source_container = (
-                            (selected.container if selected else "") or ""
-                        ).lower().lstrip(".")
-                        self.repository.save_download_task(task)
-                    time.sleep(min(0.5 * attempt, 2.0))
+                    )
+                    preserve_single_part = (
+                        audio_format is None
+                        and not should_refresh_urls
+                        and (is_transient_net or is_rate_limit or is_transient_http)
+                    )
+
+                    if not preserve_single_part:
+                        cleanup_parts()
+                        if dest and not isinstance(exc, NetworkTimeoutError):
+                            try:
+                                dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+                    if should_refresh_urls:
+                        refreshed_item = self._refresh_media_item(media_item)
+                        if refreshed_item is not None:
+                            fresh_selected = self._match_format(refreshed_item, selected)
+                            fresh_audio = (
+                                self._match_format(refreshed_item, audio_format)
+                                if audio_format
+                                else None
+                            )
+                            media_item = refreshed_item
+                            task.media_item = media_item
+                            selected = fresh_selected
+                            audio_format = fresh_audio
+                            selected, audio_format, url = self._plan_streams(
+                                media_item, selected
+                            )
+                            task.selected_format = selected
+                            dest = self._align_destination(
+                                task, dest, selected, container=desired_container
+                            )
+                            source_container = (
+                                (selected.container if selected else "") or ""
+                            ).lower().lstrip(".")
+
+                    self.repository.update_download_progress(task)
+                    _broadcast(
+                        "progress",
+                        ProgressUpdate(
+                            task_id=task.id,
+                            status=TaskStatus.RETRY_SCHEDULED,
+                            bytes_downloaded=task.bytes_downloaded,
+                            total_bytes=task.total_bytes,
+                            progress_percent=task.progress_percent,
+                            speed_bytes_sec=0.0,
+                            avg_speed_bytes_sec=task.avg_speed_bytes_sec,
+                            retry_count=task.retry_count,
+                            detail_message=retry_msg,
+                            current_operation=retry_msg,
+                            last_error=task.last_error,
+                            host=task.host,
+                            last_byte_at=task.last_byte_at,
+                            state_entered_at=task.state_entered_at,
+                        ).model_dump(mode="json"),
+                    )
+
+                    # Interruptible backoff sleep so cancel/pause respond immediately
+                    deadline = time.monotonic() + delay
+                    while True:
+                        if cancel_event.is_set():
+                            raise DownloadCancelledError("Download cancelled by user")
+                        if pause_event.is_set():
+                            raise DownloadPausedError("Download paused by user")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        cancel_event.wait(min(0.2, remaining))
 
             if final_path is None:
                 raise DownloadError(
@@ -1253,7 +1663,14 @@ class DownloadManager:
 
             task.mark_completed(final_path)
             self.repository.save_download_task(task)
-            record_download(media_item, final_path)
+            if record_download is not _ORIGINAL_RECORD_DOWNLOAD:
+                record_download(media_item, final_path)
+            else:
+                enqueue_record_download(media_item, final_path)
+                with self._lock:
+                    should_flush = not self._pending_queue and len(self._active_tasks) <= 1
+                if should_flush:
+                    flush_manifest_writes()
             logger.info(f"Task {task.id} completed successfully: {final_path}")
             _broadcast("completed", {"task": task.model_dump(mode="json")})
 
@@ -1288,6 +1705,17 @@ class DownloadManager:
                 self._cancel_events.pop(task.id, None)
                 self._pause_events.pop(task.id, None)
                 self._active_tasks.pop(task.id, None)
+                self._active_transfer_mono.pop(task.id, None)
+                host = self._task_hosts.pop(task.id, None)
+                if host:
+                    remaining = self._active_by_host.get(host, 0) - 1
+                    if remaining <= 0:
+                        self._active_by_host.pop(host, None)
+                    else:
+                        self._active_by_host[host] = remaining
+                drained_idle = not self._active_tasks and not self._pending_queue
+            if drained_idle:
+                flush_manifest_writes()
             self._schedule_next()
 
 

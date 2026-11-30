@@ -235,8 +235,13 @@ def author_hint(url: str) -> str | None:
 class _EntryHydrator:
     """Reuse one yt-dlp instance per worker thread while hydrating entries."""
 
-    def __init__(self, opts: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        opts: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._opts = opts
+        self._cancel_event = cancel_event
         self._local = threading.local()
         self._instances: list[yt_dlp.YoutubeDL] = []
         self._lock = threading.Lock()
@@ -263,11 +268,15 @@ class _EntryHydrator:
         return entry_str
 
     def hydrate(self, entry: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        if self._cancel_event and self._cancel_event.is_set():
+            return None, "cancelled"
         entry_url = self._normalize_entry_url(entry)
         if not entry_url:
             return None, "entry has no URL"
         last_error = ""
         for attempt in range(3):
+            if self._cancel_event and self._cancel_event.is_set():
+                return None, "cancelled"
             try:
                 info = self._ydl().extract_info(entry_url, download=False)
             except (DownloadError, ExtractorError) as exc:
@@ -284,7 +293,12 @@ class _EntryHydrator:
                     info = nested[0]
                 return info, ""
             if attempt < 2 and _is_transient_ytdlp_error(last_error):
-                time.sleep(0.5 if attempt == 0 else 1.5)
+                delay = 0.5 if attempt == 0 else 1.5
+                if self._cancel_event:
+                    if self._cancel_event.wait(delay):
+                        return None, "cancelled"
+                else:
+                    time.sleep(delay)
                 continue
             break
         return None, last_error
@@ -435,6 +449,7 @@ class YtDlpProvider(BaseProvider):
 
         workers = min(HYDRATE_WORKERS, max(2, len(entries)))
         hydrator = self._build_hydrator(hydrate_opts)
+        hydrator._cancel_event = cancel_event
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="xaku-hydrate")
         pending: dict[Any, dict[str, Any]] = {}
         iterator = iter(entries)
@@ -1047,28 +1062,49 @@ class YtDlpProvider(BaseProvider):
         tab_urls = collection_urls(safe_url)
 
         try:
-            for tab_index, enum_url in enumerate(tab_urls):
+            def _fetch_tab(enum_url: str) -> tuple[dict[str, Any] | None, Exception | None]:
                 if cancel_event.is_set():
-                    return
+                    return None, None
                 try:
-                    info = self._enumerate_tab(enum_opts, enum_url)
+                    tab_info = self._enumerate_tab(enum_opts, enum_url)
+                    return tab_info, None
                 except (DownloadError, ExtractorError) as exc:
                     if is_tiktok(enum_url):
                         try:
                             with yt_dlp.YoutubeDL(enum_opts) as waf_ydl:
                                 strip_stale_waf_cookies(waf_ydl, enum_url)
-                                info = self._resolve_tiktok_profile_via_waf(waf_ydl, enum_url)
+                                tab_info = self._resolve_tiktok_profile_via_waf(
+                                    waf_ydl, enum_url
+                                )
+                            return tab_info, (None if tab_info else exc)
                         except ExtractionError:
                             raise
                         except (DownloadError, ExtractorError):
-                            info = None
-                    else:
-                        info = None
-                    if not info:
-                        failed_tabs.append(str(exc))
-                        if first_error is None:
-                            first_error = exc
-                        continue
+                            return None, exc
+                    return None, exc
+
+            if len(tab_urls) > 1 and not is_tiktok(safe_url):
+                with ThreadPoolExecutor(
+                    max_workers=min(3, len(tab_urls)),
+                    thread_name_prefix="xaku-tabs",
+                ) as tab_pool:
+                    tab_results = list(tab_pool.map(_fetch_tab, tab_urls))
+            else:
+                tab_results = []
+                for enum_url in tab_urls:
+                    if cancel_event.is_set():
+                        return
+                    tab_results.append(_fetch_tab(enum_url))
+
+            for tab_index, (info, tab_exc) in enumerate(tab_results):
+                if cancel_event.is_set():
+                    return
+                enum_url = tab_urls[tab_index]
+                if tab_exc is not None:
+                    failed_tabs.append(str(tab_exc))
+                    if first_error is None:
+                        first_error = tab_exc
+                    continue
                 if not info:
                     failed_tabs.append(f"No metadata returned for {enum_url}")
                     continue
