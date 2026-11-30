@@ -56,6 +56,7 @@ export function BulkScanView({
     cancel,
     removeJob,
     refreshStats,
+    markItemsStatus,
   } = useScanJobs();
 
   const [fallbackWorkspace, setFallbackWorkspace] = useState<PersistentScanWorkspaceState>(
@@ -220,8 +221,7 @@ export function BulkScanView({
   const [downloading, setDownloading] = useState<boolean>(false);
   const [showOptions, setShowOptions] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
-  const [downloaded, setDownloaded] = useState<Set<string>>(new Set());
-  const [skipped, setSkipped] = useState<Set<string>>(new Set());
+  const [completedTaskKeys, setCompletedTaskKeys] = useState<Set<string>>(new Set());
   const [skipping, setSkipping] = useState<boolean>(false);
   const [bookmarking, setBookmarking] = useState<boolean>(false);
   const [savedLinks, setSavedLinks] = useState<Set<string>>(new Set());
@@ -251,44 +251,79 @@ export function BulkScanView({
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [prefillUrl, onPrefillConsumed]);
 
-  const refreshDownloaded = async () => {
+  const refreshDownloaded = useCallback(async () => {
     try {
       const result = await window.api?.getDownloadTasks?.(undefined, 500);
       const next = new Set<string>();
       for (const task of result?.tasks || []) {
         if (task.status !== "completed") continue;
         const item = task.media_item;
-        if (item?.id) next.add(item.id);
-        if (item?.provider_media_id) next.add(item.provider_media_id);
-        if (item?.original_url) next.add(item.original_url);
+        if (!item) continue;
+        itemKeys(item).forEach((key) => next.add(key));
+        if (item.id) next.add(item.id);
+        if (item.provider_media_id) next.add(item.provider_media_id);
+        if (item.original_url) next.add(item.original_url);
       }
-      setDownloaded(next);
+      setCompletedTaskKeys(next);
     } catch {
       // Non-fatal; "select new" will just be conservative.
     }
-  };
+  }, []);
 
   useEffect(() => {
     void refreshDownloaded();
-    const off = window.api?.onDownloadCompleted?.((completedTask) => {
+    const offDownload = window.api?.onDownloadCompleted?.((completedTask) => {
       const item = completedTask?.media_item;
       if (!item) {
         void refreshDownloaded();
         return;
       }
+      markItemsStatus([item], "downloaded");
       const keys = [item.id, item.provider_media_id, item.original_url, ...itemKeys(item)].filter(
         (k): k is string => Boolean(k)
       );
       if (keys.length === 0) return;
-      setDownloaded((prev) => {
+      setCompletedTaskKeys((prev) => {
         if (keys.every((k) => prev.has(k))) return prev;
         const next = new Set(prev);
         keys.forEach((k) => next.add(k));
         return next;
       });
     });
-    return () => off?.();
-  }, []);
+    const offLibrary = window.api?.onLibraryChanged?.(() => {
+      void refreshDownloaded();
+    });
+    return () => {
+      offDownload?.();
+      offLibrary?.();
+    };
+  }, [markItemsStatus, refreshDownloaded]);
+
+  // Derive downloaded and skipped badges directly from live library_status + completed tasks
+  // so tab switching never loses completed/skipped state and unskipping clears immediately.
+  const downloaded = useMemo(() => {
+    const next = new Set<string>(completedTaskKeys);
+    for (const post of allPosts) {
+      for (const item of post.media_items) {
+        if (item.library_status === "downloaded") {
+          itemKeys(item).forEach((key) => next.add(key));
+        }
+      }
+    }
+    return next;
+  }, [allPosts, completedTaskKeys]);
+
+  const skipped = useMemo(() => {
+    const next = new Set<string>();
+    for (const post of allPosts) {
+      for (const item of post.media_items) {
+        if (item.library_status === "skipped") {
+          itemKeys(item).forEach((key) => next.add(key));
+        }
+      }
+    }
+    return next;
+  }, [allPosts]);
 
   const refreshSavedLinks = useCallback(async () => {
     try {
@@ -311,33 +346,6 @@ export function BulkScanView({
   useEffect(() => {
     void refreshSavedLinks();
   }, [refreshSavedLinks]);
-
-  // Scan payloads carry the folder-manifest status, so a rescan (or a scan from
-  // another device) marks already downloaded/skipped items without a restart.
-  useEffect(() => {
-    const nextDownloaded = new Set<string>();
-    const nextSkipped = new Set<string>();
-    for (const post of allPosts) {
-      for (const item of post.media_items) {
-        if (item.library_status === "downloaded") itemKeys(item).forEach((key) => nextDownloaded.add(key));
-        else if (item.library_status === "skipped") itemKeys(item).forEach((key) => nextSkipped.add(key));
-      }
-    }
-    if (nextDownloaded.size > 0) {
-      setDownloaded((prev) => {
-        const merged = new Set(prev);
-        nextDownloaded.forEach((key) => merged.add(key));
-        return merged;
-      });
-    }
-    if (nextSkipped.size > 0) {
-      setSkipped((prev) => {
-        const merged = new Set(prev);
-        nextSkipped.forEach((key) => merged.add(key));
-        return merged;
-      });
-    }
-  }, [allPosts]);
 
   const saveScanLink = async (
     url: string,
@@ -734,11 +742,7 @@ export function BulkScanView({
     setNotice(null);
     try {
       const result = await window.api.skipMediaItems(selectedItems);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        for (const item of selectedItems) itemKeys(item).forEach((key) => next.add(key));
-        return next;
-      });
+      markItemsStatus(selectedItems, "skipped");
       setNotice(
         `Skipped ${result.count} item${result.count === 1 ? "" : "s"}; they will not show as new again.`
       );
@@ -761,11 +765,7 @@ export function BulkScanView({
     setNotice(null);
     try {
       const result = await window.api.unskipMediaItems(toUnskip);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        for (const item of toUnskip) itemKeys(item).forEach((key) => next.delete(key));
-        return next;
-      });
+      markItemsStatus(toUnskip, null);
       setNotice(
         `Restored ${result.count} item${result.count === 1 ? "" : "s"} as new.`
       );
@@ -782,21 +782,13 @@ export function BulkScanView({
     if (currentlySkipped) {
       if (!window.api?.unskipMediaItems) return false;
       await window.api.unskipMediaItems([item]);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        itemKeys(item).forEach((key) => next.delete(key));
-        return next;
-      });
+      markItemsStatus([item], null);
       setNotice("Restored item as new.");
       return false;
     }
     if (!window.api?.skipMediaItems) return false;
     await window.api.skipMediaItems([item]);
-    setSkipped((prev) => {
-      const next = new Set(prev);
-      itemKeys(item).forEach((key) => next.add(key));
-      return next;
-    });
+    markItemsStatus([item], "skipped");
     setNotice("Marked item as skipped; it will not show as new again.");
     return true;
   };

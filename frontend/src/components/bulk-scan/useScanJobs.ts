@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  DiscoveredMediaItem,
   LibraryStats,
   ScanJobSnapshot,
   ScanOptionsPayload,
   ScanPost,
   ScanStartedPayload,
 } from "../../../../desktop/shared/types";
-import type { JobEntry, PostWithScan } from "./types";
+import { itemKeys, type JobEntry, type PostWithScan } from "./types";
 import { EMPTY_PROGRESS, dedupePosts } from "./utils";
 
 export interface StartScanResult {
@@ -186,12 +187,12 @@ export function useScanJobs() {
         void refreshStats();
       }) ?? (() => undefined)
     );
-    offs.push(api.onLibraryChanged?.(() => scheduleRefreshStats()) ?? (() => undefined));
-    offs.push(api.onDownloadCompleted?.(() => scheduleRefreshStats()) ?? (() => undefined));
-
-    void api
-      .listScanJobs?.(20)
-      .then((result) => {
+    let effectDisposed = false;
+    const refreshJobs = async () => {
+      if (!api?.listScanJobs) return;
+      try {
+        const result = await api.listScanJobs(20);
+        if (effectDisposed) return;
         const restored: Record<string, JobEntry> = {};
         const restoredPosts: Record<string, PostWithScan[]> = {};
         for (const snapshot of result.jobs || []) {
@@ -202,13 +203,43 @@ export function useScanJobs() {
           };
           restoredPosts[snapshot.job_id] = tagged;
         }
-        setJobs((prev) => ({ ...restored, ...prev }));
-        setJobPostsMap((prev) => ({ ...restoredPosts, ...prev }));
-      })
-      .catch(() => undefined);
+        setJobs((prev) => {
+          const merged: Record<string, JobEntry> = { ...restored };
+          for (const [jid, entry] of Object.entries(prev)) {
+            if (!merged[jid]) merged[jid] = entry;
+          }
+          return merged;
+        });
+        setJobPostsMap((prev) => {
+          const merged: Record<string, PostWithScan[]> = { ...restoredPosts };
+          for (const [jid, posts] of Object.entries(prev)) {
+            if (!merged[jid]) merged[jid] = posts;
+          }
+          return merged;
+        });
+      } catch {
+        // ignore transient refresh failures
+      }
+    };
+
+    offs.push(
+      api.onLibraryChanged?.(() => {
+        scheduleRefreshStats();
+        void refreshJobs();
+      }) ?? (() => undefined)
+    );
+    offs.push(
+      api.onDownloadCompleted?.(() => {
+        scheduleRefreshStats();
+        void refreshJobs();
+      }) ?? (() => undefined)
+    );
+
+    void refreshJobs();
 
     void refreshStats();
     return () => {
+      effectDisposed = true;
       if (statsTimerRef.current !== null) {
         window.clearTimeout(statsTimerRef.current);
         statsTimerRef.current = null;
@@ -257,6 +288,58 @@ export function useScanJobs() {
   const cancel = useCallback(async (jobId: string) => {
     await window.api?.cancelScan?.(jobId);
   }, []);
+
+  const markItemsStatus = useCallback(
+    (items: DiscoveredMediaItem[], status: "downloaded" | "skipped" | null) => {
+      if (items.length === 0) return;
+      const targetKeys = new Set<string>();
+      for (const item of items) {
+        itemKeys(item).forEach((key) => targetKeys.add(key));
+      }
+      if (targetKeys.size === 0) return;
+      const updatePosts = (posts: PostWithScan[]): PostWithScan[] => {
+        let changed = false;
+        const nextPosts = posts.map((post) => {
+          let postChanged = false;
+          const nextItems = post.media_items.map((item) => {
+            if (!itemKeys(item).some((key) => targetKeys.has(key))) return item;
+            if (item.library_status === status) return item;
+            postChanged = true;
+            return { ...item, library_status: status };
+          });
+          if (!postChanged) return post;
+          changed = true;
+          return { ...post, media_items: nextItems };
+        });
+        return changed ? nextPosts : posts;
+      };
+      setJobPostsMap((prev) => {
+        const next: Record<string, PostWithScan[]> = {};
+        let anyChanged = false;
+        for (const [jid, posts] of Object.entries(prev)) {
+          const updated = updatePosts(posts);
+          next[jid] = updated;
+          if (updated !== posts) anyChanged = true;
+        }
+        return anyChanged ? next : prev;
+      });
+      setJobs((prev) => {
+        const next: Record<string, JobEntry> = {};
+        let anyChanged = false;
+        for (const [jid, entry] of Object.entries(prev)) {
+          const updated = updatePosts(entry.posts);
+          if (updated !== entry.posts) {
+            anyChanged = true;
+            next[jid] = { ...entry, posts: updated };
+          } else {
+            next[jid] = entry;
+          }
+        }
+        return anyChanged ? next : prev;
+      });
+    },
+    []
+  );
 
   const removeJob = useCallback((jobId: string) => {
     setJobs((prev) => {
@@ -322,5 +405,6 @@ export function useScanJobs() {
     cancel,
     removeJob,
     refreshStats,
+    markItemsStatus,
   };
 }

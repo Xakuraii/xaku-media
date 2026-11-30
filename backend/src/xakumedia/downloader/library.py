@@ -903,8 +903,11 @@ def annotate_items(
             )
             if isinstance(matched_entry, dict):
                 status = matched_entry.get("status")
-                if status in {"downloaded", "skipped"}:
-                    item.library_status = status
+                item.library_status = (
+                    status if status in {"downloaded", "skipped"} else None
+                )
+            else:
+                item.library_status = None
         except Exception as exc:
             logger.debug(f"Could not annotate media library status: {exc}")
 

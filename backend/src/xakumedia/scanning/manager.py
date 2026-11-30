@@ -237,17 +237,39 @@ class ScanManager:
         job.stop_reason = "cancelled"
         return job.snapshot()
 
+    def _refresh_jobs_library_status(self, jobs: list[ScanJob]) -> None:
+        """Re-annotate cached job items against live folder manifests."""
+        if not jobs:
+            return
+        try:
+            from ..downloader.library import (
+                LibraryLookupContext,
+                annotate_items,
+                flush_manifest_writes,
+            )
+
+            flush_manifest_writes()
+            ctx = LibraryLookupContext()
+            for job in jobs:
+                items = [item for post in job.posts for item in post.media_items]
+                if items:
+                    annotate_items(items, context=ctx)
+        except Exception as exc:
+            logger.debug(f"Could not refresh scan job library statuses: {exc}")
+
     def get(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
             raise ValueError(f"Unknown scan job: {job_id}")
+        self._refresh_jobs_library_status([job])
         return job.snapshot()
 
     def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             ids = list(reversed(self._order[-limit:]))
             jobs = [self._jobs[jid] for jid in ids if jid in self._jobs]
+        self._refresh_jobs_library_status(jobs)
         return [job.snapshot() for job in jobs]
 
     def delete_job(

@@ -292,3 +292,35 @@ def test_failed_scan_batch_is_retried_per_post(fake_manager, monkeypatch) -> Non
 
     assert len(repo.get_scan_posts(job["scan_id"])) == 5
     assert any(size == 1 for size in batch_sizes)
+
+
+def test_list_jobs_reannotates_completed_and_skipped_items(
+    fake_manager, tmp_path, monkeypatch
+) -> None:
+    """Tab switching reloads list_jobs with fresh downloaded and skipped statuses."""
+    from xakumedia.core.config import default_config
+    from xakumedia.downloader.library import record_download, record_skipped, unskip_items
+
+    monkeypatch.setattr(default_config, "download_dir", tmp_path)
+    manager, _ = fake_manager
+    job = manager.start("https://example.com/profile")
+    _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+
+    initial_jobs = manager.list_jobs()
+    first_item = initial_jobs[0]["posts"][0]["media_items"][0]
+    second_item = initial_jobs[0]["posts"][1]["media_items"][0]
+
+    from xakumedia.models.media import MediaItem
+
+    m1 = MediaItem.model_validate(first_item)
+    m2 = MediaItem.model_validate(second_item)
+    record_download(m1, tmp_path / "Example" / "creator" / "Images" / "test_1.jpg")
+    record_skipped([m2])
+
+    refreshed = manager.list_jobs()
+    assert refreshed[0]["posts"][0]["media_items"][0]["library_status"] == "downloaded"
+    assert refreshed[0]["posts"][1]["media_items"][0]["library_status"] == "skipped"
+
+    unskip_items([m2])
+    after_unskip = manager.list_jobs()
+    assert after_unskip[0]["posts"][1]["media_items"][0]["library_status"] is None
