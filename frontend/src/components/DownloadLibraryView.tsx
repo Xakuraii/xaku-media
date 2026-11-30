@@ -29,6 +29,7 @@ import type {
   LibraryPlatformFolder,
   LibraryUserFolder,
 } from "../../../desktop/shared/types";
+import { VirtualGrid } from "./common/VirtualGrid";
 
 interface DownloadLibraryViewProps {
   onPreviewItem: (item: DiscoveredMediaItem, localPath?: string | null) => void;
@@ -105,7 +106,6 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntryItem | null>(null);
-  const [visibleLimit, setVisibleLimit] = useState<number>(60);
   const refreshTimerRef = useRef<number | null>(null);
   const loadingInFlightRef = useRef<boolean>(false);
 
@@ -158,10 +158,6 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
       offDownload?.();
     };
   }, [loadLibrary, scheduleLibraryRefresh]);
-
-  useEffect(() => {
-    setVisibleLimit(60);
-  }, [selectedPlatform, selectedUser, selectedFolder, filter, searchQuery]);
 
   const currentPlatform: LibraryPlatformFolder | null = useMemo(() => {
     if (!snapshot || !selectedPlatform) return null;
@@ -655,9 +651,16 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               No items match this filter.
             </div>
           ) : (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-                {activeFolderItems.slice(0, visibleLimit).map(({ item, folderPath }) => {
+            <VirtualGrid
+              items={activeFolderItems}
+              variant="library"
+              gapPx={16}
+              chromeHeightPx={96}
+              virtualizeThreshold={24}
+              getKey={({ item, folderPath }) =>
+                `${folderPath}:${item.identity}:${item.filename || ""}`
+              }
+              renderItem={({ item, folderPath }) => {
                 const isSkipped = item.status === "skipped";
                 const mediaUrl =
                   item.file_path && window.api?.toMediaLoaderUrl
@@ -668,8 +671,8 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
 
                 return (
                   <div
-                    key={`${folderPath}:${item.identity}:${item.filename || ""}`}
-                    className={`flex flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors ${
+                    style={{ contain: "layout style paint" }}
+                    className={`flex h-full flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors ${
                       isSkipped
                         ? "border-amber-500/35 bg-amber-500/[0.03]"
                         : "border-hairline hover:border-hairline-strong"
@@ -691,15 +694,8 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                           src={mediaUrl}
                           alt={item.title || item.filename || "Image"}
                           loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                        />
-                      ) : !isSkipped && mediaUrl && item.media_type === "video" ? (
-                        <video
-                          src={`${mediaUrl}#t=0.5`}
-                          preload="metadata"
-                          muted
-                          playsInline
-                          className="h-full w-full object-cover"
                         />
                       ) : (
                         <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-muted">
@@ -838,20 +834,8 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                     </div>
                   </div>
                 );
-              })}
-              </div>
-              {activeFolderItems.length > visibleLimit && (
-                <div className="flex justify-center pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setVisibleLimit((prev) => prev + 60)}
-                    className="rounded-xl border border-hairline bg-surface px-4 py-2 font-mono text-xs text-ink/80 transition-colors hover:bg-raised hover:text-ink"
-                  >
-                    Show 60 more ({activeFolderItems.length - visibleLimit} remaining)
-                  </button>
-                </div>
-              )}
-            </div>
+              }}
+            />
           )}
         </div>
       )}

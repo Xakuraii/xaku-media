@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   CheckSquare,
@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { DiscoveredMediaItem } from "../../../../desktop/shared/types";
+import { VirtualGrid } from "../common/VirtualGrid";
 import { itemMatchesReviewFilter } from "./filterUtils";
 import {
   isItemDownloaded,
@@ -28,10 +29,9 @@ import {
 } from "./types";
 import { chooseFormat, formatBytes, hostOf, visibleMedia } from "./utils";
 
-/** Keep the DOM small while a large scan is still streaming in. */
-const POST_PAGE_SIZE = 24;
+/** Keep initial group list crisp while virtual grids handle 1k–10k items cleanly. */
+const POST_PAGE_SIZE = 32;
 const GROUP_MEDIA_PAGE_SIZE = 12;
-const VIDEO_PAGE_SIZE = 120;
 
 function cleanCreatorHandle(raw?: string | null): string | null {
   const trimmed = (raw || "").trim().replace(/^@/, "");
@@ -268,11 +268,10 @@ export function PostBrowser({
     largeFilesOnly;
 
   const [renderLimit, setRenderLimit] = useState(POST_PAGE_SIZE);
-  const [videoLimit, setVideoLimit] = useState(VIDEO_PAGE_SIZE);
   const [expandedPostIds, setExpandedPostIds] = useState<Set<string>>(() => new Set());
+  const loadMorePostsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setRenderLimit(POST_PAGE_SIZE);
-    setVideoLimit(VIDEO_PAGE_SIZE);
   }, [
     filter,
     search,
@@ -295,9 +294,7 @@ export function PostBrowser({
     });
   }, []);
 
-  // Every video in the current result set lives in one shared shelf. A profile
-  // with 50 video posts should read as a video grid, not 50 separate one-card
-  // rows, and a run of image posts must not hide the videos behind page two.
+  // Every video in the current result set lives in one virtualized shelf.
   const allVideoEntries = useMemo<VideoEntry[]>(() => {
     if (filter === "image") return [];
     return filteredPosts.flatMap((post) =>
@@ -306,11 +303,6 @@ export function PostBrowser({
         .map((item) => ({ item, post }))
     );
   }, [filteredPosts, filter, itemMatchesView]);
-  const videoEntries = useMemo(
-    () => allVideoEntries.slice(0, videoLimit),
-    [allVideoEntries, videoLimit]
-  );
-  const remainingVideos = Math.max(0, allVideoEntries.length - videoEntries.length);
 
   // Image posts keep their own album grouping so a carousel stays together.
   const allImageGroups = useMemo(() => {
@@ -330,10 +322,26 @@ export function PostBrowser({
   );
   const remainingCount = Math.max(0, allImageGroups.length - imageGroups.length);
 
+  useEffect(() => {
+    if (remainingCount <= 0) return;
+    const sentinel = loadMorePostsRef.current;
+    if (!sentinel || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRenderLimit((limit) => Math.min(allImageGroups.length, limit + POST_PAGE_SIZE));
+        }
+      },
+      { rootMargin: "400px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [remainingCount, allImageGroups.length]);
+
   // Visual left-to-right, top-to-bottom order of rendered media cards for Shift+Click ranges.
   const visualOrderIds = useMemo(() => {
     const ids: string[] = [];
-    for (const entry of videoEntries) {
+    for (const entry of allVideoEntries) {
       ids.push(entry.item.id);
     }
     for (const group of imageGroups) {
@@ -345,7 +353,7 @@ export function PostBrowser({
       }
     }
     return ids;
-  }, [videoEntries, imageGroups, expandedPostIds]);
+  }, [allVideoEntries, imageGroups, expandedPostIds]);
 
   const handleToggleMedia = useCallback(
     (itemId: string, shiftKey = false) => {
@@ -641,12 +649,10 @@ export function PostBrowser({
         </div>
       ) : (
         <div className="space-y-3">
-          {videoEntries.length > 0 && (
+          {allVideoEntries.length > 0 && (
             <VideoShelf
-              entries={videoEntries}
+              entries={allVideoEntries}
               totalCount={allVideoEntries.length}
-              remainingCount={remainingVideos}
-              onShowMore={() => setVideoLimit((limit) => limit + VIDEO_PAGE_SIZE)}
               selected={selected}
               downloaded={downloaded}
               skipped={skipped}
@@ -668,7 +674,7 @@ export function PostBrowser({
               visibleItems={items}
               filter="image"
               expanded={expandedPostIds.has(post.id)}
-              onToggleExpand={() => toggleGroupExpanded(post.id)}
+              onToggleExpand={toggleGroupExpanded}
               selected={selected}
               downloaded={downloaded}
               skipped={skipped}
@@ -687,7 +693,7 @@ export function PostBrowser({
       )}
 
       {remainingCount > 0 && (
-        <div className="flex justify-center pt-2">
+        <div ref={loadMorePostsRef} className="flex justify-center pt-2">
           <button
             type="button"
             onClick={() => setRenderLimit((limit) => limit + POST_PAGE_SIZE)}
@@ -702,11 +708,9 @@ export function PostBrowser({
   );
 }
 
-function VideoShelf({
+const VideoShelf = memo(function VideoShelf({
   entries,
   totalCount,
-  remainingCount,
-  onShowMore,
   selected,
   downloaded,
   skipped,
@@ -721,8 +725,6 @@ function VideoShelf({
 }: {
   entries: VideoEntry[];
   totalCount: number;
-  remainingCount: number;
-  onShowMore: () => void;
   selected: Set<string>;
   downloaded: Set<string>;
   skipped: Set<string>;
@@ -740,14 +742,16 @@ function VideoShelf({
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
 }) {
   return (
-    <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
+    <section
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 240px" }}
+      className="overflow-hidden rounded-xl border border-hairline bg-surface"
+    >
       <header className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-2">
         <Film className="h-4 w-4 text-accent" />
         <div className="min-w-0 flex-1">
           <p className="text-xs font-semibold text-ink">Videos</p>
           <p className="font-mono text-[10px] text-muted">
             {totalCount} video{totalCount === 1 ? "" : "s"} in one grid
-            {remainingCount > 0 ? ` · showing ${entries.length}` : ""}
           </p>
         </div>
         <button
@@ -758,54 +762,47 @@ function VideoShelf({
           Select all videos
         </button>
       </header>
-      <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {entries.map(({ item, post }) => {
-          const chosen = chooseFormat(item, preferredResolution);
-          const source = mainSourceFor(post, item);
-          const thumb = avatarThumbFor(item);
-          const isAvatarMatch = Boolean(
-            source.url &&
-              thumb &&
-              savedLinks.has(source.url) &&
-              savedAvatars?.get(source.url) === thumb
-          );
-          return (
-            <MediaCard
-              key={item.id}
-              item={item}
-              index={0}
-              variant="video"
-              caption={source.author || post.author || post.title}
-              isSelected={selected.has(item.id)}
-              wasDownloaded={isItemDownloaded(item, downloaded)}
-              isSkipped={isItemSkipped(item, skipped)}
-              chosenFormat={chosen}
-              isLinkSaved={isAvatarMatch}
-              onToggle={(shiftKey) => onToggleMedia(item.id, shiftKey)}
-              onPreview={onPreviewItem ? () => onPreviewItem(item) : undefined}
-              onSaveLink={() =>
-                source.url &&
-                onSaveLink(source.url, source.title, {
-                  author: source.author,
-                  thumbnail_url: thumb,
-                })
-              }
-            />
-          );
-        })}
+      <div className="p-3">
+        <VirtualGrid
+          items={entries}
+          variant="video"
+          gapPx={12}
+          chromeHeightPx={50}
+          virtualizeThreshold={24}
+          getKey={({ item }) => item.id}
+          renderItem={({ item, post }) => {
+            const chosen = chooseFormat(item, preferredResolution);
+            const source = mainSourceFor(post, item);
+            const thumb = avatarThumbFor(item);
+            const isAvatarMatch = Boolean(
+              source.url &&
+                thumb &&
+                savedLinks.has(source.url) &&
+                savedAvatars?.get(source.url) === thumb
+            );
+            return (
+              <MediaCard
+                item={item}
+                index={0}
+                variant="video"
+                caption={source.author || post.author || post.title}
+                isSelected={selected.has(item.id)}
+                wasDownloaded={isItemDownloaded(item, downloaded)}
+                isSkipped={isItemSkipped(item, skipped)}
+                chosenFormat={chosen}
+                isLinkSaved={isAvatarMatch}
+                sourceUrl={source.url || undefined}
+                sourceTitle={source.title}
+                sourceAuthor={source.author}
+                avatarThumb={thumb}
+                onToggleItem={onToggleMedia}
+                onPreviewItem={onPreviewItem}
+                onSaveLink={onSaveLink}
+              />
+            );
+          }}
+        />
       </div>
-      {remainingCount > 0 && (
-        <div className="border-t border-hairline px-3 py-2 text-center">
-          <button
-            type="button"
-            onClick={onShowMore}
-            className="font-mono text-[10px] text-muted transition-colors hover:text-accent"
-          >
-            Show {Math.min(VIDEO_PAGE_SIZE, remainingCount)} more videos
-            <span className="ml-1 text-faint">({remainingCount} remaining)</span>
-          </button>
-        </div>
-      )}
       {downloading && (
         <div className="border-t border-hairline px-3 py-1.5 text-center font-mono text-[10px] text-muted">
           Queueing downloads…
@@ -813,9 +810,9 @@ function VideoShelf({
       )}
     </section>
   );
-}
+});
 
-function PostGroup({
+const PostGroup = memo(function PostGroup({
   post,
   visibleItems,
   filter,
@@ -838,7 +835,7 @@ function PostGroup({
   visibleItems?: DiscoveredMediaItem[];
   filter: MediaFilter;
   expanded: boolean;
-  onToggleExpand: () => void;
+  onToggleExpand: (postId: string) => void;
   selected: Set<string>;
   downloaded: Set<string>;
   skipped: Set<string>;
@@ -879,7 +876,10 @@ function PostGroup({
     null;
 
   return (
-    <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
+    <section
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 240px" }}
+      className="overflow-hidden rounded-xl border border-hairline bg-surface"
+    >
       <header className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-2">
         <button
           type="button"
@@ -945,47 +945,51 @@ function PostGroup({
         </button>
       </header>
 
-      <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-        {shownItems.map((item, index) => {
-          const chosen = chooseFormat(item, preferredResolution);
-          const itemSource = mainSourceFor(post, item);
-          const itemThumb = avatarThumbFor(item);
-          const isAvatarMatch = Boolean(
-            itemSource.url &&
-              itemThumb &&
-              savedLinks.has(itemSource.url) &&
-              savedAvatars?.get(itemSource.url) === itemThumb
-          );
-          return (
-            <MediaCard
-              key={item.id}
-              item={item}
-              index={index}
-              isSelected={selected.has(item.id)}
-              wasDownloaded={isItemDownloaded(item, downloaded)}
-              isSkipped={isItemSkipped(item, skipped)}
-              chosenFormat={chosen}
-              isLinkSaved={isAvatarMatch}
-              onToggle={(shiftKey) => onToggleMedia(item.id, shiftKey)}
-              onPreview={onPreviewItem ? () => onPreviewItem(item) : undefined}
-              onSaveLink={() =>
-                itemSource.url &&
+      <div className="p-3">
+        <VirtualGrid
+          items={shownItems}
+          variant="image"
+          gapPx={12}
+          chromeHeightPx={50}
+          virtualizeThreshold={24}
+          getKey={(item) => item.id}
+          renderItem={(item, index) => {
+            const chosen = chooseFormat(item, preferredResolution);
+            const itemSource = mainSourceFor(post, item);
+            const itemThumb = avatarThumbFor(item);
+            const isAvatarMatch = Boolean(
+              itemSource.url &&
                 itemThumb &&
-                onSaveLink(itemSource.url, itemSource.title, {
-                  author: itemSource.author,
-                  thumbnail_url: itemThumb,
-                })
-              }
-            />
-          );
-        })}
+                savedLinks.has(itemSource.url) &&
+                savedAvatars?.get(itemSource.url) === itemThumb
+            );
+            return (
+              <MediaCard
+                item={item}
+                index={index}
+                isSelected={selected.has(item.id)}
+                wasDownloaded={isItemDownloaded(item, downloaded)}
+                isSkipped={isItemSkipped(item, skipped)}
+                chosenFormat={chosen}
+                isLinkSaved={isAvatarMatch}
+                sourceUrl={itemSource.url || undefined}
+                sourceTitle={itemSource.title}
+                sourceAuthor={itemSource.author}
+                avatarThumb={itemThumb}
+                onToggleItem={onToggleMedia}
+                onPreviewItem={onPreviewItem}
+                onSaveLink={itemSource.url && itemThumb ? onSaveLink : undefined}
+              />
+            );
+          }}
+        />
       </div>
 
       {hiddenCount > 0 && (
         <div className="border-t border-hairline px-3 py-2 text-center">
           <button
             type="button"
-            onClick={onToggleExpand}
+            onClick={() => onToggleExpand(post.id)}
             className="font-mono text-[10px] text-muted hover:text-accent"
           >
             Show {hiddenCount} more in this {label}
@@ -996,7 +1000,7 @@ function PostGroup({
         <div className="border-t border-hairline px-3 py-2 text-center">
           <button
             type="button"
-            onClick={onToggleExpand}
+            onClick={() => onToggleExpand(post.id)}
             className="font-mono text-[10px] text-muted hover:text-accent"
           >
             Collapse to {GROUP_MEDIA_PAGE_SIZE}
@@ -1005,7 +1009,7 @@ function PostGroup({
       )}
     </section>
   );
-}
+});
 
 function formatDuration(seconds?: number | null): string | null {
   if (!seconds || seconds <= 0) return null;
@@ -1015,7 +1019,7 @@ function formatDuration(seconds?: number | null): string | null {
   return minutes > 0 ? `${minutes}:${String(rest).padStart(2, "0")}` : `0:${String(rest).padStart(2, "0")}`;
 }
 
-function MediaCard({
+const MediaCard = memo(function MediaCard({
   item,
   index,
   variant = "image",
@@ -1025,8 +1029,12 @@ function MediaCard({
   isSkipped,
   chosenFormat,
   isLinkSaved = false,
-  onToggle,
-  onPreview,
+  sourceUrl,
+  sourceTitle,
+  sourceAuthor,
+  avatarThumb,
+  onToggleItem,
+  onPreviewItem,
   onSaveLink,
 }: {
   item: DiscoveredMediaItem;
@@ -1038,15 +1046,24 @@ function MediaCard({
   isSkipped: boolean;
   chosenFormat: ReturnType<typeof chooseFormat>;
   isLinkSaved?: boolean;
-  onToggle: (shiftKey?: boolean) => void;
-  onPreview?: () => void;
-  onSaveLink?: () => void;
+  sourceUrl?: string;
+  sourceTitle?: string;
+  sourceAuthor?: string | null;
+  avatarThumb?: string | null;
+  onToggleItem: (itemId: string, shiftKey?: boolean) => void;
+  onPreviewItem?: (item: DiscoveredMediaItem) => void;
+  onSaveLink?: (
+    url: string,
+    title: string,
+    extra?: { author?: string | null; thumbnail_url?: string | null }
+  ) => void;
 }) {
   const displaySize = chosenFormat?.filesize_bytes ?? item.filesize_bytes;
   const displayRes = chosenFormat?.resolution || null;
   const duration = formatDuration(item.duration_seconds);
   return (
     <div
+      style={{ contain: "layout style paint" }}
       className={`group overflow-hidden rounded-lg border bg-surface transition-colors select-none ${
         isSelected ? "border-accent ring-1 ring-accent/40" : "border-hairline"
       }`}
@@ -1059,13 +1076,13 @@ function MediaCard({
           if (e.shiftKey) {
             e.preventDefault();
             e.stopPropagation();
-            onToggle(true);
+            onToggleItem(item.id, true);
             return;
           }
-          onPreview?.();
+          onPreviewItem?.(item);
         }}
         className={`relative bg-raised ${variant === "video" ? "aspect-video" : "aspect-square"} ${
-          onPreview ? "cursor-pointer" : ""
+          onPreviewItem ? "cursor-pointer" : ""
         }`}
       >
         {item.thumbnail_url ? (
@@ -1073,6 +1090,7 @@ function MediaCard({
             src={item.thumbnail_url}
             alt=""
             loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover"
           />
@@ -1087,7 +1105,7 @@ function MediaCard({
             )}
           </div>
         )}
-        {onPreview && (
+        {onPreviewItem && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover:opacity-100">
             <span className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-on-accent shadow-lg">
               {item.media_type === "video" ? (
@@ -1105,26 +1123,29 @@ function MediaCard({
           }}
           onClick={(e) => {
             e.stopPropagation();
-            onToggle(e.shiftKey);
+            onToggleItem(item.id, e.shiftKey);
           }}
-          className="absolute left-1.5 top-1.5 z-10 rounded bg-black/65 p-1 text-white/90 backdrop-blur transition-colors hover:bg-accent hover:text-on-accent"
+          className="absolute left-1.5 top-1.5 z-10 rounded bg-black/75 p-1 text-white/90 transition-colors hover:bg-accent hover:text-on-accent"
           aria-label={isSelected ? "Deselect item" : "Select item"}
           aria-pressed={isSelected}
           title="Click to select, Shift+Click for range selection"
         >
           {isSelected ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
         </button>
-        {onSaveLink && (
+        {onSaveLink && sourceUrl && (
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onSaveLink();
+              onSaveLink(sourceUrl, sourceTitle || sourceUrl, {
+                author: sourceAuthor,
+                thumbnail_url: avatarThumb,
+              });
             }}
-            className={`absolute right-1.5 top-1.5 z-10 rounded p-1 backdrop-blur transition-colors ${
+            className={`absolute right-1.5 top-1.5 z-10 rounded p-1 transition-colors ${
               isLinkSaved
                 ? "bg-accent text-on-accent"
-                : "bg-black/60 text-white/75 hover:bg-accent hover:text-on-accent"
+                : "bg-black/70 text-white/75 hover:bg-accent hover:text-on-accent"
             }`}
             aria-label={isLinkSaved ? "Selected as Saved Source avatar" : "Save main user URL with this pic as avatar"}
             title={
@@ -1174,4 +1195,4 @@ function MediaCard({
       </div>
     </div>
   );
-}
+});

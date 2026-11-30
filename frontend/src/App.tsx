@@ -1362,6 +1362,7 @@ export const App: React.FC = () => {
         {/* Main View Content */}
         <div
           ref={mainScrollRef}
+          data-scroll-container="main"
           onScroll={(e) => {
             if (activeTab === "scan") {
               scanScrollTopRef.current = e.currentTarget.scrollTop;
