@@ -658,10 +658,12 @@ def main() -> int:
     # and allow loopback URLs for local HTTP benchmark servers.
     with (
         patch(
-            "xakumedia.downloader.stream.validate_url_security", side_effect=lambda u: u
+            "xakumedia.downloader.stream.validate_url_security",
+            side_effect=lambda u, *a, **kw: u,
         ),
         patch(
-            "xakumedia.scanning.manager.validate_url_security", side_effect=lambda u: u
+            "xakumedia.scanning.manager.validate_url_security",
+            side_effect=lambda u, *a, **kw: u,
         ),
         patch("xakumedia.downloader.manager._broadcast"),
         patch("xakumedia.scanning.manager._broadcast"),

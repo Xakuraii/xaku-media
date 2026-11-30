@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,7 +33,25 @@ logger = get_logger("downloader.library")
 MANIFEST_FILENAME = "xakumedia-library.json"
 MANIFEST_VERSION = 1
 
-_LOCK = threading.Lock()
+_REGISTRY_LOCK = threading.Lock()
+_DIR_LOCKS: dict[str, threading.Lock] = {}
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_MANIFEST_CACHE_MAX_DIRS = 128
+
+
+def _dir_key(directory: Path | str) -> str:
+    return str(manifest_path(directory).resolve())
+
+
+def _dir_lock(directory: Path | str) -> threading.Lock:
+    key = _dir_key(directory)
+    with _REGISTRY_LOCK:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DIR_LOCKS[key] = lock
+        return lock
 
 _GENERIC_URL_STEMS = {
     "video",
@@ -187,8 +206,18 @@ def manifest_path(directory: Path | str) -> Path:
 def load_manifest(directory: Path | str) -> dict[str, Any]:
     """Read a folder manifest, returning an empty structure when absent/corrupt."""
     path = manifest_path(directory)
-    if not path.exists():
+    try:
+        st = path.stat()
+    except OSError:
         return {"version": MANIFEST_VERSION, "items": {}}
+
+    cache_key = str(path.resolve())
+    with _MANIFEST_CACHE_LOCK:
+        cached = _MANIFEST_CACHE.get(cache_key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            cached_data = cached[2]
+            return {**cached_data, "items": dict(cached_data["items"])}
+
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -197,6 +226,11 @@ def load_manifest(directory: Path | str) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
         return {"version": MANIFEST_VERSION, "items": {}}
     data.setdefault("version", MANIFEST_VERSION)
+    snapshot = {**data, "items": dict(data["items"])}
+    with _MANIFEST_CACHE_LOCK:
+        if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+            _MANIFEST_CACHE.clear()
+        _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
     return data
 
 
@@ -225,10 +259,27 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
     data["version"] = MANIFEST_VERSION
     data["updated_at"] = datetime.now(UTC).isoformat()
     data["counts"] = _summarize_counts(data.get("items") or {})
-    temp = path.with_suffix(path.suffix + ".tmp")
+    temp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     try:
         temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, path)
+        for attempt in range(5):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        try:
+            st = path.stat()
+            cache_key = str(path.resolve())
+            snapshot = {**data, "items": dict(data["items"])}
+            with _MANIFEST_CACHE_LOCK:
+                if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+                    _MANIFEST_CACHE.clear()
+                _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
+        except OSError:
+            pass
     except OSError as exc:
         logger.warning(f"Could not write library manifest {path}: {exc}")
         try:
@@ -258,7 +309,7 @@ def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]
 
 def _record(directory: Path, item: MediaItem, status: str, filename: str | None) -> str:
     identity = media_identity(item)
-    with _LOCK:
+    with _dir_lock(directory):
         data = load_manifest(directory)
         previous = data["items"].get(identity)
         entry = _entry(item, status, filename)
@@ -298,7 +349,7 @@ def record_skipped(items: Iterable[MediaItem]) -> list[str]:
 
     for directory, dir_items in by_directory.items():
         try:
-            with _LOCK:
+            with _dir_lock(directory):
                 data = load_manifest(directory)
                 for item in dir_items:
                     identity = media_identity(item)
@@ -335,7 +386,7 @@ def unskip_items(items: Iterable[MediaItem]) -> list[str]:
     unmatched: list[MediaItem] = []
     for directory, dir_items in by_directory.items():
         try:
-            with _LOCK:
+            with _dir_lock(directory):
                 data = load_manifest(directory)
                 changed = False
                 for item in dir_items:
@@ -360,7 +411,7 @@ def unskip_items(items: Iterable[MediaItem]) -> list[str]:
             if folder in checked_dirs or not unmatched:
                 continue
             try:
-                with _LOCK:
+                with _dir_lock(folder):
                     data = load_manifest(folder)
                     index = _ManifestIndex(data)
                     still_unmatched: list[MediaItem] = []
@@ -698,7 +749,7 @@ def remove_file(file_path: Path | str) -> bool:
     """Forget a file's manifest entry after its media file is deleted."""
     path = Path(file_path)
     removed = False
-    with _LOCK:
+    with _dir_lock(path.parent):
         data = load_manifest(path.parent)
         stale = [
             identity
@@ -722,7 +773,7 @@ def apply_renames(renamed: Iterable[tuple[Path, Path]]) -> None:
         by_directory.setdefault(old.parent, {})[old.name] = new.name
 
     for directory, names in by_directory.items():
-        with _LOCK:
+        with _dir_lock(directory):
             data = load_manifest(directory)
             changed = False
             for entry in data["items"].values():
@@ -749,7 +800,7 @@ def status_for(item: MediaItem) -> str | None:
 def unskip_entry_by_id(directory: Path | str, identity: str) -> bool:
     """Remove a single ``skipped`` entry from a folder manifest by identity."""
     folder = Path(directory)
-    with _LOCK:
+    with _dir_lock(folder):
         data = load_manifest(folder)
         entry = data["items"].get(identity)
         if isinstance(entry, dict) and entry.get("status") == "skipped":

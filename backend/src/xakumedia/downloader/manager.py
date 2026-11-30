@@ -33,6 +33,7 @@ from ..utils.naming import (
     format_sequential_filename,
     get_next_sequence_number,
 )
+from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
 from .library import apply_renames, record_download
 from .stream import download_stream
@@ -95,6 +96,7 @@ class DownloadManager:
         self._shutting_down = False
         self._stream_http_client: httpx.Client | None = None
         self._stream_client_lock = threading.Lock()
+        self._dns_cache = DnsCache(ttl_seconds=30.0)
 
     def _stream_client(self) -> httpx.Client:
         """Return the pooled HTTP client shared by every stream download.
@@ -1086,7 +1088,7 @@ class DownloadManager:
     ) -> None:
         """Worker thread executing the stream download and optional FFmpeg stream merge."""
         task.status = TaskStatus.DOWNLOADING
-        self.repository.save_download_task(task)
+        self.repository.update_download_progress(task)
 
         # Broadcast download started
         _broadcast("started", {"task": task.model_dump(mode="json")})
@@ -1105,7 +1107,7 @@ class DownloadManager:
 
             now = time.monotonic()
             if now - last_db_persist >= 1.0:
-                self.repository.save_download_task(task)
+                self.repository.update_download_progress(task)
                 last_db_persist = now
 
         # Pick a complete download plan: a muxed stream when possible, or a
@@ -1201,6 +1203,7 @@ class DownloadManager:
                         headers=selected.http_headers if selected else None,
                         throttler=self.throttler,
                         client=self._stream_client(),
+                        dns_cache=self._dns_cache,
                     )
                     try:
                         video_bytes = video_part.stat().st_size
@@ -1239,12 +1242,13 @@ class DownloadManager:
                         headers=audio_format.http_headers or None,
                         throttler=self.throttler,
                         client=self._stream_client(),
+                        dns_cache=self._dns_cache,
                     )
 
                     # 3. Transition to MERGING state
                     task.status = TaskStatus.MERGING
                     task.progress_percent = 97.0
-                    self.repository.save_download_task(task)
+                    self.repository.update_download_progress(task)
                     _broadcast(
                         "progress",
                         ProgressUpdate(
@@ -1309,6 +1313,7 @@ class DownloadManager:
                     headers=selected.http_headers if selected else None,
                     throttler=self.throttler,
                     client=self._stream_client(),
+                    dns_cache=self._dns_cache,
                 )
 
                 if download_target != dest:

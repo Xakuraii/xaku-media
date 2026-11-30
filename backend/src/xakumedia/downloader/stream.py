@@ -1,5 +1,6 @@
 """Chunked streaming download engine with .part file staging and progress telemetry."""
 
+import errno
 import os
 import shutil
 import threading
@@ -25,7 +26,7 @@ from ..exceptions.base import (
 )
 from ..models.queue import ProgressUpdate, TaskStatus
 from ..utils.paths import validate_destination_path
-from ..utils.security import validate_url_security
+from ..utils.security import DnsCache, validate_url_security
 from .throttler import BandwidthThrottler
 
 logger = get_logger("downloader.stream")
@@ -67,8 +68,19 @@ def _open_media_stream(
         ) as retry:
             yield retry
 
-CHUNK_SIZE = 1024 * 1024  # 1 MB streaming buffer for better throughput
+CHUNK_SIZE = 512 * 1024  # 512 KB streaming buffer (tuned across 256 KB-1 MB sweeps)
 PROGRESS_EMIT_INTERVAL = 0.25  # Emit progress update every 250ms to reduce overhead
+
+
+def _atomic_replace(src: Path, dst: Path) -> None:
+    """Atomically move ``src`` to ``dst``, falling back across filesystems on EXDEV."""
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno == errno.EXDEV:
+            shutil.move(str(src), str(dst))
+        else:
+            raise
 
 
 def download_stream(
@@ -84,6 +96,9 @@ def download_stream(
     allowed_root: Path | None = None,
     throttler: BandwidthThrottler | None = None,
     client: httpx.Client | None = None,
+    domain_headers: dict[str, dict[str, str]] | None = None,
+    dns_cache: DnsCache | None = None,
+    chunk_size: int = CHUNK_SIZE,
 ) -> Path:
     """Download a remote media stream to disk with .part staging, atomic rename, and telemetry.
 
@@ -92,7 +107,10 @@ def download_stream(
     and the timeout still come from this download and are sent per request.
     """
     # 1. Security validations
-    validate_url_security(url)
+    if dns_cache is not None:
+        validate_url_security(url, dns_cache=dns_cache)
+    else:
+        validate_url_security(url)
     validate_destination_path(destination_path, allowed_root or default_config.download_dir)
 
     # 2. Check if destination already exists and is non-empty
@@ -132,10 +150,14 @@ def download_stream(
     from ..db import default_repository
 
     # Resolve domain-specific headers and merge
-    domain_headers = default_repository.list_all_domain_headers()
+    resolved_domain_headers = (
+        domain_headers
+        if domain_headers is not None
+        else default_repository.list_all_domain_headers()
+    )
     req_headers = build_request_headers_for_url(
         url,
-        headers_map=domain_headers,
+        headers_map=resolved_domain_headers,
         extra_headers=headers,
     )
 
@@ -154,7 +176,13 @@ def download_stream(
     if existing_bytes > 0:
         req_headers["Range"] = f"bytes={existing_bytes}-"
 
-    timeout = httpx.Timeout(timeout_seconds or default_config.request_timeout_seconds)
+    base_timeout = float(timeout_seconds or default_config.request_timeout_seconds)
+    timeout = httpx.Timeout(
+        connect=min(10.0, base_timeout),
+        read=base_timeout,
+        write=base_timeout,
+        pool=10.0,
+    )
 
     try:
         client_context = (
@@ -181,7 +209,7 @@ def download_stream(
                 if response.status_code == 416:
                     # Range not satisfiable (file might already be complete)
                     if existing_bytes > 0:
-                        shutil.move(str(temp_path), str(destination_path))
+                        _atomic_replace(temp_path, destination_path)
                         return destination_path
                     raise DownloadError(f"HTTP error 416: {response.reason_phrase}")
                 if response.is_error:
@@ -203,12 +231,25 @@ def download_stream(
                 elif content_length and content_length.isdigit():
                     total_bytes = bytes_downloaded + int(content_length)
 
+                if total_bytes is not None and total_bytes > bytes_downloaded:
+                    remaining_needed = total_bytes - bytes_downloaded
+                    try:
+                        free_bytes = shutil.disk_usage(destination_path.parent).free
+                    except OSError:
+                        free_bytes = None
+                    if free_bytes is not None and free_bytes < remaining_needed:
+                        raise DiskSpaceError(
+                            f"Insufficient disk space: need {remaining_needed} bytes, "
+                            f"only {free_bytes} bytes free."
+                        )
+
                 start_time = time.monotonic()
                 last_emit_time = start_time
                 last_emit_bytes = bytes_downloaded
+                effective_chunk_size = max(1, int(chunk_size))
 
                 with open(temp_path, write_mode) as f:
-                    for chunk in response.iter_bytes(chunk_size=CHUNK_SIZE):
+                    for chunk in response.iter_bytes(chunk_size=effective_chunk_size):
                         if cancel_event and cancel_event.is_set():
                             raise DownloadCancelledError("Download cancelled by user")
                         if pause_event and pause_event.is_set():
@@ -266,12 +307,11 @@ def download_stream(
                             last_emit_time = now
                             last_emit_bytes = bytes_downloaded
 
-                    # Flush and sync disk buffers
+                    # Flush Python userspace buffers before closing and atomically replacing
                     f.flush()
-                    os.fsync(f.fileno())
 
-        # Atomic move to final target destination
-        shutil.move(str(temp_path), str(destination_path))
+        # Atomic replace to final target destination
+        _atomic_replace(temp_path, destination_path)
         logger.info(
             f"Successfully downloaded stream to {destination_path} ({bytes_downloaded} bytes)"
         )

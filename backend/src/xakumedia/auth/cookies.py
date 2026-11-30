@@ -1,6 +1,7 @@
 """Netscape cookie file parsing, serialization, browser extraction, and storage."""
 
 import re
+import threading
 import uuid
 from pathlib import Path
 
@@ -334,16 +335,38 @@ def extract_browser_cookies(
     )
 
 
+_COOKIE_CACHE_LOCK = threading.Lock()
+_COOKIE_DICT_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_COOKIE_CACHE_MAX_ENTRIES = 64
+
+
 def get_cookies_dict_from_file(file_path: Path | str) -> dict[str, str]:
     """Parse a stored cookie file and return a dictionary of {name: value} for HTTP requests."""
     p = Path(file_path)
-    if not p.exists() or not p.is_file():
+    try:
+        st = p.stat()
+    except OSError:
         return {}
+    if not p.is_file():
+        return {}
+
+    key = str(p.resolve())
+    sig_mtime = st.st_mtime_ns
+    sig_size = st.st_size
+    with _COOKIE_CACHE_LOCK:
+        cached = _COOKIE_DICT_CACHE.get(key)
+        if cached and cached[0] == sig_mtime and cached[1] == sig_size:
+            return dict(cached[2])
 
     try:
         content = p.read_text(encoding="utf-8", errors="replace")
         entries = parse_netscape_cookies(content)
-        return {c.name: c.value for c in entries}
+        parsed = {c.name: c.value for c in entries}
+        with _COOKIE_CACHE_LOCK:
+            if len(_COOKIE_DICT_CACHE) >= _COOKIE_CACHE_MAX_ENTRIES:
+                _COOKIE_DICT_CACHE.clear()
+            _COOKIE_DICT_CACHE[key] = (sig_mtime, sig_size, dict(parsed))
+        return parsed
     except Exception as exc:
         logger.warning(f"Failed to read cookies from {p}: {exc}")
         return {}
