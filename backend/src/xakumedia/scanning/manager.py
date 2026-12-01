@@ -237,18 +237,101 @@ class ScanManager:
         job.stop_reason = "cancelled"
         return job.snapshot()
 
+    def _refresh_jobs_library_status(self, jobs: list[ScanJob]) -> None:
+        """Re-annotate cached job items against live folder manifests."""
+        if not jobs:
+            return
+        try:
+            from ..downloader.library import (
+                LibraryLookupContext,
+                annotate_items,
+                flush_manifest_writes,
+            )
+
+            flush_manifest_writes()
+            ctx = LibraryLookupContext()
+            for job in jobs:
+                items = [item for post in job.posts for item in post.media_items]
+                if items:
+                    annotate_items(items, context=ctx)
+        except Exception as exc:
+            logger.debug(f"Could not refresh scan job library statuses: {exc}")
+
     def get(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
             raise ValueError(f"Unknown scan job: {job_id}")
+        self._refresh_jobs_library_status([job])
         return job.snapshot()
 
     def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             ids = list(reversed(self._order[-limit:]))
             jobs = [self._jobs[jid] for jid in ids if jid in self._jobs]
+        self._refresh_jobs_library_status(jobs)
         return [job.snapshot() for job in jobs]
+
+    def delete_job(
+        self,
+        job_id: str | None = None,
+        scan_id: str | None = None,
+        repository: Any = None,
+    ) -> dict[str, Any]:
+        """Remove a scan job from Scan Media workspace and purge its scan results."""
+        removed_ids: list[str] = []
+        resolved_scan_id = scan_id
+        with self._lock:
+            targets: list[ScanJob] = []
+            if job_id and job_id in self._jobs:
+                targets.append(self._jobs[job_id])
+            if scan_id:
+                for candidate in self._jobs.values():
+                    if candidate.scan_id == scan_id and candidate not in targets:
+                        targets.append(candidate)
+            for job in targets:
+                if job.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
+                    job.cancel_event.set()
+                    job.stop_reason = "deleted"
+                if resolved_scan_id is None and job.scan_id:
+                    resolved_scan_id = job.scan_id
+                self._jobs.pop(job.job_id, None)
+                if job.job_id in self._order:
+                    self._order.remove(job.job_id)
+                removed_ids.append(job.job_id)
+
+        repo = repository or self.repository
+        repo_deleted = False
+        if resolved_scan_id:
+            repo_deleted = repo.delete_workspace_scan(resolved_scan_id)
+
+        return {
+            "deleted": bool(removed_ids or repo_deleted),
+            "job_id": job_id,
+            "scan_id": resolved_scan_id,
+            "removed_job_ids": removed_ids,
+        }
+
+    def drop_jobs_for_scan_id(self, scan_id: str | None = None) -> int:
+        """Evict in-memory job snapshots matching ``scan_id`` (or all finished when None)."""
+        removed = 0
+        with self._lock:
+            if scan_id:
+                targets = [j.job_id for j in self._jobs.values() if j.scan_id == scan_id]
+            else:
+                targets = [
+                    j.job_id
+                    for j in self._jobs.values()
+                    if j.status not in (ScanStatus.QUEUED, ScanStatus.RUNNING)
+                ]
+            for jid in targets:
+                job = self._jobs.pop(jid, None)
+                if job and job.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
+                    job.cancel_event.set()
+                if jid in self._order:
+                    self._order.remove(jid)
+                removed += 1
+        return removed
 
     # ------------------------------------------------------------------ worker
     def _run(self, job: ScanJob, provider: Any, options: ScanOptions) -> None:
@@ -338,13 +421,18 @@ class ScanManager:
 
         def on_page(page: int, total_pages: int | None = None) -> None:
             job.progress.pages_fetched = max(job.progress.pages_fetched, page)
-            if total_pages is not None and total_pages > 0:
+            if total_pages is not None and total_pages > 0 and page <= total_pages:
                 job.progress.total_pages = total_pages
+            else:
+                job.progress.total_pages = None
             emit_progress()
 
         def on_total(
             total_posts: int | None = None,
             total_media: int | None = None,
+            *,
+            percent: float | None = None,
+            stage: str | None = None,
         ) -> None:
             if total_posts is not None and total_posts > 0:
                 job.progress.total_posts = max(
@@ -354,7 +442,17 @@ class ScanManager:
                 job.progress.total_media = max(
                     job.progress.total_media or 0, total_media
                 )
-            job.progress.phase = "hydrating" if job.progress.total_posts else "discovering"
+            if stage is not None:
+                job.progress.stage_label = stage or None
+            if percent is not None:
+                clamped = max(0, min(99, int(round(percent))))
+                job.progress.percent = max(job.progress.percent or 0, clamped)
+            has_known_work = bool(
+                job.progress.total_posts
+                or job.progress.total_media
+                or job.progress.percent is not None
+            )
+            job.progress.phase = "hydrating" if has_known_work else "discovering"
             emit_progress()
 
         def on_warning(message: str) -> None:
@@ -464,6 +562,7 @@ class ScanManager:
                 job.stop_reason = job.stop_reason or "cancelled"
             else:
                 job.stop_reason = job.stop_reason or "completed"
+                job.progress.percent = 100
         finally:
             flush_persist(force=True)
             job.finished_at = datetime.now(UTC)

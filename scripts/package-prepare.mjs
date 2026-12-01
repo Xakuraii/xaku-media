@@ -11,6 +11,7 @@
 
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { execSync } from "child_process";
 import { fileURLToPath } from "url";
 
@@ -20,6 +21,29 @@ const buildDir = path.join(rootDir, "build");
 
 function log(msg) {
   console.log(`[package-prepare] ${msg}`);
+}
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function copyFileIfChanged(src, dest, label) {
+  if (fs.existsSync(dest) && sha256File(src) === sha256File(dest)) {
+    log(`${label} already up to date (SHA-256 match); skipping overwrite.`);
+    return false;
+  }
+  try {
+    fs.copyFileSync(src, dest);
+    return true;
+  } catch (err) {
+    if (err && (err.code === "EBUSY" || err.code === "EPERM")) {
+      throw new Error(
+        `Cannot update ${label} (${dest}): file is locked by a running process (e.g. XakuMedia/Python). Close running instances and retry.`,
+        { cause: err }
+      );
+    }
+    throw err;
+  }
 }
 
 async function prepare() {
@@ -113,13 +137,17 @@ async function prepare() {
   }
   if (fs.existsSync(nativeDllSrc)) {
     log("Staging native PyO3 module _xaku_native.pyd...");
-    fs.copyFileSync(nativeDllSrc, nativePydDest);
+    copyFileIfChanged(nativeDllSrc, nativePydDest, "_xaku_native.pyd");
   } else if (!fs.existsSync(nativePydDest)) {
     console.warn("[package-prepare] WARNING: _xaku_native.pyd not found; packaged app will fall back to Python transfers.");
   }
   if (fs.existsSync(rustWorkerExeSrc)) {
     log("Staging Rust CLI worker xakumedia-worker.exe to build/bin/...");
-    fs.copyFileSync(rustWorkerExeSrc, path.join(binDir, "xakumedia-worker.exe"));
+    copyFileIfChanged(
+      rustWorkerExeSrc,
+      path.join(binDir, "xakumedia-worker.exe"),
+      "xakumedia-worker.exe"
+    );
   }
 
   // 4. Stage Standalone Python Runtime (build/python)

@@ -79,6 +79,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   default_video_resolution: "1080p",
   default_video_container: "mp4",
   default_image_format: "original",
+  chronological_date_naming: false,
   theme: "dark",
   log_level: "INFO",
 };
@@ -217,25 +218,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleFileImport = async () => {
-    if (!window.api?.selectCookieFile || !window.api?.importCookiesFile) return;
+    if (!window.api?.importCookiesFile) return;
     setAuthFeedback(null);
     try {
-      const filePath = await window.api.selectCookieFile();
-      if (!filePath) return;
-      const res = await window.api.importCookiesFile(filePath);
-      const profiles = res.profiles ?? [];
-      const primary = res.profile ?? profiles[0] ?? null;
-      const count = res.count ?? profiles.length;
-      if (!primary) throw new Error("No valid cookies found in the selected file.");
+      let filePaths: string[] = [];
+      if (window.api.selectCookieFiles) {
+        filePaths = await window.api.selectCookieFiles();
+      } else if (window.api.selectCookieFile) {
+        const single = await window.api.selectCookieFile();
+        if (single) filePaths = [single];
+      }
+      if (filePaths.length === 0) return;
+
+      const importedDomains = new Map<string, number>();
+      let totalProfiles = 0;
+      let totalCookies = 0;
+      const errors: string[] = [];
+
+      for (const filePath of filePaths) {
+        try {
+          const res = await window.api.importCookiesFile(filePath);
+          const profiles = res.profiles ?? (res.profile ? [res.profile] : []);
+          if (profiles.length === 0) {
+            errors.push(`${filePath.split(/[\\/]/).pop()}: no valid cookies`);
+            continue;
+          }
+          totalProfiles += res.count ?? profiles.length;
+          for (const p of profiles) {
+            totalCookies += p.cookie_count ?? 0;
+            importedDomains.set(p.domain, (importedDomains.get(p.domain) ?? 0) + 1);
+          }
+        } catch (err: any) {
+          const name = filePath.split(/[\\/]/).pop() || filePath;
+          errors.push(`${name}: ${err?.message || "import failed"}`);
+        }
+      }
+
+      if (totalProfiles === 0) {
+        throw new Error(errors[0] || "No valid cookies found in the selected file(s).");
+      }
+
+      const domainSummary = Array.from(importedDomains.entries())
+        .slice(0, 4)
+        .map(([dom, n]) => (n > 1 ? `${dom} ×${n}` : dom))
+        .join(", ");
+      const more = importedDomains.size > 4 ? ", …" : "";
+      const fileSummary = filePaths.length > 1 ? ` across ${filePaths.length} files` : "";
+      const warningSuffix = errors.length > 0 ? ` (${errors.length} failed: ${errors[0]})` : "";
+
       setAuthFeedback({
-        type: "success",
+        type: errors.length > 0 ? "error" : "success",
         message:
-          count > 1
-            ? `Imported ${count} site profiles (${profiles
-                .map((p) => p.domain)
-                .slice(0, 4)
-                .join(", ")}${count > 4 ? ", …" : ""}) from file.`
-            : `Imported ${primary.cookie_count} cookies for '${primary.domain}' from file.`,
+          totalProfiles > 1
+            ? `Imported ${totalProfiles} cookie profiles (${domainSummary}${more})${fileSummary}.${warningSuffix}`
+            : `Imported ${totalCookies} cookies for '${Array.from(importedDomains.keys())[0]}' from file.${warningSuffix}`,
       });
       await loadAuthData();
     } catch (err: any) {
@@ -868,6 +904,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <p className="text-[11px] text-muted font-mono">
           Original preserves original EXIF metadata, ICC color profiles, and native compression without alteration.
         </p>
+
+        <div className="pt-3 border-t border-hairline flex items-center justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold text-ink">
+              Include Post Date & Chronological Sequence Naming (Optional)
+            </p>
+            <p className="text-[11px] text-muted font-mono">
+              Includes publish/story date (YYYY-MM-DD) in filenames and keeps numbers strictly
+              ordered oldest-to-newest even when older posts are downloaded later.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(draft.chronological_date_naming)}
+            onClick={() =>
+              handleDraftChange({
+                chronological_date_naming: !draft.chronological_date_naming,
+              })
+            }
+            className={`px-3 py-1.5 rounded-lg border text-xs font-mono font-semibold transition-all shrink-0 ${
+              draft.chronological_date_naming
+                ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300"
+                : "bg-raised border-hairline text-muted hover:text-ink"
+            }`}
+          >
+            {draft.chronological_date_naming ? "Enabled" : "Off"}
+          </button>
+        </div>
       </section>
 
       {/* ========================================================================= */}
@@ -1010,7 +1075,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Manual Netscape File & Text Import</span>
                 </div>
                 <p className="text-[11px] text-muted font-mono">
-                  Import Netscape `.txt` cookies exported from browser extensions or paste raw headers.
+                  Import one or multiple Netscape `.txt` cookie files (including multiple accounts per platform) or paste raw headers.
                 </p>
                 <div className="flex items-center space-x-2 pt-1">
                   <button
@@ -1019,7 +1084,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="flex-1 px-3 py-1.5 bg-page hover:bg-raised border border-hairline text-ink/90 rounded-lg text-xs font-mono transition-colors flex items-center justify-center space-x-1.5"
                   >
                     <Upload className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                    <span>Import .txt File</span>
+                    <span>Import .txt File(s)</span>
                   </button>
                   <button
                     type="button"
@@ -1177,9 +1242,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 key={theme.id}
                 type="button"
-                onClick={(e) =>
-                  handleDraftChange({ theme: theme.id as any }, e.currentTarget)
-                }
+                onClick={(e) => {
+                  const chosenTheme = theme.id as "dark" | "light" | "system";
+                  setDraft((prev) => ({ ...prev, theme: chosenTheme }));
+                  setPrefs((prev) => ({ ...prev, theme: chosenTheme }));
+                  if (onThemeChange) {
+                    onThemeChange(chosenTheme, e.currentTarget);
+                  }
+                  window.api
+                    ?.updatePreferences?.({ theme: chosenTheme })
+                    .catch(() => undefined);
+                }}
                 className={`p-3 rounded-xl border text-left flex flex-col space-y-1 transition-all ${
                   (activeTheme ?? draft.theme) === theme.id
                     ? "bg-accent/10 border-accent/40 text-ink shadow-sm shadow-accent/10"
@@ -1294,7 +1367,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <span className="px-2.5 py-0.5 rounded text-xs font-mono bg-page border border-hairline text-ink/80">
-            Installed v{updateInfo?.currentVersion || systemInfo?.version || "1.5.0"}
+            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.0.0"}
           </span>
         </div>
 

@@ -855,19 +855,34 @@ impl TransferEngine {
         });
 
         let mut response = tokio::select! {
-            res = client.get(&req.url).headers(header_map.clone()).timeout(timeout).send() => {
-                res.map_err(|e| TransferFailure {
-                    error: if e.is_timeout() {
-                        format!("Connection timed out: {e}")
-                    } else {
-                        format!("Connection interrupted: {e}")
-                    },
-                    code: if e.is_timeout() { "NETWORK_TIMEOUT" } else { "DOWNLOAD_ERROR" },
-                    status_code: None,
-                    retry_after_seconds: None,
-                    transient: true,
-                    unlink_part: false,
-                })?
+            res = tokio::time::timeout(timeout, client.get(&req.url).headers(header_map.clone()).send()) => {
+                match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        return Err(TransferFailure {
+                            error: if e.is_timeout() {
+                                format!("Connection timed out: {e}")
+                            } else {
+                                format!("Connection interrupted: {e}")
+                            },
+                            code: if e.is_timeout() { "NETWORK_TIMEOUT" } else { "DOWNLOAD_ERROR" },
+                            status_code: None,
+                            retry_after_seconds: None,
+                            transient: true,
+                            unlink_part: false,
+                        });
+                    }
+                    Err(_) => {
+                        return Err(TransferFailure {
+                            error: "Connection timed out waiting for server response".into(),
+                            code: "NETWORK_TIMEOUT",
+                            status_code: None,
+                            retry_after_seconds: None,
+                            transient: true,
+                            unlink_part: false,
+                        });
+                    }
+                }
             }
             _ = ctrl.notify.notified() => {
                 return Err(TransferFailure {
@@ -894,24 +909,38 @@ impl TransferEngine {
             if cur_ua != alt {
                 if let Ok(val) = HeaderValue::from_str(alt) {
                     header_map.insert(USER_AGENT, val);
-                    response = client
-                        .get(&req.url)
-                        .headers(header_map)
-                        .timeout(timeout)
-                        .send()
-                        .await
-                        .map_err(|e| TransferFailure {
-                            error: format!("Connection interrupted: {e}"),
-                            code: if e.is_timeout() {
-                                "NETWORK_TIMEOUT"
-                            } else {
-                                "DOWNLOAD_ERROR"
-                            },
-                            status_code: None,
-                            retry_after_seconds: None,
-                            transient: true,
-                            unlink_part: false,
-                        })?;
+                    response = match tokio::time::timeout(
+                        timeout,
+                        client.get(&req.url).headers(header_map).send(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            return Err(TransferFailure {
+                                error: format!("Connection interrupted: {e}"),
+                                code: if e.is_timeout() {
+                                    "NETWORK_TIMEOUT"
+                                } else {
+                                    "DOWNLOAD_ERROR"
+                                },
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: false,
+                            });
+                        }
+                        Err(_) => {
+                            return Err(TransferFailure {
+                                error: "Connection timed out waiting for server response".into(),
+                                code: "NETWORK_TIMEOUT",
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: false,
+                            });
+                        }
+                    };
                 }
             }
         }

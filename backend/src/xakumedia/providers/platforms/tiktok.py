@@ -23,6 +23,9 @@ class TikTokProvider(YtDlpProvider):
     def match(cls, url: str) -> bool:
         return host_of(url) in TIKTOK_HOSTS
 
+    def _cookie_candidate_urls(self, url: str) -> tuple[str, ...]:
+        return (url, "https://www.tiktok.com/")
+
     def capabilities_for(self, url: str) -> ProviderCapabilities:
         caps = super().capabilities_for(url)
         caps.images = True

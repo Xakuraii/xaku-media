@@ -29,6 +29,7 @@ from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
 from ..base import (
     PageCallback,
+    StageProgressTracker,
     TotalCallback,
     WarningCallback,
     extract_published_timestamp,
@@ -579,91 +580,137 @@ class XProvider(GalleryDlProvider):
             on_total(1, None)
 
         try:
-            if target.scope == "profile" and target.username:
-                extractor = self._prepare_extractor(f"https://x.com/{target.username}/media")
-                # Resolve user existence upfront so invalid handles fail fast.
-                extractor.api.user_by_screen_name(target.username)
+            def _run_attempt(cpath: str | None, warn: WarningCallback) -> Iterator[Post]:
+                seen_tweet_ids.clear()
+                state.visited.clear()
 
-                # Pass 1: Photo + Video media timelines.
-                try:
-                    yield from self._consume_tweet_stream(
-                        extractor.api.user_media(target.username),
-                        source_url=target.canonical_url,
-                        target_handle=target.username,
-                        strict_author=True,
-                        options=options,
-                        cancel_event=cancel_event,
-                        on_page=on_page,
-                        state=state,
-                        seen_tweet_ids=seen_tweet_ids,
+                def _prep(target_url: str):
+                    with self._using_cookie_override(cpath):
+                        return self._prepare_extractor(target_url)
+
+                if target.scope == "profile" and target.username:
+                    extractor = _prep(f"https://x.com/{target.username}/media")
+                    # Resolve user existence upfront so invalid handles fail fast.
+                    user_info = extractor.api.user_by_screen_name(target.username)
+                    legacy_info = (
+                        user_info.get("legacy")
+                        if isinstance(user_info, dict)
+                        and isinstance(user_info.get("legacy"), dict)
+                        else user_info
                     )
-                except (AuthenticationError, AuthorizationError):
-                    raise
-                except Exception as exc:
-                    if state.posts_emitted == 0:
-                        raise
-                    warn(f"X media tab ended early for @{target.username}: {exc}")
+                    x_media_count = (
+                        legacy_info.get("media_count")
+                        if isinstance(legacy_info, dict)
+                        and isinstance(legacy_info.get("media_count"), int)
+                        else None
+                    )
+                    if on_total is not None and x_media_count and x_media_count > 0:
+                        cap = (
+                            min(x_media_count, options.max_posts)
+                            if options.max_posts
+                            else x_media_count
+                        )
+                        on_total(cap, None)
+                    tracker = StageProgressTracker(
+                        [("media", 75.0), ("timeline", 25.0)],
+                        on_total,
+                        options=options,
+                    )
 
-                # Pass 2: Original timeline catches pinned/omitted media tweets and articles.
-                if not cancel_event.is_set() and not state.limit_reached():
+                    # Pass 1: Photo + Video media timelines.
                     try:
-                        yield from self._consume_tweet_stream(
-                            extractor.api.user_original_timeline(target.username),
-                            source_url=target.canonical_url,
-                            target_handle=target.username,
-                            strict_author=True,
-                            options=options,
-                            cancel_event=cancel_event,
-                            on_page=on_page,
-                            state=state,
-                            seen_tweet_ids=seen_tweet_ids,
+                        yield from tracker.track(
+                            "media",
+                            self._consume_tweet_stream(
+                                extractor.api.user_media(target.username),
+                                source_url=target.canonical_url,
+                                target_handle=target.username,
+                                strict_author=True,
+                                options=options,
+                                cancel_event=cancel_event,
+                                on_page=on_page,
+                                state=state,
+                                seen_tweet_ids=seen_tweet_ids,
+                            ),
+                            state,
                         )
                     except (AuthenticationError, AuthorizationError):
-                        if state.posts_emitted == 0:
-                            raise
-                        warn(
-                            f"X timeline supplement stopped due to auth/rate limit "
-                            f"for @{target.username}."
-                        )
+                        raise
                     except Exception as exc:
                         if state.posts_emitted == 0:
                             raise
-                        warn(f"X timeline supplement ended early for @{target.username}: {exc}")
+                        warn(f"X media tab ended early for @{target.username}: {exc}")
 
-            elif target.scope == "status" and target.tweet_id:
-                extractor = self._prepare_extractor(target.canonical_url)
-                matched = False
-                for raw_tweet in extractor.api.tweet_detail(target.tweet_id):
-                    if not isinstance(raw_tweet, dict):
-                        continue
-                    unwrapped = _unwrap_tweet(raw_tweet)
-                    raw_legacy = unwrapped.get("legacy")
-                    legacy = raw_legacy if isinstance(raw_legacy, dict) else {}
-                    tid = str(unwrapped.get("rest_id") or legacy.get("id_str") or "")
-                    if tid != target.tweet_id:
-                        continue
-                    post = self._build_post_from_tweet(
-                        raw_tweet,
-                        source_url=target.canonical_url,
-                        target_handle=None,
-                        strict_author=False,
-                        options=options,
-                    )
-                    if post is not None:
-                        matched = True
-                        state.posts_emitted += 1
-                        state.media_count += len(post.media_items)
-                        yield post
-                        break
-                if not matched:
-                    yield from super()._discover(
+                    # Pass 2: Original timeline catches pinned/omitted media tweets and articles.
+                    if not cancel_event.is_set() and not state.limit_reached():
+                        try:
+                            yield from tracker.track(
+                                "timeline",
+                                self._consume_tweet_stream(
+                                    extractor.api.user_original_timeline(target.username),
+                                    source_url=target.canonical_url,
+                                    target_handle=target.username,
+                                    strict_author=True,
+                                    options=options,
+                                    cancel_event=cancel_event,
+                                    on_page=on_page,
+                                    state=state,
+                                    seen_tweet_ids=seen_tweet_ids,
+                                ),
+                                state,
+                            )
+                        except (AuthenticationError, AuthorizationError):
+                            if state.posts_emitted == 0:
+                                raise
+                            warn(
+                                f"X timeline supplement stopped due to auth/rate limit "
+                                f"for @{target.username}."
+                            )
+                        except Exception as exc:
+                            if state.posts_emitted == 0:
+                                raise
+                            warn(
+                                f"X timeline supplement ended early for @{target.username}: {exc}"
+                            )
+
+                elif target.scope == "status" and target.tweet_id:
+                    extractor = _prep(target.canonical_url)
+                    matched = False
+                    for raw_tweet in extractor.api.tweet_detail(target.tweet_id):
+                        if not isinstance(raw_tweet, dict):
+                            continue
+                        unwrapped = _unwrap_tweet(raw_tweet)
+                        raw_legacy = unwrapped.get("legacy")
+                        legacy = raw_legacy if isinstance(raw_legacy, dict) else {}
+                        tid = str(unwrapped.get("rest_id") or legacy.get("id_str") or "")
+                        if tid != target.tweet_id:
+                            continue
+                        post = self._build_post_from_tweet(
+                            raw_tweet,
+                            source_url=target.canonical_url,
+                            target_handle=None,
+                            strict_author=False,
+                            options=options,
+                        )
+                        if post is not None:
+                            matched = True
+                            state.posts_emitted += 1
+                            state.media_count += len(post.media_items)
+                            yield post
+                            break
+                    if not matched:
+                        yield from super(XProvider, self)._discover(
+                            target.canonical_url, cancel_event, warn, on_page, state, depth=0
+                        )
+
+                else:
+                    yield from super(XProvider, self)._discover(
                         target.canonical_url, cancel_event, warn, on_page, state, depth=0
                     )
 
-            else:
-                yield from super()._discover(
-                    target.canonical_url, cancel_event, warn, on_page, state, depth=0
-                )
+            yield from self._run_with_cookie_failover(
+                safe_url, state, cancel_event, _run_attempt, on_warning=warn
+            )
 
         except (AuthenticationError, AuthorizationError) as exc:
             raise self._explain(parse_gallery_dl_error(exc, safe_url), safe_url) from exc

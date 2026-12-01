@@ -10,19 +10,20 @@ export const FaqSection: React.FC = () => {
 
   const faqs: Array<{ q: string; a: React.ReactNode }> = [
     {
-      q: "Is XakuMedia free?",
-      a: "Yes — 100% free, local-first, and open-source with no subscriptions or ads.",
+      q: "Is XakuMedia free and open source?",
+      a: "Yes — 100% free, local-first, and MIT-licensed open source on GitHub with no subscriptions, telemetry, or ads.",
     },
     {
-      q: "How do Skip and Download Library work across PCs?",
-      a: "Each folder saves a small xakumedia-library.json file recording downloaded and skipped items. Copy your download folder to another PC and XakuMedia picks up right where you left off.",
+      q: "How do Skip, Download Library, and folder merging work?",
+      a: "Each folder stores a portable xakumedia-library.json file recording downloaded and skipped items. If a creator renames their username, use Download Library's Merge Folder action to combine the old and new folders cleanly without re-downloading existing media.",
     },
     {
-      q: "Why do some sites need cookies?",
+      q: "Why do some sites need cookies — and can I add multiple accounts?",
       a: (
         <>
-          Signed-in platforms require your session cookies. Import Netscape{" "}
-          <span className="font-mono text-ink">cookies.txt</span> in Settings → Session Credentials ({" "}
+          Signed-in platforms require your session cookies. Import one or multiple Netscape{" "}
+          <span className="font-mono text-ink">cookies.txt</span> files in Settings → Cookies &amp;
+          Sessions ({" "}
           <a href="#cookies" className="text-accent underline underline-offset-4">
             see guide
           </a>{" "}
@@ -35,7 +36,8 @@ export const FaqSection: React.FC = () => {
           >
             get extension
           </a>
-          ).
+          ). XakuMedia tries accessible accounts first and fails over across saved cookies
+          automatically.
         </>
       ),
     },
@@ -44,8 +46,8 @@ export const FaqSection: React.FC = () => {
       a: "The binary is not commercially code-signed yet. Click More info → Run anyway, or build directly from source on GitHub.",
     },
     {
-      q: "Do I need to install Python or FFmpeg?",
-      a: "No — Python 3.12 and FFmpeg are bundled inside both the installer and portable build.",
+      q: "Do I need to install Python, Rust, or FFmpeg?",
+      a: "No — the native Rust acceleration core, Python 3.12 runtime, and FFmpeg are bundled inside both the installer and portable build.",
     },
     {
       q: "What are the rules for responsible use?",

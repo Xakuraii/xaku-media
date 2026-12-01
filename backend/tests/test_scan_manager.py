@@ -292,3 +292,112 @@ def test_failed_scan_batch_is_retried_per_post(fake_manager, monkeypatch) -> Non
 
     assert len(repo.get_scan_posts(job["scan_id"])) == 5
     assert any(size == 1 for size in batch_sizes)
+
+
+def test_list_jobs_reannotates_completed_and_skipped_items(
+    fake_manager, tmp_path, monkeypatch
+) -> None:
+    """Tab switching reloads list_jobs with fresh downloaded and skipped statuses."""
+    from xakumedia.core.config import default_config
+    from xakumedia.downloader.library import record_download, record_skipped, unskip_items
+
+    monkeypatch.setattr(default_config, "download_dir", tmp_path)
+    manager, _ = fake_manager
+    job = manager.start("https://example.com/profile")
+    _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+
+    initial_jobs = manager.list_jobs()
+    first_item = initial_jobs[0]["posts"][0]["media_items"][0]
+    second_item = initial_jobs[0]["posts"][1]["media_items"][0]
+
+    from xakumedia.models.media import MediaItem
+
+    m1 = MediaItem.model_validate(first_item)
+    m2 = MediaItem.model_validate(second_item)
+    record_download(m1, tmp_path / "Example" / "creator" / "Images" / "test_1.jpg")
+    record_skipped([m2])
+
+    refreshed = manager.list_jobs()
+    assert refreshed[0]["posts"][0]["media_items"][0]["library_status"] == "downloaded"
+    assert refreshed[0]["posts"][1]["media_items"][0]["library_status"] == "skipped"
+
+    unskip_items([m2])
+    after_unskip = manager.list_jobs()
+    assert after_unskip[0]["posts"][1]["media_items"][0]["library_status"] is None
+
+
+def test_on_page_clears_stale_total_pages_when_stage_omits_total(fake_manager, monkeypatch) -> None:
+    """Subsequent indeterminate stages must clear an earlier stage's total_pages denominator."""
+    import threading
+
+    manager, _ = fake_manager
+    gate = threading.Event()
+    job_holder: dict[str, dict] = {}
+
+    class MultiStageProvider(FakeProvider):
+        def iter_posts(
+            self, url, options, cancel_event, on_page=None, on_warning=None, on_total=None
+        ):
+            gate.wait(2.0)
+            job_id = job_holder["job"]["job_id"]
+            if on_page:
+                on_page(2, 5)
+                snap_with_total = manager.get(job_id)
+                assert snap_with_total["progress"]["pages_fetched"] == 2
+                assert snap_with_total["progress"]["total_pages"] == 5
+
+                on_page(21)
+                snap_indeterminate = manager.get(job_id)
+                assert snap_indeterminate["progress"]["pages_fetched"] == 21
+                assert snap_indeterminate["progress"]["total_pages"] is None
+            yield from ()
+
+    monkeypatch.setattr(scan_module, "resolve_provider", lambda _url: MultiStageProvider())
+    job = manager.start("https://example.com/profile")
+    job_holder["job"] = job
+    gate.set()
+    _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+
+
+def test_stage_progress_tracker_monotonic_until_completion(fake_manager, monkeypatch) -> None:
+    """Multi-stage providers stay indeterminate until work activates, then climb to 100%."""
+    import threading
+
+    from xakumedia.providers.base import StageProgressTracker
+
+    manager, _ = fake_manager
+    gate = threading.Event()
+    job_holder: dict[str, dict] = {}
+
+    class TrackedProvider(FakeProvider):
+        def iter_posts(
+            self, url, options, cancel_event, on_page=None, on_warning=None, on_total=None
+        ):
+            gate.wait(2.0)
+            job_id = job_holder["job"]["job_id"]
+            tracker = StageProgressTracker([("reels", 40.0), ("photos", 60.0)], on_total)
+            tracker.enter("reels")
+            # Initial probe before discovering any items stays indeterminate
+            assert manager.get(job_id)["progress"]["percent"] is None
+
+            tracker.advance("reels", 0.5)
+            snap1 = manager.get(job_id)["progress"]
+            assert snap1["percent"] == 20
+            assert snap1["stage_label"] == "reels"
+            assert snap1["phase"] == "hydrating"
+
+            tracker.complete("reels")
+            tracker.enter("photos")
+            tracker.advance("photos", 0.5)
+            snap2 = manager.get(job_id)["progress"]
+            assert snap2["percent"] >= snap1["percent"]
+            assert snap2["stage_label"] == "photos"
+            assert snap2["percent"] < 100
+            yield from ()
+
+    monkeypatch.setattr(scan_module, "resolve_provider", lambda _url: TrackedProvider())
+    job = manager.start("https://example.com/profile")
+    job_holder["job"] = job
+    gate.set()
+    finished = _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+    assert finished["progress"]["percent"] == 100

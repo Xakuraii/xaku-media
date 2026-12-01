@@ -450,6 +450,16 @@ function registerIpcHandlers(): void {
     return pythonBridge.sendRequest("clear_scan_history", { scan_id: scanId });
   });
 
+  ipcMain.handle(
+    "python:deleteScan",
+    async (_event, params: { job_id?: string | null; scan_id?: string | null }) => {
+      return pythonBridge.sendRequest("delete_scan", {
+        job_id: params.job_id ?? null,
+        scan_id: params.scan_id ?? null,
+      });
+    }
+  );
+
   // Bulk discovery scan jobs. Starting a job returns immediately; posts and
   // progress arrive as scan:* notifications forwarded by the bridge.
   ipcMain.handle(
@@ -540,6 +550,29 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    "python:deleteLibraryUserFolder",
+    async (_event, userFolderPath: string) => {
+      const res = await pythonBridge.sendRequest("delete_library_user_folder", {
+        user_folder_path: userFolderPath,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    "python:mergeLibraryUserFolders",
+    async (_event, userFolderPaths: string[], targetUsername: string) => {
+      const res = await pythonBridge.sendRequest("merge_library_user_folders", {
+        user_folder_paths: userFolderPaths,
+        target_username: targetUsername,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+
   // Download Manager IPC Handlers
   ipcMain.handle(
     "python:startDownload",
@@ -589,6 +622,16 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("python:resumeAllDownloads", async () => {
     return pythonBridge.sendRequest("resume_all_downloads");
+  });
+
+  ipcMain.handle("python:retryDownload", async (_event, taskId: string) => {
+    return pythonBridge.sendRequest("retry_download", { task_id: taskId });
+  });
+
+  ipcMain.handle("python:retryAllDownloads", async (_event, includeCancelled?: boolean) => {
+    return pythonBridge.sendRequest("retry_all_downloads", {
+      include_cancelled: Boolean(includeCancelled),
+    });
   });
 
   ipcMain.handle("python:cancelAllDownloads", async () => {
@@ -888,8 +931,21 @@ function safeHttpsUrl(raw: unknown): string | null {
         html_url?: string;
         published_at?: string;
         body?: string;
+        draft?: boolean;
+        prerelease?: boolean;
         assets?: Array<{ name?: string; browser_download_url?: string }>;
       };
+      if (data.draft || data.prerelease) {
+        return {
+          currentVersion,
+          latestVersion: null,
+          hasUpdate: false,
+          status: "up_to_date",
+          releaseUrl: safeHttpsUrl(data.html_url) || GITHUB_RELEASES_PAGE,
+          downloadUrl: null,
+          assetName: null,
+        };
+      }
       const tag = (data.tag_name || "").trim();
       const latestVersion = tag ? tag.replace(/^v/i, "") : null;
       const hasUpdate = Boolean(latestVersion && compareSemver(currentVersion, latestVersion) > 0);
@@ -1041,6 +1097,26 @@ function safeHttpsUrl(raw: unknown): string | null {
     }
   );
 
+  ipcMain.handle(
+    "dialog:selectCookieFiles",
+    async (_event, defaultPath?: string): Promise<string[]> => {
+      const focusedWindow = BrowserWindow.getFocusedWindow() || mainWindow;
+      const result = await dialog.showOpenDialog(focusedWindow || (undefined as any), {
+        title: "Select One or More Netscape Cookie Files",
+        defaultPath: defaultPath || undefined,
+        properties: ["openFile", "multiSelections"],
+        filters: [
+          { name: "Cookie Files (*.txt)", extensions: ["txt"] },
+          { name: "All Files (*.*)", extensions: ["*"] },
+        ],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return [];
+      }
+      return result.filePaths;
+    }
+  );
+
   // Saved Sources & Incremental Rescan
   ipcMain.handle("python:saveSource", async (_event, sourceData: any) => {
     return pythonBridge.sendRequest("save_source", sourceData);
@@ -1071,6 +1147,10 @@ function safeHttpsUrl(raw: unknown): string | null {
       tag ? { tag } : {},
       EXTRACTION_TIMEOUT_MS
     );
+  });
+
+  ipcMain.handle("python:refreshSourceAvatar", async (_event, sourceId: string) => {
+    return pythonBridge.sendRequest("refresh_source_avatar", { source_id: sourceId });
   });
 }
 
@@ -1454,6 +1534,14 @@ app.whenReady().then(async () => {
 
   try {
     await pythonBridge.start();
+    try {
+      const startupPrefs = await pythonBridge.sendRequest<AppPreferences>("get_preferences");
+      if (startupPrefs?.theme) {
+        syncThemePreference(startupPrefs.theme);
+      }
+    } catch {
+      // Non-fatal: theme-cache.json remains authoritative until renderer loads prefs.
+    }
     try {
       const rec = await pythonBridge.sendRequest<any>("recover_interrupted_tasks", {});
       console.log(

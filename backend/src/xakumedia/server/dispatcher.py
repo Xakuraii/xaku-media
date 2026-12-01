@@ -238,9 +238,25 @@ class RpcDispatcher:
         def clear_scan_history_handler(params: dict[str, Any]) -> dict[str, Any]:
             scan_id = params.get("scan_id")
             from ..db import default_repository
+            from ..scanning import default_scan_manager
 
-            deleted = default_repository.clear_scan_history(scan_id)
+            repo = self.repository or default_repository
+            deleted = repo.clear_scan_history(scan_id)
+            default_scan_manager.drop_jobs_for_scan_id(scan_id)
             return {"deleted_count": deleted}
+
+        def delete_scan_handler(params: dict[str, Any]) -> dict[str, Any]:
+            job_id = params.get("job_id")
+            scan_id = params.get("scan_id")
+            if not job_id and not scan_id:
+                raise TypeError("Parameter 'job_id' or 'scan_id' is required.")
+            from ..scanning import default_scan_manager
+
+            return default_scan_manager.delete_job(
+                job_id=str(job_id) if job_id else None,
+                scan_id=str(scan_id) if scan_id else None,
+                repository=self.repository,
+            )
 
         def start_scan_handler(params: dict[str, Any]) -> dict[str, Any]:
             url = params.get("url")
@@ -491,6 +507,24 @@ class RpcDispatcher:
 
             count = default_download_manager.resume_all()
             return {"resumed_count": count}
+
+        def retry_download_handler(params: dict[str, Any]) -> dict[str, Any]:
+            task_id = params.get("task_id")
+            if not task_id or not isinstance(task_id, str):
+                raise TypeError("Parameter 'task_id' is required and must be a string.")
+
+            from ..downloader import default_download_manager
+
+            retried = default_download_manager.retry_download(task_id)
+            return {"task_id": task_id, "retried": retried}
+
+        def retry_all_downloads_handler(params: dict[str, Any]) -> dict[str, Any]:
+            include_cancelled = bool(params.get("include_cancelled", False))
+            from ..downloader import default_download_manager
+
+            return default_download_manager.retry_all_failed(
+                include_cancelled=include_cancelled
+            )
 
         def cancel_all_downloads_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..downloader import default_download_manager
@@ -860,14 +894,36 @@ class RpcDispatcher:
                 last_item_count=params.get("last_item_count", 0),
             )
             source = enrich_source_metadata(source, repository=repo, fetch_remote=True)
+            existing = repo.get_source_by_url(source.url)
+            if existing is not None and existing.id != source.id:
+                source.id = existing.id
+                source.tags = list(dict.fromkeys([*(existing.tags or []), *(source.tags or [])]))
+                source.created_at = existing.created_at
+                if not source.last_scanned_at:
+                    source.last_scanned_at = existing.last_scanned_at
+                source.last_item_count = max(
+                    int(source.last_item_count or 0),
+                    int(existing.last_item_count or 0),
+                )
+                if not source.thumbnail_url and existing.thumbnail_url:
+                    source.thumbnail_url = existing.thumbnail_url
+            cached_path = source.cached_avatar_path
             saved = repo.save_source(source)
+            if cached_path and not saved.cached_avatar_path:
+                saved.cached_avatar_path = cached_path
             return {"source": saved.model_dump()}
 
         def get_saved_sources_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
-            from ..sources.rescan import _is_usable_avatar_url, enrich_source_metadata
+            from ..sources.avatars import get_cached_avatar_path, prefetch_missing_avatars_async
+            from ..sources.rescan import (
+                _is_usable_avatar_url,
+                enrich_source_metadata,
+                repair_saved_facebook_sources,
+            )
 
             repo = self.repository or default_repository
+            repair_saved_facebook_sources(repo, fetch_remote=False)
             tag = params.get("tag")
             sources = repo.list_saved_sources(tag=tag)
             repaired: list[Any] = []
@@ -885,11 +941,15 @@ class RpcDispatcher:
                             s = repo.save_source(s)
                         except Exception:
                             pass
+                if not s.cached_avatar_path:
+                    s.cached_avatar_path = get_cached_avatar_path(s.url)
                 repaired.append(s)
+            prefetch_missing_avatars_async(repaired, max_count=12)
             return {"sources": [s.model_dump() for s in repaired], "count": len(repaired)}
 
         def get_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
+            from ..sources.avatars import get_cached_avatar_path
 
             repo = self.repository or default_repository
             source_id = params.get("source_id")
@@ -900,7 +960,20 @@ class RpcDispatcher:
                 s = repo.get_source_by_url(str(url))
             else:
                 raise TypeError("Parameter 'source_id' or 'url' is required.")
+            if s is not None and not s.cached_avatar_path:
+                s.cached_avatar_path = get_cached_avatar_path(s.url)
             return {"source": s.model_dump() if s else None}
+
+        def refresh_source_avatar_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..sources.rescan import refresh_source_avatar
+
+            repo = self.repository or default_repository
+            source_id = params.get("source_id")
+            if not source_id:
+                raise TypeError("Parameter 'source_id' is required.")
+            refreshed = refresh_source_avatar(str(source_id), repository=repo)
+            return {"source": refreshed.model_dump() if refreshed else None}
 
         def delete_saved_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -992,6 +1065,27 @@ class RpcDispatcher:
             removed = unskip_entry_by_id(folder, identity)
             return {"removed": removed, "identity": identity}
 
+        def delete_library_user_folder_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..downloader.library import delete_user_folder
+
+            user_folder_path = params.get("user_folder_path")
+            if not user_folder_path or not isinstance(user_folder_path, str):
+                raise TypeError("Parameter 'user_folder_path' is required and must be a string.")
+            repo = self.repository
+            return delete_user_folder(user_folder_path, repository=repo)
+
+        def merge_library_user_folders_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..downloader.library import merge_user_folders
+
+            user_folder_paths = params.get("user_folder_paths")
+            target_username = params.get("target_username")
+            if not isinstance(user_folder_paths, list) or len(user_folder_paths) < 2:
+                raise TypeError("Parameter 'user_folder_paths' must contain at least 2 paths.")
+            if not target_username or not isinstance(target_username, str):
+                raise TypeError("Parameter 'target_username' is required and must be a string.")
+            repo = self.repository
+            return merge_user_folders(user_folder_paths, target_username, repository=repo)
+
         self.register("ping", ping_handler)
         self.register("get_version", version_handler)
         self.register("get_system_info", system_info_handler)
@@ -1002,6 +1096,7 @@ class RpcDispatcher:
         self.register("get_scan_history", get_scan_history_handler)
         self.register("get_scan_items", get_scan_items_handler)
         self.register("clear_scan_history", clear_scan_history_handler)
+        self.register("delete_scan", delete_scan_handler)
         self.register("start_scan", start_scan_handler)
         self.register("cancel_scan", cancel_scan_handler)
         self.register("get_scan_status", get_scan_status_handler)
@@ -1027,6 +1122,8 @@ class RpcDispatcher:
         self.register("resume_download", resume_download_handler)
         self.register("pause_all_downloads", pause_all_downloads_handler)
         self.register("resume_all_downloads", resume_all_downloads_handler)
+        self.register("retry_download", retry_download_handler)
+        self.register("retry_all_downloads", retry_all_downloads_handler)
         self.register("cancel_all_downloads", cancel_all_downloads_handler)
         self.register("clear_completed_downloads", clear_completed_downloads_handler)
         self.register("set_download_concurrency", set_download_concurrency_handler)
@@ -1058,7 +1155,10 @@ class RpcDispatcher:
         self.register("delete_saved_source", delete_saved_source_handler)
         self.register("rescan_source", rescan_source_handler)
         self.register("rescan_all_sources", rescan_all_sources_handler)
+        self.register("refresh_source_avatar", refresh_source_avatar_handler)
         self.register("scan_download_library", scan_download_library_handler)
         self.register("delete_library_file", delete_library_file_handler)
         self.register("unskip_library_entry", unskip_library_entry_handler)
+        self.register("delete_library_user_folder", delete_library_user_folder_handler)
+        self.register("merge_library_user_folders", merge_library_user_folders_handler)
 

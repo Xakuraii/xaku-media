@@ -19,7 +19,7 @@ export const RequirementsSection: React.FC = () => {
       icon: Box,
       title: "Dependencies",
       main: "All bundled",
-      detail: "Python 3.12 and FFmpeg are already inside.",
+      detail: "Native Rust core, Python 3.12, and FFmpeg are already inside.",
     },
   ];
 

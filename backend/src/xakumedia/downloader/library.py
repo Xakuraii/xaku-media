@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Iterable
@@ -25,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..core.config import default_config
 from ..core.logging import get_logger
-from ..models.media import MediaItem
+from ..models.media import MediaItem, MediaType
 from ..utils.stable_ids import url_fingerprint
 
 logger = get_logger("downloader.library")
@@ -297,7 +298,7 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
 
 def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]:
     now = datetime.now(UTC).isoformat()
-    return {
+    entry: dict[str, Any] = {
         "identity": media_identity(item),
         "status": status,
         "media_type": str(item.media_type),
@@ -312,6 +313,24 @@ def _entry(item: MediaItem, status: str, filename: str | None) -> dict[str, Any]
         "filename": filename,
         "updated_at": now,
     }
+    pub_ts = (item.metadata_extra or {}).get("published_timestamp")
+    if isinstance(pub_ts, (int, float)) and pub_ts > 0:
+        entry["published_timestamp"] = float(pub_ts)
+    return entry
+
+
+def manifest_timestamps_by_filename(directory: Path | str) -> dict[str, float]:
+    """Return ``{filename: published_timestamp}`` from the folder manifest."""
+    data = load_manifest(directory)
+    result: dict[str, float] = {}
+    for entry in (data.get("items") or {}).values():
+        if not isinstance(entry, dict) or entry.get("status") != "downloaded":
+            continue
+        fname = entry.get("filename")
+        ts = entry.get("published_timestamp")
+        if isinstance(fname, str) and fname and isinstance(ts, (int, float)) and ts > 0:
+            result[fname] = float(ts)
+    return result
 
 
 def _record(directory: Path, item: MediaItem, status: str, filename: str | None) -> str:
@@ -903,8 +922,11 @@ def annotate_items(
             )
             if isinstance(matched_entry, dict):
                 status = matched_entry.get("status")
-                if status in {"downloaded", "skipped"}:
-                    item.library_status = status
+                item.library_status = (
+                    status if status in {"downloaded", "skipped"} else None
+                )
+            else:
+                item.library_status = None
         except Exception as exc:
             logger.debug(f"Could not annotate media library status: {exc}")
 
@@ -1298,15 +1320,383 @@ def scan_download_library(
     }
 
 
+def _invalidate_manifest_tree(folder: Path) -> None:
+    """Drop cached manifest snapshots for ``folder`` and any of its subdirectories."""
+    prefix = str(folder.resolve()).rstrip("\\/")
+    prefix_slash = prefix + os.sep
+    with _MANIFEST_CACHE_LOCK:
+        stale = [
+            key
+            for key in _MANIFEST_CACHE
+            if key == prefix or key.startswith(prefix_slash)
+        ]
+        for key in stale:
+            _MANIFEST_CACHE.pop(key, None)
+
+
+def _assert_user_folder(
+    user_folder_path: Path | str,
+    base_dir: Path | str | None = None,
+) -> tuple[Path, Path, str, str]:
+    """Validate that ``user_folder_path`` points strictly to ``<root>/<Platform>/<user>``."""
+    from ..utils.paths import validate_destination_path
+
+    root = (Path(base_dir) if base_dir else default_config.download_dir).resolve()
+    validated = validate_destination_path(Path(user_folder_path), root)
+    rel = validated.resolve().relative_to(root)
+    if len(rel.parts) != 2:
+        raise ValueError(
+            "Expected a user folder path under '<download_dir>/<Platform>/<User>', "
+            f"got '{validated}'."
+        )
+    return validated.resolve(), root, rel.parts[0], rel.parts[1]
+
+
+def delete_user_folder(
+    user_folder_path: Path | str,
+    *,
+    base_dir: Path | str | None = None,
+    repository: Any | None = None,
+) -> dict[str, Any]:
+    """Permanently delete a whole user folder (media files, JSON manifests, and DB records)."""
+    from ..db import default_repository
+    from ..db.connection import get_db_session
+
+    flush_manifest_writes()
+    target, _root, platform_name, user_name = _assert_user_folder(user_folder_path, base_dir)
+    repo = repository or default_repository
+
+    prefix_norm = str(target).rstrip("\\/") + os.sep
+    prefix_fwd = target.as_posix().rstrip("/") + "/"
+    removed_db = 0
+    try:
+        with get_db_session(repo.db_path) as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM download_tasks
+                WHERE destination_path = ?
+                   OR destination_path LIKE ?
+                   OR destination_path LIKE ?
+                """,
+                (str(target), f"{prefix_norm}%", f"{prefix_fwd}%"),
+            )
+            removed_db = max(cursor.rowcount, 0)
+    except Exception as exc:
+        logger.debug("Could not prune download_tasks for deleted user folder %s: %s", target, exc)
+
+    _invalidate_manifest_tree(target)
+    deleted = False
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"User folder path is not a directory: '{target}'.")
+        shutil.rmtree(target)
+        deleted = True
+
+    return {
+        "deleted": deleted,
+        "user_path": str(target),
+        "platform": platform_name,
+        "user": user_name,
+        "removed_db_tasks": removed_db,
+    }
+
+
+def _merge_manifest_entry(
+    target_items: dict[str, dict[str, Any]],
+    identity: str,
+    entry: dict[str, Any],
+) -> None:
+    """Merge a manifest item into ``target_items``, preferring ``downloaded`` over ``skipped``."""
+    incoming = dict(entry)
+    existing = target_items.get(identity)
+    if existing is None:
+        target_items[identity] = incoming
+        return
+    if existing.get("status") != "downloaded" and incoming.get("status") == "downloaded":
+        target_items[identity] = incoming
+        return
+    for key in ("original_url", "post_url", "provider_media_id", "published_timestamp", "title"):
+        if existing.get(key) is None and incoming.get(key) is not None:
+            existing[key] = incoming[key]
+
+
+def _kind_name_to_media_type(kind_name: str, suffix: str = "") -> MediaType:
+    lowered = kind_name.lower()
+    if lowered == "videos":
+        return MediaType.VIDEO
+    if lowered == "audio":
+        return MediaType.AUDIO
+    if lowered == "images":
+        return MediaType.IMAGE
+    inferred = _infer_media_type(kind_name, suffix)
+    if inferred == "video":
+        return MediaType.VIDEO
+    if inferred == "audio":
+        return MediaType.AUDIO
+    return MediaType.IMAGE
+
+
+def merge_user_folders(
+    user_folder_paths: list[Path | str],
+    target_username: str,
+    *,
+    base_dir: Path | str | None = None,
+    repository: Any | None = None,
+) -> dict[str, Any]:
+    """Merge two or more user folders under one platform into a single unified user folder.
+
+    Moves and renames all media files using sequential naming for ``target_username``,
+    merges all ``xakumedia-library.json`` manifest entries (both downloaded and skipped),
+    remaps ``download_tasks.destination_path`` in SQLite, and removes merged old folders.
+    """
+    from ..db import default_repository
+    from ..models.media import MediaType as _MediaType
+    from ..utils.naming import (
+        SEQUENCE_PATTERN,
+        format_published_date_utc,
+        format_sequential_filename,
+        get_next_sequence_number,
+        resequence_chronological_files,
+        sanitize_username,
+    )
+    from ..utils.paths import validate_destination_path
+
+    if not user_folder_paths or len(user_folder_paths) < 2:
+        raise ValueError("Select at least two user folders to merge.")
+
+    flush_manifest_writes()
+    sources: list[Path] = []
+    seen_resolved: set[Path] = set()
+    platform_name: str | None = None
+    root_path: Path | None = None
+
+    for raw_path in user_folder_paths:
+        validated, root, plat, _user = _assert_user_folder(raw_path, base_dir)
+        if not validated.exists() or not validated.is_dir():
+            raise FileNotFoundError(f"User folder does not exist: '{validated}'.")
+        if platform_name is None:
+            platform_name = plat
+            root_path = root
+        elif plat.lower() != platform_name.lower():
+            raise ValueError(
+                f"Cannot merge folders across different platforms ('{platform_name}' vs '{plat}')."
+            )
+        if validated not in seen_resolved:
+            seen_resolved.add(validated)
+            sources.append(validated)
+
+    if len(sources) < 2 or platform_name is None or root_path is None:
+        raise ValueError("Select at least two distinct user folders to merge.")
+
+    safe_target = sanitize_username(target_username.strip(), fallback="")
+    if not safe_target:
+        raise ValueError("Please enter a valid target folder name.")
+
+    target_user_dir = validate_destination_path(
+        root_path / platform_name / safe_target, root_path
+    ).resolve()
+    target_user_dir.mkdir(parents=True, exist_ok=True)
+
+    ordered_sources = sorted(
+        sources,
+        key=lambda p: (0 if p == target_user_dir else 1),
+    )
+
+    kind_names: list[str] = []
+    seen_kinds: set[str] = set()
+    for src_dir in ordered_sources:
+        for child in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir() and not child.name.startswith(".") and child.name not in seen_kinds:
+                seen_kinds.add(child.name)
+                kind_names.append(child.name)
+    if target_user_dir.is_dir():
+        for child in sorted(target_user_dir.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir() and not child.name.startswith(".") and child.name not in seen_kinds:
+                seen_kinds.add(child.name)
+                kind_names.append(child.name)
+
+    files_moved = 0
+    total_manifest_entries = 0
+    old_to_new_path: dict[str, str] = {}
+
+    for kind_name in kind_names:
+        dest_kind_dir = target_user_dir / kind_name
+        dest_kind_dir.mkdir(parents=True, exist_ok=True)
+        merged_items: dict[str, dict[str, Any]] = {}
+        timestamps_by_filename: dict[str, float] = {}
+
+        if target_user_dir not in ordered_sources and manifest_path(dest_kind_dir).is_file():
+            preexisting = load_manifest(dest_kind_dir)
+            for ident, entry in (preexisting.get("items") or {}).items():
+                if isinstance(entry, dict):
+                    _merge_manifest_entry(merged_items, ident, entry)
+                    fname = entry.get("filename")
+                    ts_val = entry.get("published_timestamp")
+                    if isinstance(fname, str) and isinstance(ts_val, (int, float)) and ts_val > 0:
+                        timestamps_by_filename[fname] = float(ts_val)
+
+        with _dir_lock(dest_kind_dir):
+            for src_dir in ordered_sources:
+                src_kind_dir = src_dir / kind_name
+                if not src_kind_dir.is_dir():
+                    continue
+                src_manifest = load_manifest(src_kind_dir)
+                src_items = src_manifest.get("items") or {}
+                entries_by_file: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+                for ident, entry in src_items.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    fname = entry.get("filename")
+                    if entry.get("status") == "skipped" or not isinstance(fname, str) or not fname:
+                        _merge_manifest_entry(merged_items, ident, entry)
+                    else:
+                        entries_by_file.setdefault(fname, []).append((ident, entry))
+
+                def _file_sort_key(path: Path) -> tuple[int, int, str]:
+                    m = SEQUENCE_PATTERN.match(path.name)
+                    if m:
+                        try:
+                            return (0, int(m.group("num")), path.name.lower())
+                        except ValueError:
+                            pass
+                    return (1, 0, path.name.lower())
+
+                disk_files = sorted(
+                    (
+                        p
+                        for p in src_kind_dir.iterdir()
+                        if p.is_file()
+                        and p.name != MANIFEST_FILENAME
+                        and not p.name.endswith(".part")
+                    ),
+                    key=_file_sort_key,
+                )
+
+                in_place_dir = src_kind_dir.resolve() == dest_kind_dir.resolve()
+                for src_file in disk_files:
+                    file_media_type = _kind_name_to_media_type(kind_name, src_file.suffix)
+                    file_entries = entries_by_file.get(src_file.name, [])
+                    seq_match = SEQUENCE_PATTERN.match(src_file.name)
+                    already_target_named = (
+                        in_place_dir
+                        and seq_match is not None
+                        and seq_match.group("username").lower() == safe_target.lower()
+                    )
+
+                    if already_target_named:
+                        dest_file = src_file
+                    else:
+                        pub_date: str | None = (
+                            seq_match.group("date")
+                            if seq_match and seq_match.group("date")
+                            else None
+                        )
+                        if not pub_date:
+                            for _ident, ent in file_entries:
+                                pub_date = format_published_date_utc(ent.get("published_timestamp"))
+                                if pub_date:
+                                    break
+                        ext = src_file.suffix.lstrip(".") or "bin"
+                        seq = get_next_sequence_number(dest_kind_dir, safe_target, file_media_type)
+                        candidate_name = format_sequential_filename(
+                            safe_target,
+                            file_media_type,
+                            seq,
+                            ext,
+                            published_date=pub_date,
+                        )
+                        dest_file = dest_kind_dir / candidate_name
+                        while dest_file.exists():
+                            seq += 1
+                            candidate_name = format_sequential_filename(
+                                safe_target,
+                                file_media_type,
+                                seq,
+                                ext,
+                                published_date=pub_date,
+                            )
+                            dest_file = dest_kind_dir / candidate_name
+                        shutil.move(str(src_file), str(dest_file))
+                        old_to_new_path[str(src_file)] = str(dest_file)
+                        files_moved += 1
+
+                    for ident, ent in file_entries:
+                        updated_ent = dict(ent)
+                        updated_ent["filename"] = dest_file.name
+                        _merge_manifest_entry(merged_items, ident, updated_ent)
+                        ts_val = updated_ent.get("published_timestamp")
+                        if isinstance(ts_val, (int, float)) and ts_val > 0:
+                            timestamps_by_filename[dest_file.name] = float(ts_val)
+
+            if merged_items or any(
+                p.is_file() and p.name != MANIFEST_FILENAME for p in dest_kind_dir.iterdir()
+            ):
+                _write_manifest(
+                    dest_kind_dir,
+                    {"version": MANIFEST_VERSION, "items": merged_items},
+                )
+                total_manifest_entries += len(merged_items)
+
+        if default_config.chronological_date_naming:
+            kind_mt = _kind_name_to_media_type(kind_name)
+            if isinstance(kind_mt, _MediaType):
+                renamed = resequence_chronological_files(
+                    dest_kind_dir,
+                    safe_target,
+                    kind_mt,
+                    timestamps_by_filename=timestamps_by_filename,
+                )
+                if renamed:
+                    apply_renames(renamed)
+                    inverse_paths = {new_s: old_s for old_s, new_s in old_to_new_path.items()}
+                    for old_p, new_p in renamed:
+                        old_s = str(old_p)
+                        new_s = str(new_p)
+                        orig_s = inverse_paths.pop(old_s, old_s)
+                        old_to_new_path[orig_s] = new_s
+                        inverse_paths[new_s] = orig_s
+
+    repo = repository or default_repository
+    remapped_db = 0
+    if old_to_new_path:
+        try:
+            remapped_db = repo.remap_download_paths(old_to_new_path)
+        except Exception as exc:
+            logger.debug("Could not remap download_tasks during folder merge: %s", exc)
+
+    deleted_sources: list[str] = []
+    for src_dir in sources:
+        if src_dir.resolve() == target_user_dir.resolve():
+            continue
+        _invalidate_manifest_tree(src_dir)
+        if src_dir.exists() and src_dir.is_dir():
+            shutil.rmtree(src_dir)
+            deleted_sources.append(str(src_dir))
+
+    _invalidate_manifest_tree(target_user_dir)
+    return {
+        "merged": True,
+        "platform": platform_name,
+        "target_username": safe_target,
+        "target_path": str(target_user_dir),
+        "deleted_sources": deleted_sources,
+        "files_moved": files_moved,
+        "manifest_entries": total_manifest_entries,
+        "remapped_db_tasks": remapped_db,
+    }
+
+
 __all__ = [
     "MANIFEST_FILENAME",
     "annotate_items",
     "apply_renames",
+    "delete_user_folder",
     "enqueue_record_download",
     "flush_manifest_writes",
     "load_manifest",
     "manifest_path",
     "media_identity",
+    "merge_user_folders",
     "record_download",
     "record_downloads_batch",
     "record_skipped",

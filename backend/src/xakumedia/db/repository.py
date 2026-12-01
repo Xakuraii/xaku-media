@@ -498,6 +498,7 @@ class MediaRepository:
                     s.pages_fetched,
                     s.stop_reason,
                     s.completed_at,
+                    COALESCE(s.hidden_from_scan_media, 0) AS hidden_from_scan_media,
                     (
                         SELECT m.thumbnail_url
                         FROM scan_history_items shi
@@ -552,24 +553,59 @@ class MediaRepository:
         finally:
             conn.close()
 
+    def _cleanup_orphaned_scan_records(self, conn: sqlite3.Connection) -> None:
+        """Delete orphaned posts and unsaved media rows not kept by downloads or remaining scans."""
+        conn.execute(
+            """
+            DELETE FROM posts
+            WHERE id NOT IN (SELECT DISTINCT post_id FROM scan_history_posts)
+              AND id NOT IN (
+                  SELECT DISTINCT post_id FROM media_items
+                  WHERE post_id IS NOT NULL
+                    AND (
+                        is_saved = 1
+                        OR id IN (SELECT media_id FROM download_tasks)
+                        OR id IN (SELECT media_id FROM scan_history_items)
+                    )
+              )
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM media_items
+            WHERE is_saved = 0
+              AND id NOT IN (SELECT media_id FROM scan_history_items)
+              AND id NOT IN (SELECT media_id FROM download_tasks)
+              AND (post_id IS NULL OR post_id NOT IN (SELECT post_id FROM scan_history_posts))
+            """
+        )
+
+    def delete_workspace_scan(self, scan_id: str) -> bool:
+        """Remove scan results from Scan Media while retaining the Scan History row."""
+        with get_db_session(self.db_path) as conn:
+            conn.execute("DELETE FROM scan_history_posts WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM scan_history_items WHERE scan_id = ?", (scan_id,))
+            self._cleanup_orphaned_scan_records(conn)
+            cursor = conn.execute(
+                "UPDATE scan_history SET hidden_from_scan_media = 1 WHERE id = ?",
+                (scan_id,),
+            )
+            return cursor.rowcount > 0
+
     def clear_scan_history(self, scan_id: str | None = None) -> int:
         """Delete specific scan history record or clear all non-saved scan records."""
         with get_db_session(self.db_path) as conn:
             if scan_id:
+                conn.execute("DELETE FROM scan_history_posts WHERE scan_id = ?", (scan_id,))
+                conn.execute("DELETE FROM scan_history_items WHERE scan_id = ?", (scan_id,))
                 cursor = conn.execute("DELETE FROM scan_history WHERE id = ?", (scan_id,))
                 deleted = cursor.rowcount
             else:
+                conn.execute("DELETE FROM scan_history_posts")
+                conn.execute("DELETE FROM scan_history_items")
                 cursor = conn.execute("DELETE FROM scan_history")
                 deleted = cursor.rowcount
-                # Clean up orphaned unsaved media items
-                conn.execute(
-                    """
-                    DELETE FROM media_items
-                    WHERE is_saved = 0
-                      AND id NOT IN (SELECT media_id FROM scan_history_items)
-                      AND id NOT IN (SELECT media_id FROM download_tasks)
-                    """
-                )
+            self._cleanup_orphaned_scan_records(conn)
         return deleted
 
     def _resolve_canonical_media_ids(
@@ -1157,6 +1193,7 @@ class MediaRepository:
             "default_image_format": default_config.default_image_format.value
             if hasattr(default_config.default_image_format, "value")
             else str(default_config.default_image_format),
+            "chronological_date_naming": default_config.chronological_date_naming,
             "theme": default_config.theme,
             "log_level": default_config.log_level,
             "cookie_browser": "chrome",
@@ -1193,6 +1230,8 @@ class MediaRepository:
                 validated[k] = VideoContainer(str(v)).value
             elif k == "default_image_format":
                 validated[k] = ImageFormat(str(v)).value
+            elif k == "chronological_date_naming":
+                validated[k] = bool(v)
             elif k == "theme":
                 if str(v) not in ("dark", "light", "system"):
                     raise ValueError(f"Invalid theme: {v}")
@@ -1237,6 +1276,7 @@ class MediaRepository:
         default_config.default_video_resolution = VideoResolution.RES_1080P
         default_config.default_video_container = VideoContainer.MP4
         default_config.default_image_format = ImageFormat.ORIGINAL
+        default_config.chronological_date_naming = False
         default_config.theme = "dark"
         default_config.log_level = "INFO"
 
@@ -1297,6 +1337,11 @@ class MediaRepository:
         if "max_retries" in preferences:
             default_config.max_retries = int(preferences["max_retries"])
         if "request_timeout_seconds" in preferences:
+            default_config.request_timeout_seconds = float(preferences["request_timeout_seconds"])
+        if "chronological_date_naming" in preferences:
+            default_config.chronological_date_naming = bool(
+                preferences["chronological_date_naming"]
+            )
             default_config.request_timeout_seconds = float(preferences["request_timeout_seconds"])
         if "default_video_resolution" in preferences:
             try:
@@ -1383,8 +1428,8 @@ class MediaRepository:
                 updated_at=row["updated_at"],
             )
 
-    def get_cookie_profile_for_domain(self, domain: str) -> Any | None:
-        """Find the active cookie profile matching a domain or parent domain."""
+    def get_cookie_profiles_for_domain(self, domain: str) -> list[Any]:
+        """Return all active cookie profiles matching a domain or parent domain."""
         from ..auth.headers import extract_domain_from_url
 
         clean_dom = extract_domain_from_url(domain)
@@ -1395,11 +1440,23 @@ class MediaRepository:
             parts.pop(0)
 
         profiles = self.list_cookie_profiles()
+        matched: list[Any] = []
+        seen_keys: set[str] = set()
         for cand in candidates:
             for profile in profiles:
-                if profile.domain == cand:
-                    return profile
-        return None
+                if profile.domain != cand or not profile.cookie_file_path:
+                    continue
+                dedupe_key = str(profile.cookie_file_path)
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                matched.append(profile)
+        return matched
+
+    def get_cookie_profile_for_domain(self, domain: str) -> Any | None:
+        """Find the active cookie profile matching a domain or parent domain."""
+        profiles = self.get_cookie_profiles_for_domain(domain)
+        return profiles[0] if profiles else None
 
     def list_cookie_profiles(self) -> list[Any]:
         """Return all saved cookie profiles ordered by updated timestamp."""

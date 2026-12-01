@@ -1,102 +1,67 @@
-# XakuMedia v0.1.0 — Production Release Notes
+# XakuMedia v2.0.0 — Major Release Notes
 
-**Release Date:** November 12, 2026  
-**Identity:** Developed under the **XAKURAII** identity.  
+**Release Date:** December 1, 2026  
+**Maintainer:** Xakuraii (`XAKURAII`)  
 **Target Platform:** Windows 11 / Windows 10 (64-bit)  
+**License:** MIT License  
 
 ---
 
 ## 1. Executive Summary
 
-We are proud to announce the **v0.1.0 Production Release** of **XakuMedia**, a local-first Windows desktop bulk media downloader.
+**XakuMedia v2.0.0** is a major release combining a hybrid **Rust + Python** native core, multi-account cookie failover across all five flagship platforms, complete Facebook Stories/Highlights/Photo/Album discovery, TikTok & Instagram Stories, virtualized 60 FPS media grids, real-percentage multi-stage scan progress, and Download Library folder merging.
 
-XakuMedia was built from the ground up to solve the friction of discovering, organizing, and batch-downloading publicly accessible media. It replaces ad-ridden web downloaders and flaky browser extensions with a high-performance desktop application featuring local SQLite metadata storage, zero cloud dependencies, and process isolation.
-
----
-
-## 2. Key Capabilities & Feature Highlights
-
-### 🔍 Progressive URL Scanning & Multi-Provider Extraction
-- **Direct Resource Scanner:** Probes HTTP `HEAD`/`Range GET` headers to discover direct image and video files without downloading complete bodies.
-- **`yt-dlp` Video Extraction:** Detects native video resolutions (up to 4K/1080p), containers (`mp4`, `webm`, `mkv`), video/audio codecs, and stream merging requirements.
-- **`gallery-dl` Album Extraction:** Discovers multi-item galleries, albums, and collections without polluting standard I/O channels.
-- **SSRF Hardened:** Multi-format IP literal parser rejects private RFC 1918 addresses, loopbacks, link-local, non-global CGNAT (`100.64.0.0/10`), cloud instance metadata endpoints, and blocked internal TLDs.
-
-### 📥 High-Performance Download Manager & Resumption
-- **Worker Slot Scheduling:** Strict concurrency bounds (configurable 1–10 simultaneous downloads, default 4). Remaining tasks queue safely without OS socket exhaustion.
-- **HTTP Range Resumption:** Seamlessly resumes partially downloaded `.part` files via `Range: bytes={offset}-` headers.
-- **Non-Destructive Sequential Naming:** Automatically divides downloads into `videos/` and `images/` folders with sequential indices (`{username}_vdo_001.mp4`, `{username}_img_001.jpg`). Never overwrites user files on disk.
-- **Token-Bucket Bandwidth Throttling:** Dynamic download speed limits (e.g., 500 KB/s, 2 MB/s, 10 MB/s, Unlimited) shared across all concurrent worker threads with micro-slice sleep scheduling.
-
-### 🎞️ Stream Merging & Technical Media Inspection
-- **Dynamic FFmpeg/FFprobe Discovery:** Auto-detects local FFmpeg installations or bundled binaries.
-- **Lossless Stream Multiplexing:** Merges high-definition video-only and audio-only streams using copy mode (`-c copy`) without CPU-intensive re-encoding.
-- **Container Format Conversion:** Optional post-download conversion between MP4, WebM, MKV, MP3, and AAC.
-
-### 🖼️ In-App Preview & Media Library
-- **Integrated Video/Audio Player:** Modal media player with progress bar, volume controls, and loop toggle.
-- **High-Resolution Lightbox:** Image lightbox supporting keyboard navigation (Escape, +/-, 0, R), zoom (25%–400%), and 90° rotation.
-- **Media Library Search & Sorting:** Real-time query search, container filters, and 5-way sorting (`newest`, `oldest`, `title`, `size_desc`, `size_asc`).
-- **Pillow & FFmpeg Thumbnail Caching:** Generates and caches lightweight local thumbnails to eliminate remote image loading overhead.
-
-### 🔐 Session Credentials & Cookie Management
-- **Netscape Cookie Import:** Fault-tolerant parser supporting `#HttpOnly_` prefixes and standard 7-field formats.
-- **Automated Browser Cookie Extraction:** Imports cookies directly from local browsers (`Chrome`, `Edge`, `Firefox`, `Brave`, `Opera`, `Vivaldi`) using DPAPI decryption.
-- **Subdomain-Hierarchical Headers:** Merges domain-specific request headers across all extraction and download streams.
-
-### 📑 Saved Sources & Differential Rescanning
-- **One-Click Source Bookmarking:** Bookmark channels, profiles, and feeds with custom tags.
-- **Incremental Rescan:** Differential engine compares discovered URLs against local database records in $O(1)$ time, allowing 1-click batch download of only new items.
-
-### 🛡️ Crash Recovery & Fault Tolerance
-- **Automatic Startup Audit:** Scans SQLite for uncompleted tasks, reconciles against `.part` files on disk, and resumes or marks tasks ready.
-- **Staging Cleanup:** Orphaned or corrupted intermediate files are automatically cleaned up.
+It builds on the local-first SQLite + `xakumedia-library.json` foundation with zero telemetry, zero cloud accounts, lossless FFmpeg `-c copy` stream merging, and standalone Windows distribution packages.
 
 ---
 
-## 3. Performance Benchmarks
+## 2. Highlights & New Capabilities in v2.0.0
 
-All performance metrics were verified using automated benchmark suites:
+### Hybrid Rust + Python Acceleration (`_xaku_native.pyd`)
+- **Native PyO3 Extension (`engine-rs`):** Multi-threaded HTTP range downloads (`reqwest` + `tokio`), fast local directory/JSON manifest indexing (`rayon`), and XML DASH MPD parsing (`quick-xml`) with transparent Python fallback.
+- **SQLite Pooling & Coalesced Manifests:** Batched library writes and pooled SQLite WAL access reduce overhead on multi-thousand-item creator libraries.
 
-| Operation | Scale | Latency |
-| :--- | :--- | :--- |
-| **Batch Media Persistence** | 1,000 items in SQLite | **12ms – 18ms** (Single `executemany` transaction) |
-| **Batch Queue Enqueue** | 1,000 download tasks | **< 0.35s** (persisted and scheduled) |
-| **Library Task Status Lookup** | 1,000 items $\times$ 1,000 tasks | **< 1ms** ($O(1)$ `useMemo` hash map) |
-| **Gallery DOM Rendering** | 1,000 items album | **60 FPS** (48 items/page windowing) |
-| **Memory Footprint During Transit** | 4 GB video stream | **< 1 MB RAM** (64 KB chunked disk streaming) |
+### Multi-File Cookie Import & 5-Platform Failover
+- **Batch Cookie Import:** Multi-select Netscape `.txt` files at once in **Settings → Cookies & Sessions** (`Import .txt File(s)`), retaining multiple separate accounts per platform instead of overwriting older entries.
+- **Smart Account Ranking & Sequential Failover:**
+  - **Facebook** pre-warms saved cookie profiles, prioritizes unlocked/accessible friend accounts ahead of locked or expired sessions (`_xaku_profile_locked`, `_xaku_session_expired`, `_xaku_session_logged_out`), skips duplicate or dead `ACCOUNT_ID: "0"` sessions when active profiles exist, and emits accurate diagnostic counts.
+  - **TikTok / YouTube (`YtDlpProvider`), Instagram, X, `GalleryDlProvider`, and Direct Stream Downloads (`401`/`403`)** sequentially fail over across all domain-matching cookies while isolating warnings from failed attempts via `CookieAttemptWarnings`.
+
+### Complete 5-Platform Extraction & Filtering
+- **Facebook:** Reels, Videos, Photos (`/photos_by`, `/photos_of`), Albums (`/photos_albums`, `/media/set/`), Featured Story Highlights, 24h Stories, Avatar, and Timeline sweeps—filtering out Notes and reshared posts while canonicalizing saved URLs to profile roots.
+- **TikTok & Instagram:** Added TikTok active Stories (`/@user/stories`) alongside videos/slideshows; preserved music-backed audio tracks on Instagram Story & Highlight videos.
+- **X (Twitter) & YouTube:** Combined media + original timelines on X and short-edge resolution matching up to 4K on YouTube.
+
+### Virtualized UI, Real-% Progress & Library Tools
+- **Real-% Multi-Stage Scan Progress:** `StageProgressTracker` + monotonic clamping keeps progress indeterminate during initial discovery probes and switches smoothly to deterministic `% · <stage>` loading once stages/totals resolve.
+- **60 FPS Virtualized Media Grids:** Row-based viewport virtualization, memoized cards, async decoding, cross-tab status sync (`Completed` / `Skipped`), composable filters (`New only`, `Skipped Only`, `Long Videos`, `Large Files`), **Shift-Click** range selection, and **Retry All** failed download recovery.
+- **Library Folder Delete & Merge:** Safely delete whole creator folders (including manifests and DB records) or merge old and new folders cleanly when a creator changes their username.
+- **Chronological Post-Date Filename Sequencing:** Optional oldest-to-newest chronological numbering (`1..N`) with retroactive re-sequencing for existing downloaded folders.
 
 ---
 
-## 4. Distribution Artifacts
-
-The application is distributed in three Windows packaging formats located in `dist-package/`:
+## 3. Distribution Artifacts (`dist-package/`)
 
 1. **Windows NSIS Setup Installer:**
-   - File: `dist-package/XakuMedia-Setup-0.1.0.exe` (167 MB)
-   - Features: Standard Windows installation wizard, Start Menu shortcuts, Desktop icon, uninstaller.
+   - File: `dist-package/XakuMedia-Setup-2.0.0.exe` (`184,440,719` bytes / ~176 MiB)
+   - Features: Standard Windows installation wizard, Start Menu & Desktop shortcuts, uninstaller.
 2. **Windows Portable Executable:**
-   - File: `dist-package/XakuMedia-Portable-0.1.0.exe` (148 MB)
-   - Features: Single-file zero-install executable. Runs from USB drives or portable environments.
+   - File: `dist-package/XakuMedia-Portable-2.0.0.exe` (`162,824,264` bytes / ~155 MiB)
+   - Features: Single-file zero-install executable suitable for portable drives or ad-hoc runs.
 3. **Unpacked Application Bundle:**
-   - Folder: `dist-package/win-unpacked/XakuMedia.exe`
-   - Features: Fully bundled standalone Electron + Python 3.12 runtime + FFmpeg/FFprobe binaries.
+   - Folder: `dist-package/win-unpacked/XakuMedia.exe` (`188,875,776` bytes)
+   - Features: Fully bundled standalone Electron 33 + Python 3.12 runtime + `_xaku_native.pyd` + FFmpeg/FFprobe binaries.
 
 ---
 
-## 5. Milestone Verification Record
+## 4. Verification Summary
 
-| Phase | Milestones | Status |
-| :--- | :--- | :--- |
-| **Foundation & Core Shell** | Milestones 0 – 5 | **Completed** |
-| **Media Detection & Extraction** | Milestones 6 – 8 | **Completed** |
-| **Persistence & Basic Downloader** | Milestones 9 – 11 | **Completed** |
-| **Interactive UI & Batch Queue** | Milestones 12 – 14 | **Completed** |
-| **Advanced Resilience & Bandwidth** | Milestones 15 – 17 | **Completed** |
-| **Saved Sources & Windows Packaging** | Milestones 18 – 19 | **Completed** |
-| **Security, Performance & Regression** | Milestones 20 – 22 | **Completed** |
-| **Final Release Review** | Milestone 23 | **Completed** |
+- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); full `pytest backend/tests` (**318 passed in 63.32s**).
+- **Rust Native Core:** `cargo test --manifest-path engine-rs/Cargo.toml` (**3 passed**).
+- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**13 passed**).
+- **Desktop & Packaging:** `npm run build` and `npm run package:win` built verified `2.0.0` NSIS Setup and Portable executables cleanly.
 
-**Total Automated Tests:** 140 passing in 7.41s  
-**Static Analysis:** 0 Ruff errors, 0 TypeScript errors  
-**Desktop Smoke Verification:** Passed
+---
+
+## Previous Milestone Baseline (`v0.1.0` — Nov 12, 2026)
+Initial production release establishing the 3-tier Electron + React + Python SQLite WAL architecture, direct/yt-dlp/gallery-dl extraction, HTTP Range `.part` resumption, SSRF guards, FFmpeg stream muxing, and Windows NSIS/Portable packaging (140 initial tests).

@@ -2163,4 +2163,133 @@ def test_facebook_story_highlights_discovery(monkeypatch: pytest.MonkeyPatch) ->
     assert filtered_owner == "AliceFB"
 
 
+def test_tiktok_story_post_extraction_and_date() -> None:
+    from xakumedia.providers.platforms.tiktok import TikTokProvider
+    from xakumedia.providers.ytdlp import is_collection_url
+
+    assert is_collection_url("https://www.tiktok.com/@creator/stories")
+    prov = TikTokProvider()
+    post = prov._tiktok_story_post(
+        {
+            "id": "7411223344",
+            "desc": "Daily story clip",
+            "createTime": 1775857398,
+            "author": {"uniqueId": "creator"},
+            "video": {
+                "playAddr": "https://cdn.example.com/story.mp4",
+                "width": 720,
+                "height": 1280,
+                "duration": 15,
+            },
+        },
+        username="creator",
+        source_url="https://www.tiktok.com/@creator",
+        options=ScanOptions(include_videos=True, include_images=True),
+    )
+    assert post is not None
+    assert post.provider_post_id == "7411223344"
+    assert post.created_at is not None
+    assert post.media_items[0].metadata_extra.get("is_story") is True
+    assert post.media_items[0].metadata_extra.get("published_timestamp") == 1775857398.0
+
+
+def test_iter_tiktok_stories_uses_zero_cursor_secuid_and_has_more_after(monkeypatch) -> None:
+    """TikTok active stories query uses cursor='0', loadBackward='false', and secUid."""
+    import threading
+
+    import yt_dlp
+
+    from xakumedia.providers.platforms.tiktok import TikTokProvider
+
+    captured_queries: list[dict[str, str]] = []
+
+    class _FakeExt:
+        _DEVICE_ID = "7298765432109876543"
+
+        def _download_webpage(self, *_a, **_kw) -> str:
+            return (
+                '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+                '{"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":{"user":'
+                '{"id":"6888999","secUid":"MS4wTESTSEC"}}}}}</script>'
+            )
+
+        def _get_universal_data(self, webpage: str, _user: str) -> dict:
+            assert "6888999" in webpage
+            return {
+                "webapp.user-detail": {
+                    "userInfo": {"user": {"id": "6888999", "secUid": "MS4wTESTSEC"}}
+                }
+            }
+
+        def _download_json(self, _url: str, _user: str, query: dict, **_kw) -> dict:
+            captured_queries.append(dict(query))
+            if query["cursor"] == "0":
+                return {
+                    "TotalCount": 2,
+                    "HasMoreAfter": True,
+                    "MaxCursor": "1796058390000",
+                    "itemList": [
+                        {
+                            "id": "st_1",
+                            "createTime": 1796058390,
+                            "author": {"uniqueId": "creator"},
+                            "imagePost": {
+                                "images": [
+                                    {"imageURL": {"urlList": ["https://cdn.example.com/s1.jpg"]}}
+                                ]
+                            },
+                        }
+                    ],
+                }
+            return {
+                "TotalCount": 2,
+                "HasMoreAfter": False,
+                "itemList": [
+                    {
+                        "id": "st_2",
+                        "createTime": 1796058400,
+                        "author": {"uniqueId": "creator"},
+                        "video": {"playAddr": "https://cdn.example.com/s2.mp4"},
+                    }
+                ],
+            }
+
+    class _FakeYdl:
+        def __init__(self, *_a, **_kw) -> None:
+            self._ext = _FakeExt()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a) -> None:
+            return None
+
+        def urlopen(self, _url: str):
+            raise RuntimeError("force TikTokUser fallback")
+
+        def get_info_extractor(self, _name: str):
+            return self._ext
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _FakeYdl)
+    prov = TikTokProvider()
+    posts = list(
+        prov._iter_tiktok_stories(
+            "creator",
+            source_url="https://www.tiktok.com/@creator/stories",
+            ydl_opts={},
+            options=ScanOptions(include_videos=True, include_images=True),
+            cancel_event=threading.Event(),
+            warn=lambda _m: None,
+            seen_ids=set(),
+            best_effort=False,
+        )
+    )
+    assert [p.provider_post_id for p in posts] == ["st_1", "st_2"]
+    assert captured_queries[0]["cursor"] == "0"
+    assert captured_queries[0]["loadBackward"] == "false"
+    assert captured_queries[0]["secUid"] == "MS4wTESTSEC"
+    assert captured_queries[0]["referer"] == "https://www.tiktok.com/@creator"
+    assert captured_queries[1]["cursor"] == "1796058390000"
+
+
 

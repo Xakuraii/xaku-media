@@ -34,12 +34,20 @@ from ..server.protocol import JsonRpcNotification
 from ..utils.naming import (
     compact_sequence_numbers,
     extract_sequence_number,
+    format_published_date_utc,
     format_sequential_filename,
     get_next_sequence_number,
+    resequence_chronological_files,
 )
 from ..utils.security import DnsCache
 from .layout import destination_directory, user_folder
-from .library import apply_renames, enqueue_record_download, flush_manifest_writes, record_download
+from .library import (
+    apply_renames,
+    enqueue_record_download,
+    flush_manifest_writes,
+    manifest_timestamps_by_filename,
+    record_download,
+)
 from .rust_worker import (
     NativeRustTransferClient,
     RustTransferClient,
@@ -269,6 +277,8 @@ class DownloadManager:
         directory: Path,
         username: str,
         media_type: MediaType,
+        *,
+        exclude_task_id: str | None = None,
     ) -> list[int]:
         """Return sequence numbers reserved by active or queued tasks in ``directory``."""
         numbers: list[int] = []
@@ -277,6 +287,8 @@ class DownloadManager:
                 task for task, _ in self._pending_queue
             ]
         for task in tasks:
+            if exclude_task_id and task.id == exclude_task_id:
+                continue
             dest = task.destination_path
             if dest is None or dest.parent != directory:
                 continue
@@ -290,19 +302,31 @@ class DownloadManager:
         directory: Path,
         username: str,
         media_type: MediaType,
-    ) -> None:
-        """Renumber this user's files to 1..N before a new file is added.
+        *,
+        exclude_task_id: str | None = None,
+    ) -> dict[str, str]:
+        """Renumber this user's files to 1..N (closing gaps, or chronologically when enabled).
 
-        Gaps appear when the user deletes a downloaded file; the next download
-        closes them so the folder always reads 1, 2, 3, ... with no holes.
-        Renamed files keep their download-task rows in sync.
+        Returns a ``{old_path: new_path}`` mapping when files were renamed.
         """
         with self._sequence_lock:
-            if self._in_flight_sequence_numbers(directory, username, media_type):
-                return
-            renamed = compact_sequence_numbers(directory, username, media_type)
+            if self._in_flight_sequence_numbers(
+                directory,
+                username,
+                media_type,
+                exclude_task_id=exclude_task_id,
+            ):
+                return {}
+            if default_config.chronological_date_naming:
+                flush_manifest_writes(directory)
+                ts_map = manifest_timestamps_by_filename(directory)
+                renamed = resequence_chronological_files(
+                    directory, username, media_type, ts_map
+                )
+            else:
+                renamed = compact_sequence_numbers(directory, username, media_type)
             if not renamed:
-                return
+                return {}
 
             mapping = {str(old): str(new) for old, new in renamed}
             try:
@@ -313,6 +337,31 @@ class DownloadManager:
                 self.repository.remap_download_paths(mapping)
             except Exception as exc:  # never block a download on a path remap
                 logger.warning(f"Could not remap download paths after renumbering: {exc}")
+            return mapping
+
+    def _hydrate_chronological_dates(self, items: list[MediaItem]) -> None:
+        """Populate missing post publish timestamps (e.g. Facebook grid photos) when needed."""
+        if not default_config.chronological_date_naming:
+            return
+        missing = [
+            it
+            for it in items
+            if self._item_published_timestamp(it) is None
+            and (it.post_url or "").lower().find("facebook.com") >= 0
+        ]
+        if not missing:
+            return
+        try:
+            from ..providers.platforms.facebook import FacebookProvider
+
+            provider = FacebookProvider()
+            if len(missing) == 1:
+                provider.hydrate_media_timestamp(missing[0])
+                return
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="xaku-dates") as pool:
+                list(pool.map(provider.hydrate_media_timestamp, missing))
+        except Exception as exc:
+            logger.debug(f"Chronological date hydration skipped: {exc}")
 
     def _next_available_sequence(
         self,
@@ -365,8 +414,20 @@ class DownloadManager:
             target_dir = destination_directory(media_item)
             target_dir.mkdir(parents=True, exist_ok=True)
             self._prepare_sequence_folder(target_dir, username, media_item.media_type)
+            self._hydrate_chronological_dates([media_item])
+            published_date = (
+                format_published_date_utc(self._item_published_timestamp(media_item))
+                if default_config.chronological_date_naming
+                else None
+            )
             seq = self._next_available_sequence(target_dir, username, media_item.media_type)
-            filename = format_sequential_filename(username, media_item.media_type, seq, ext)
+            filename = format_sequential_filename(
+                username,
+                media_item.media_type,
+                seq,
+                ext,
+                published_date=published_date,
+            )
             dest = target_dir / filename
 
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -450,6 +511,9 @@ class DownloadManager:
                 (media_item, selected_format, dest_override, len(parsed_entries))
             )
 
+        if default_config.chronological_date_naming:
+            self._hydrate_chronological_dates([m for m, _, _, _ in parsed_entries])
+
         if any(self._item_published_timestamp(m) is not None for m, _, _, _ in parsed_entries):
             parsed_entries.sort(
                 key=lambda tup: (
@@ -513,7 +577,18 @@ class DownloadManager:
                     seq_tracker[key] += 1
                     seq = seq_tracker[key]
 
-                filename = format_sequential_filename(username, media_item.media_type, seq, ext)
+                published_date = (
+                    format_published_date_utc(self._item_published_timestamp(media_item))
+                    if default_config.chronological_date_naming
+                    else None
+                )
+                filename = format_sequential_filename(
+                    username,
+                    media_item.media_type,
+                    seq,
+                    ext,
+                    published_date=published_date,
+                )
                 dest = item_dir / filename
 
             if dest.parent not in created_dirs:
@@ -673,6 +748,229 @@ class DownloadManager:
                 resumed_count += 1
         logger.info(f"resume_all re-enqueued {resumed_count} tasks.")
         return resumed_count
+
+    @staticmethod
+    def _task_signature(task: DownloadTask) -> tuple[str, str | None]:
+        fmt_id = task.selected_format.format_id if task.selected_format else None
+        return (task.media_item.id, fmt_id)
+
+    @staticmethod
+    def _pick_non_colliding_destination(dest: Path) -> Path:
+        if not dest.exists():
+            return dest
+        stem = dest.stem
+        suffix = dest.suffix
+        parent = dest.parent
+        counter = 1
+        while True:
+            candidate = parent / f"{stem} ({counter}){suffix}"
+            if not candidate.exists():
+                return candidate
+            counter += 1
+
+    def _prepare_task_for_retry(self, task: DownloadTask) -> str:
+        """Revalidate destination & partial files and reset stale error telemetry."""
+        url = (
+            task.selected_format.url
+            if (task.selected_format and task.selected_format.url)
+            else task.media_item.original_url
+        )
+        err_lower = f"{task.error_message or ''} {task.last_error or ''}".lower()
+
+        if task.destination_path is None:
+            item_dir = destination_directory(task.media_item, None)
+            item_dir.mkdir(parents=True, exist_ok=True)
+            username = user_folder(task.media_item)
+            is_image = task.media_item.media_type == MediaType.IMAGE
+            ext = "jpg" if is_image else "mp4"
+            if task.selected_format and task.selected_format.container:
+                ext = task.selected_format.container.lstrip(".")
+            elif (
+                task.media_item.available_formats
+                and task.media_item.available_formats[0].container
+            ):
+                ext = task.media_item.available_formats[0].container.lstrip(".")
+            seq = self._next_available_sequence(item_dir, username, task.media_item.media_type)
+            task.destination_path = item_dir / format_sequential_filename(
+                username, task.media_item.media_type, seq, ext
+            )
+
+        dest = Path(task.destination_path)
+        orig_temp = (
+            Path(task.temp_path)
+            if task.temp_path
+            else dest.with_suffix(dest.suffix + ".part")
+        )
+        if dest.exists() and dest.is_file() and dest.stat().st_size > 0:
+            if orig_temp.exists() and orig_temp.is_file():
+                orig_temp.unlink(missing_ok=True)
+            dest = self._pick_non_colliding_destination(dest)
+            task.destination_path = dest
+            task.temp_path = dest.with_suffix(dest.suffix + ".part")
+
+        temp_path = (
+            Path(task.temp_path)
+            if task.temp_path
+            else dest.with_suffix(dest.suffix + ".part")
+        )
+        task.temp_path = temp_path
+        temp_path.parent.mkdir(parents=True, exist_ok=True)
+
+        drop_partial = any(
+            marker in err_lower
+            for marker in ("416", "range", "corrupt", "mismatch", "checksum", "truncated")
+        )
+        valid_partial_bytes = 0
+        if temp_path.exists() and temp_path.is_file():
+            try:
+                part_size = temp_path.stat().st_size
+            except OSError:
+                part_size = 0
+            if (
+                drop_partial
+                or part_size <= 0
+                or (task.total_bytes and task.total_bytes > 0 and part_size > task.total_bytes)
+            ):
+                temp_path.unlink(missing_ok=True)
+                valid_partial_bytes = 0
+            else:
+                valid_partial_bytes = part_size
+
+        task.bytes_downloaded = valid_partial_bytes
+        if task.total_bytes and task.total_bytes > 0 and valid_partial_bytes > 0:
+            task.progress_percent = round(
+                min(99.9, (valid_partial_bytes / task.total_bytes) * 100.0), 2
+            )
+        else:
+            task.progress_percent = 0.0
+
+        task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.last_error = None
+        task.current_operation = (
+            f"Retrying (resuming from {valid_partial_bytes} bytes)..."
+            if valid_partial_bytes > 0
+            else "Queued for retry..."
+        )
+        task.speed_bytes_sec = 0.0
+        task.avg_speed_bytes_sec = 0.0
+        task.retry_count = 0
+        task.last_byte_at = None
+        task.completed_at = None
+        task.state_entered_at = datetime.now(UTC)
+        return url
+
+    def retry_download(self, task_id: str, allow_cancelled: bool = True) -> bool:
+        """Re-queue an eligible failed (or optionally cancelled) task safely."""
+        with self._lock:
+            if task_id in self._active_tasks or any(
+                t.id == task_id for t, _ in self._pending_queue
+            ):
+                return False
+
+        task = self.repository.get_download_task(task_id)
+        allowed = (
+            (TaskStatus.FAILED, TaskStatus.CANCELLED)
+            if allow_cancelled
+            else (TaskStatus.FAILED,)
+        )
+        if not task or task.status not in allowed:
+            return False
+
+        url = self._prepare_task_for_retry(task)
+        self.repository.save_download_task(task)
+        self._enqueue(task, url, priority=1)
+        _broadcast(
+            "resumed",
+            {"task_id": task.id, "task": task.model_dump(mode="json")},
+        )
+        logger.info(f"Re-queued failed task {task.id}")
+        return True
+
+    def retry_all_failed(self, include_cancelled: bool = False) -> dict[str, Any]:
+        """Re-queue all eligible failed tasks in bulk without duplicating active work."""
+        candidates = list(
+            self.repository.get_download_tasks(status=TaskStatus.FAILED, limit=5000)
+        )
+        if include_cancelled:
+            candidates.extend(
+                self.repository.get_download_tasks(status=TaskStatus.CANCELLED, limit=5000)
+            )
+
+        with self._lock:
+            in_flight_ids = set(self._active_tasks.keys()) | {
+                t.id for t, _ in self._pending_queue
+            }
+            in_flight_sigs = {
+                self._task_signature(t) for t in self._active_tasks.values()
+            } | {self._task_signature(t) for t, _ in self._pending_queue}
+
+        seen_ids: set[str] = set()
+        seen_sigs: set[tuple[str, str | None]] = set()
+        prepared: list[tuple[DownloadTask, str]] = []
+        skipped_count = 0
+
+        for task in candidates:
+            if task.status != TaskStatus.FAILED and not (
+                include_cancelled and task.status == TaskStatus.CANCELLED
+            ):
+                skipped_count += 1
+                continue
+            if task.id in seen_ids or task.id in in_flight_ids:
+                skipped_count += 1
+                continue
+            sig = self._task_signature(task)
+            if sig in in_flight_sigs or sig in seen_sigs:
+                skipped_count += 1
+                continue
+            seen_ids.add(task.id)
+            seen_sigs.add(sig)
+            try:
+                url = self._prepare_task_for_retry(task)
+                prepared.append((task, url))
+            except Exception as exc:
+                logger.warning(f"Skipping retry preparation for task {task.id}: {exc}")
+                skipped_count += 1
+
+        if not prepared:
+            return {
+                "retried_count": 0,
+                "skipped_count": skipped_count,
+                "task_ids": [],
+                "tasks": [],
+            }
+
+        prepared_tasks = [t for t, _ in prepared]
+        with self._lock:
+            self._ensure_queue_capacity_locked(len(prepared))
+
+        if hasattr(self.repository, "save_download_tasks"):
+            self.repository.save_download_tasks(prepared_tasks)
+        else:
+            for task in prepared_tasks:
+                self.repository.save_download_task(task)
+
+        with self._lock:
+            for task, url in prepared:
+                self._enqueue_locked(task, url, priority=1)
+
+        for task in prepared_tasks:
+            _broadcast(
+                "resumed",
+                {"task_id": task.id, "task": task.model_dump(mode="json")},
+            )
+        self._schedule_next()
+
+        logger.info(
+            f"retry_all_failed re-enqueued {len(prepared_tasks)} tasks "
+            f"({skipped_count} skipped)."
+        )
+        return {
+            "retried_count": len(prepared_tasks),
+            "skipped_count": skipped_count,
+            "task_ids": [t.id for t in prepared_tasks],
+            "tasks": [t.model_dump(mode="json") for t in prepared_tasks],
+        }
 
     def cancel_all(self) -> int:
         """Cancel all active and pending download tasks."""
@@ -1027,7 +1325,7 @@ class DownloadManager:
                     ScanOptions(
                         include_images=True,
                         include_videos=True,
-                        max_posts=25,
+                        max_posts=100,
                     ),
                     threading.Event(),
                 )
@@ -1671,6 +1969,19 @@ class DownloadManager:
                     should_flush = not self._pending_queue and len(self._active_tasks) <= 1
                 if should_flush:
                     flush_manifest_writes()
+
+            if default_config.chronological_date_naming:
+                mapping = self._prepare_sequence_folder(
+                    final_path.parent,
+                    user_folder(media_item),
+                    media_item.media_type,
+                    exclude_task_id=task.id,
+                )
+                remapped = mapping.get(str(final_path))
+                if remapped:
+                    final_path = Path(remapped)
+                    task.mark_completed(final_path)
+                    self.repository.save_download_task(task)
             logger.info(f"Task {task.id} completed successfully: {final_path}")
             _broadcast("completed", {"task": task.model_dump(mode="json")})
 

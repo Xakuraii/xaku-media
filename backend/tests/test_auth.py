@@ -458,3 +458,321 @@ def test_dispatcher_auth_handlers(repo: MediaRepository) -> None:
     res = dispatcher.dispatch(req)
     assert res.error is None
     assert res.result["deleted"] is True
+
+
+def test_multiple_cookie_profiles_per_domain_and_failover(
+    temp_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multiple cookie .txt files for the same platform are preserved and failed over cleanly."""
+    import threading
+
+    from xakumedia.exceptions.base import MediaUnavailableError
+    from xakumedia.models.media import MediaType
+    from xakumedia.models.post import ScanOptions
+    from xakumedia.providers.base import lookup_cookie_profiles, make_media_item, make_post
+    from xakumedia.providers.ytdlp import YtDlpProvider
+
+    cookies_dir = tmp_path / "managed_cookies"
+    cookies_dir.mkdir()
+    fb_file1 = tmp_path / "fb_acc1.txt"
+    fb_file2 = tmp_path / "fb_acc2.txt"
+    fb_file1.write_text(".facebook.com\tTRUE\t/\tTRUE\t1999999999\tc_user\t111\n", encoding="utf-8")
+    fb_file2.write_text(".facebook.com\tTRUE\t/\tTRUE\t1999999999\tc_user\t222\n", encoding="utf-8")
+
+    p1 = import_cookies_file_profiles(fb_file1, cookies_dir=cookies_dir)
+    p2 = import_cookies_file_profiles(fb_file2, cookies_dir=cookies_dir)
+    repo = MediaRepository(temp_db)
+    for prof in [*p1, *p2]:
+        repo.save_cookie_profile(prof)
+
+    matched = repo.get_cookie_profiles_for_domain("https://www.facebook.com/locked.user")
+    assert len(matched) == 2
+    assert {m.cookie_file_path for m in matched} == {
+        p1[0].cookie_file_path,
+        p2[0].cookie_file_path,
+    }
+
+    monkeypatch.setattr("xakumedia.db.default_repository", repo)
+    found = lookup_cookie_profiles(("https://www.facebook.com/locked.user",))
+    assert len(found) == 2
+
+    # Verify YtDlpProvider fails over from cookie #1 (unavailable) to cookie #2 (success)
+    tk_file1 = tmp_path / "tk1.txt"
+    tk_file2 = tmp_path / "tk2.txt"
+    tk_file1.write_text(".tiktok.com\tTRUE\t/\tTRUE\t1999999999\tsid_tt\taaa\n", encoding="utf-8")
+    tk_file2.write_text(".tiktok.com\tTRUE\t/\tTRUE\t1999999999\tsid_tt\tbbb\n", encoding="utf-8")
+    t1 = import_cookies_file_profiles(tk_file1, cookies_dir=cookies_dir)[0]
+    t2 = import_cookies_file_profiles(tk_file2, cookies_dir=cookies_dir)[0]
+    repo.save_cookie_profile(t1)
+    repo.save_cookie_profile(t2)
+
+    tried_cookies: list[str | None] = []
+    good_post = make_post(
+        provider="ytdlp",
+        source_url="https://www.tiktok.com/@friend_only",
+        post_key="tt_1",
+        provider_post_id="tt_1",
+        author="friend_only",
+        title="tt",
+        media_items=[
+            make_media_item(
+                provider="ytdlp",
+                source_url="https://www.tiktok.com/@friend_only",
+                media_url="https://cdn.example.com/v1.mp4",
+                media_type=MediaType.VIDEO,
+                post_id="tt_1",
+                provider_media_id="tt_1",
+            )
+        ],
+    )
+
+    def fake_attempt(self, safe_url, raw_url, options, cancel_event, on_page, warn, on_total, *, cookie_file_override=None):  # noqa: E501
+        tried_cookies.append(cookie_file_override)
+        if cookie_file_override == t2.cookie_file_path:
+            raise MediaUnavailableError("private on first account")
+        yield good_post
+
+    with (
+        patch.object(
+            YtDlpProvider,
+            "_candidate_cookie_paths",
+            return_value=[t2.cookie_file_path, t1.cookie_file_path],
+        ),
+        patch.object(YtDlpProvider, "_iter_posts_with_cookie", new=fake_attempt),
+    ):
+        posts = list(
+            YtDlpProvider().iter_posts(
+                "https://www.tiktok.com/@friend_only",
+                ScanOptions(include_videos=True, include_images=True),
+                threading.Event(),
+            )
+        )
+    assert [p.provider_post_id for p in posts] == ["tt_1"]
+    assert tried_cookies == [t2.cookie_file_path, t1.cookie_file_path]
+
+
+def test_all_five_platforms_and_stream_support_multi_cookie_failover(
+    temp_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Instagram, X, YouTube, TikTok, GalleryDl, and stream downloads fail over across cookies."""
+    import threading
+    from types import SimpleNamespace
+
+    from gallery_dl.exception import AuthenticationError as GdlAuthError
+
+    from xakumedia.core.config import default_config
+    from xakumedia.downloader.stream import download_stream
+    from xakumedia.exceptions.base import ExtractionError
+    from xakumedia.models.media import MediaType
+    from xakumedia.models.post import ScanOptions
+    from xakumedia.providers.base import make_media_item, make_post
+    from xakumedia.providers.platforms.instagram import InstagramProvider
+    from xakumedia.providers.platforms.tiktok import TikTokProvider
+    from xakumedia.providers.platforms.x import XProvider
+    from xakumedia.providers.platforms.youtube import YouTubeProvider
+
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir()
+
+    def make_cookie_pair(domain_line: str, prefix: str) -> tuple[str, str]:
+        f1 = tmp_path / f"{prefix}1.txt"
+        f2 = tmp_path / f"{prefix}2.txt"
+        f1.write_text(f"{domain_line}\tTRUE\t/\tTRUE\t1999999999\tsid\taaa\n", encoding="utf-8")
+        f2.write_text(f"{domain_line}\tTRUE\t/\tTRUE\t1999999999\tsid\tbbb\n", encoding="utf-8")
+        return str(f1), str(f2)
+
+    repo = MediaRepository(temp_db)
+    for dom, pref in (
+        (".instagram.com", "ig"),
+        (".x.com", "x"),
+        (".youtube.com", "yt"),
+        (".tiktok.com", "tt"),
+        (".example.com", "dl"),
+    ):
+        a, b = make_cookie_pair(dom, pref)
+        for fp in (a, b):
+            for prof in import_cookies_file_profiles(fp, cookies_dir=cookies_dir):
+                repo.save_cookie_profile(prof)
+
+    monkeypatch.setattr("xakumedia.db.default_repository", repo)
+    assert len(repo.get_cookie_profiles_for_domain("https://www.instagram.com/alice/")) == 2
+    assert len(repo.get_cookie_profiles_for_domain("https://x.com/alice")) == 2
+    assert len(repo.get_cookie_profiles_for_domain("https://www.youtube.com/@alice")) == 2
+    assert len(repo.get_cookie_profiles_for_domain("https://www.tiktok.com/@alice")) == 2
+
+    # 1. Instagram failover: cookie #1 raises GdlAuthError, cookie #2 yields post
+    ig_calls: list[str | None] = []
+
+    class FakeIgEx:
+        def __init__(self, allow: bool) -> None:
+            self.api = SimpleNamespace(
+                user=lambda u: {"id": "1", "media_count": 1} if allow else (_ for _ in ()).throw(
+                    GdlAuthError("login required")
+                ),
+                user_feed=lambda u: [
+                    {
+                        "pk": "111222333",
+                        "code": "ABC",
+                        "media_type": 1,
+                        "image_versions2": {
+                            "candidates": [{"url": "https://cdn.example.com/ig.jpg", "width": 100, "height": 100}]  # noqa: E501
+                        },
+                        "user": {"username": u},
+                    }
+                ],
+                user_reels=lambda u: iter(()),
+                reels_media=lambda ids: [],
+                user_highlights=lambda uid: [],
+            )
+
+    ig_prov = InstagramProvider()
+    ig_cpaths = ig_prov._candidate_cookie_paths("https://www.instagram.com/private_acc/")
+
+    def fake_ig_prep(u: str):
+        cpath = ig_prov._current_cookie_override()
+        ig_calls.append(cpath)
+        return FakeIgEx(cpath == ig_cpaths[1])
+
+    with patch.object(ig_prov, "_prepare_extractor", side_effect=fake_ig_prep):
+        ig_posts = list(
+            ig_prov.iter_posts(
+                "https://www.instagram.com/private_acc/",
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+    assert len(ig_calls) == 2
+    assert [p.provider_post_id for p in ig_posts] == ["111222333"]
+
+    # 2. X failover: cookie #1 raises GdlAuthError, cookie #2 succeeds
+    x_calls: list[str | None] = []
+
+    class FakeXEx:
+        def __init__(self, allow: bool) -> None:
+            def _user(h):
+                if not allow:
+                    raise GdlAuthError("protected")
+                return {"legacy": {"media_count": 1}}
+
+            self.api = SimpleNamespace(
+                user_by_screen_name=_user,
+                user_media=lambda h: [
+                    {
+                        "rest_id": "tw_1",
+                        "core": {"user_results": {"result": {"legacy": {"screen_name": h}}}},
+                        "legacy": {
+                            "id_str": "tw_1",
+                            "extended_entities": {
+                                "media": [
+                                    {"id_str": "m1", "type": "photo", "media_url_https": "https://pbs.twimg.com/m1.jpg"}  # noqa: E501
+                                ]
+                            },
+                        },
+                    }
+                ],
+                user_original_timeline=lambda h: iter(()),
+            )
+
+    x_prov = XProvider()
+    x_cpaths = x_prov._candidate_cookie_paths("https://x.com/private_acc")
+
+    def fake_x_prep(u: str):
+        cpath = x_prov._current_cookie_override()
+        x_calls.append(cpath)
+        return FakeXEx(cpath == x_cpaths[1])
+
+    with patch.object(x_prov, "_prepare_extractor", side_effect=fake_x_prep):
+        x_posts = list(
+            x_prov.iter_posts(
+                "https://x.com/private_acc",
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+    assert len(x_calls) == 2
+    assert [p.provider_post_id for p in x_posts] == ["tw_1"]
+
+    # 3. YouTube & TikTok both propagate multiple candidate cookies through YtDlpProvider
+    assert len(YouTubeProvider()._candidate_cookie_paths("https://www.youtube.com/@alice")) == 2
+    assert len(TikTokProvider()._candidate_cookie_paths("https://www.tiktok.com/@alice")) == 2
+
+    yt_calls: list[str | None] = []
+
+    def fake_yt(self, safe_url, raw_url, options, cancel_event, on_page, warn, on_total, *, cookie_file_override=None):  # noqa: E501
+        yt_calls.append(cookie_file_override)
+        if len(yt_calls) == 1:
+            raise ExtractionError("age-restricted for first account")
+        yield make_post(
+            provider="youtube",
+            source_url=safe_url,
+            post_key="yt_1",
+            provider_post_id="yt_1",
+            author="alice",
+            title="yt",
+            media_items=[
+                make_media_item(
+                    provider="youtube",
+                    source_url=safe_url,
+                    media_url="https://cdn.example.com/yt.mp4",
+                    media_type=MediaType.VIDEO,
+                    post_id="yt_1",
+                    provider_media_id="yt_1",
+                )
+            ],
+        )
+
+    with patch.object(YouTubeProvider, "_iter_posts_with_cookie", new=fake_yt):
+        yt_posts = list(
+            YouTubeProvider().iter_posts(
+                "https://www.youtube.com/watch?v=abc123",
+                ScanOptions(include_videos=True),
+                threading.Event(),
+            )
+        )
+    assert len(yt_calls) == 2
+    assert [p.provider_post_id for p in yt_posts] == ["yt_1"]
+
+    # 4. Stream download 403 failover across multiple cookies for the same domain
+    dl_cookies = repo.get_cookie_profiles_for_domain("https://cdn.example.com/file.jpg")
+    assert len(dl_cookies) == 2
+    seen_sids: list[str | None] = []
+
+    class FakeResp:
+        def __init__(self, status: int, body: bytes = b"") -> None:
+            self.status_code = status
+            self.is_error = status >= 400
+            self.reason_phrase = "Forbidden" if status == 403 else "OK"
+            self.headers = {"content-length": str(len(body))} if status == 200 else {}
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._body
+
+        def iter_bytes(self, chunk_size: int = 8192):
+            if self._body:
+                yield self._body
+
+    class FakeHttp:
+        def stream(self, method: str, req_url: str, headers=None, cookies=None, timeout=None):
+            sid = (cookies or {}).get("sid")
+            seen_sids.append(sid)
+            if sid == "bbb":
+                return FakeResp(403)
+            return FakeResp(200, b"hello-img")
+
+    monkeypatch.setattr(default_config, "download_dir", tmp_path)
+    out_path = tmp_path / "dl_out.jpg"
+    result_path = download_stream(
+        task_id="task-dl",
+        url="https://cdn.example.com/file.jpg",
+        destination_path=out_path,
+        client=FakeHttp(),  # type: ignore[arg-type]
+    )
+    assert result_path.read_bytes() == b"hello-img"
+    assert len(seen_sids) >= 2

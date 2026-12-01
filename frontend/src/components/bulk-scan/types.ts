@@ -1,8 +1,10 @@
+import type { Dispatch, SetStateAction } from "react";
 import type {
   DiscoveredMediaItem,
   ScanJobSnapshot,
   ScanPost,
 } from "../../../../desktop/shared/types";
+import type { PersistentScanWorkspaceState } from "./selectionUtils";
 
 export type MediaFilter = "all" | "image" | "video" | "album";
 
@@ -35,6 +37,8 @@ export interface BulkScanViewProps {
   onDownloadStarted?: () => void;
   onOpenSettings?: (section?: "cookies") => void;
   onOpenExternal?: (url: string) => void;
+  workspaceState?: PersistentScanWorkspaceState;
+  onWorkspaceStateChange?: Dispatch<SetStateAction<PersistentScanWorkspaceState>>;
   onPreviewItem?: (
     item: DiscoveredMediaItem,
     options?: {

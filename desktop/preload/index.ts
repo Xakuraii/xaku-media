@@ -37,6 +37,8 @@ import type {
   RescanAllSummary,
   ResumeAllDownloadsResult,
   ResumeDownloadResult,
+  RetryAllDownloadsResult,
+  RetryDownloadResult,
   SavedMediaResult,
   SavedSourceRecord,
   ScanFinishedEventPayload,
@@ -98,6 +100,12 @@ const api: DesktopApi = {
   },
   clearScanHistory: async (scanId?: string): Promise<ClearScanHistoryResult> => {
     return ipcRenderer.invoke("python:clearScanHistory", scanId);
+  },
+  deleteScan: async (params: {
+    job_id?: string | null;
+    scan_id?: string | null;
+  }): Promise<{ deleted: boolean; job_id?: string | null; scan_id?: string | null }> => {
+    return ipcRenderer.invoke("python:deleteScan", params);
   },
   startScan: async (url: string, options?: ScanOptionsPayload): Promise<ScanJobSnapshot> => {
     return ipcRenderer.invoke("python:startScan", url, options);
@@ -211,6 +219,19 @@ const api: DesktopApi = {
   ): Promise<{ removed: boolean; identity: string }> => {
     return ipcRenderer.invoke("python:unskipLibraryEntry", folderPath, identity);
   },
+  deleteLibraryUserFolder: async (userFolderPath: string) => {
+    return ipcRenderer.invoke("python:deleteLibraryUserFolder", userFolderPath);
+  },
+  mergeLibraryUserFolders: async (
+    userFolderPaths: string[],
+    targetUsername: string
+  ) => {
+    return ipcRenderer.invoke(
+      "python:mergeLibraryUserFolders",
+      userFolderPaths,
+      targetUsername
+    );
+  },
   onLibraryChanged: (callback: () => void): (() => void) => {
     const handler = () => callback();
     ipcRenderer.on("library:changed", handler);
@@ -282,6 +303,14 @@ const api: DesktopApi = {
   },
   resumeAllDownloads: async (): Promise<ResumeAllDownloadsResult> => {
     return ipcRenderer.invoke("python:resumeAllDownloads");
+  },
+  retryDownload: async (taskId: string): Promise<RetryDownloadResult> => {
+    return ipcRenderer.invoke("python:retryDownload", taskId);
+  },
+  retryAllDownloads: async (
+    includeCancelled: boolean = false
+  ): Promise<RetryAllDownloadsResult> => {
+    return ipcRenderer.invoke("python:retryAllDownloads", includeCancelled);
   },
   cancelAllDownloads: async (): Promise<CancelAllDownloadsResult> => {
     return ipcRenderer.invoke("python:cancelAllDownloads");
@@ -491,6 +520,9 @@ const api: DesktopApi = {
   selectCookieFile: async (defaultPath?: string): Promise<string | null> => {
     return ipcRenderer.invoke("dialog:selectCookieFile", defaultPath);
   },
+  selectCookieFiles: async (defaultPath?: string): Promise<string[]> => {
+    return ipcRenderer.invoke("dialog:selectCookieFiles", defaultPath);
+  },
   saveSource: async (
     source: Partial<SavedSourceRecord> & { url: string; title: string }
   ): Promise<{ source: SavedSourceRecord }> => {
@@ -520,6 +552,11 @@ const api: DesktopApi = {
     tag?: string
   ): Promise<{ summary: RescanAllSummary }> => {
     return ipcRenderer.invoke("python:rescanAllSources", tag);
+  },
+  refreshSourceAvatar: async (
+    sourceId: string
+  ): Promise<{ source: SavedSourceRecord | null }> => {
+    return ipcRenderer.invoke("python:refreshSourceAvatar", sourceId);
   },
   checkForUpdates: async (): Promise<AppUpdateCheckResult> => {
     return ipcRenderer.invoke("app:checkForUpdates");

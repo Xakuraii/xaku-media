@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,12 +19,126 @@ WarningCallback = Callable[[str], None]
 TotalCallback = Callable[..., None]
 
 
+class StageProgressTracker:
+    """Monotonic 0..99% progress tracker for multi-stage discovery pipelines.
+
+    Remains inactive (leaving the UI in indeterminate marquee mode) until a
+    stage discovers work items/pages or emits media, then advances monotonically.
+    """
+
+    def __init__(
+        self,
+        stages: list[tuple[str, float]],
+        on_total: TotalCallback | None,
+        *,
+        options: ScanOptions | None = None,
+    ) -> None:
+        total_weight = sum(max(0.1, w) for _, w in stages) or 1.0
+        self._ranges: dict[str, tuple[float, float]] = {}
+        cursor = 0.0
+        for name, weight in stages:
+            span = (max(0.1, weight) / total_weight) * 99.0
+            self._ranges[name] = (cursor, min(99.0, cursor + span))
+            cursor += span
+        self._on_total = on_total
+        self._options = options
+        self._activated = False
+        self._max_percent = 0
+        self._current_stage: str | None = None
+
+    def activate(self) -> None:
+        self._activated = True
+
+    def enter(self, stage: str) -> None:
+        self._current_stage = stage
+        if self._activated and stage in self._ranges:
+            start, _ = self._ranges[stage]
+            self._emit(start, stage)
+
+    def advance(self, stage: str, fraction: float, *, activate: bool = True) -> None:
+        if activate:
+            self._activated = True
+        if not self._activated or stage not in self._ranges:
+            return
+        start, end = self._ranges[stage]
+        frac = max(0.0, min(1.0, fraction))
+        self._emit(start + (end - start) * frac, stage)
+
+    def complete(self, stage: str) -> None:
+        if not self._activated or stage not in self._ranges:
+            return
+        _, end = self._ranges[stage]
+        self._emit(end, stage)
+
+    def note_emitted(self, posts_emitted: int, media_count: int) -> None:
+        self._activated = True
+        limit_pct = 0.0
+        if self._options is not None:
+            if self._options.max_media and self._options.max_media > 0:
+                limit_pct = max(limit_pct, (media_count / self._options.max_media) * 99.0)
+            if self._options.max_posts and self._options.max_posts > 0:
+                limit_pct = max(limit_pct, (posts_emitted / self._options.max_posts) * 99.0)
+        base = float(self._max_percent)
+        if self._current_stage and self._current_stage in self._ranges:
+            base = max(base, self._ranges[self._current_stage][0])
+        self._emit(max(base, limit_pct, 1.0), self._current_stage)
+
+    def _emit(self, raw_pct: float, stage: str | None) -> None:
+        if self._on_total is None or not self._activated:
+            return
+        pct = max(self._max_percent, min(99, int(round(raw_pct))))
+        self._max_percent = pct
+        try:
+            self._on_total(percent=pct, stage=stage)
+        except TypeError:
+            pass
+
+    def track(self, stage: str, items: Iterable[Any], state: Any) -> Iterator[Any]:
+        """Yield ``items`` for ``stage`` while updating monotonic stage progress."""
+        self.enter(stage)
+        for item in items:
+            self.note_emitted(state.posts_emitted, state.media_count)
+            yield item
+        self.complete(stage)
+
+
 def host_of(url: str) -> str:
     """Return a lowercase hostname for a URL, or an empty string."""
     try:
         return (urlsplit(url).hostname or "").lower()
     except ValueError:
         return ""
+
+
+def lookup_cookie_profiles(candidate_urls: tuple[str, ...] | list[str]) -> list[Any]:
+    """Return all unique matching cookie profiles across candidate URLs/aliases."""
+    try:
+        from ..db import default_repository
+
+        seen_urls: set[str] = set()
+        seen_paths: set[str] = set()
+        results: list[Any] = []
+        for url in candidate_urls:
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            primary = default_repository.get_cookie_profile_for_domain(url)
+            if primary is None:
+                continue
+            getter = getattr(default_repository, "get_cookie_profiles_for_domain", None)
+            if callable(getter):
+                matches = getter(url) or []
+            else:
+                matches = [primary]
+            for profile in matches:
+                path_val = getattr(profile, "cookie_file_path", None)
+                if not path_val or path_val in seen_paths:
+                    continue
+                seen_paths.add(path_val)
+                results.append(profile)
+        return results
+    except Exception:
+        return []
 
 
 def lookup_cookie_profile(candidate_urls: tuple[str, ...] | list[str]) -> Any | None:
@@ -43,6 +157,40 @@ def lookup_cookie_profile(candidate_urls: tuple[str, ...] | list[str]) -> Any | 
     except Exception:
         return None
     return None
+
+
+class CookieAttemptWarnings:
+    """Buffer warnings for one cookie attempt until it emits media or all attempts fail."""
+
+    def __init__(self, target: WarningCallback) -> None:
+        self._target = target
+        self._buffer: list[str] = []
+        self._live = False
+
+    def __call__(self, message: str) -> None:
+        if self._live:
+            self._target(message)
+        elif message and message not in self._buffer:
+            self._buffer.append(message)
+
+    def activate_live(self) -> None:
+        """Flush buffered warnings from this attempt and stream subsequent ones live."""
+        if self._live:
+            return
+        self._live = True
+        for msg in self._buffer:
+            self._target(msg)
+        self._buffer.clear()
+
+    def flush(self) -> None:
+        """Emit buffered warnings once without switching to live mode."""
+        for msg in self._buffer:
+            self._target(msg)
+        self._buffer.clear()
+
+    @property
+    def buffered(self) -> list[str]:
+        return list(self._buffer)
 
 
 def media_identity(provider: str, provider_media_id: str | None, url: str) -> str:
@@ -103,7 +251,16 @@ def extract_published_timestamp(raw: dict[str, Any] | None) -> float | None:
     if not isinstance(raw, dict):
         return None
 
-    for key in ("timestamp", "release_timestamp", "createTime", "created_utc"):
+    for key in (
+        "timestamp",
+        "release_timestamp",
+        "createTime",
+        "created_utc",
+        "creation_time",
+        "created_time",
+        "publish_time",
+        "taken_at",
+    ):
         val = raw.get(key)
         if isinstance(val, bool) or val is None:
             continue

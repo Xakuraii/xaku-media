@@ -109,6 +109,8 @@ class ScanProgress(BaseModel):
     total_posts: int | None = None
     total_media: int | None = None
     total_pages: int | None = None
+    percent: int | None = None
+    stage_label: str | None = None
     phase: str = "discovering"
 
 

@@ -60,8 +60,14 @@ import { SettingsView } from "./components/SettingsView";
 import { SavedSourcesView } from "./components/SavedSourcesView";
 import { DownloadLibraryView } from "./components/DownloadLibraryView";
 import { BulkScanView } from "./components/bulk-scan/BulkScanView";
+import {
+  createInitialScanWorkspaceState,
+  type PersistentScanWorkspaceState,
+} from "./components/bulk-scan/selectionUtils";
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
+import { shouldShowUpdateButton } from "./desktop/updateUtils";
+import { RELEASE_CONFIG } from "./landing/downloadConfig";
 
 const ACTIVE_TASK_STATUSES = new Set<string>([
   "queued",
@@ -95,6 +101,11 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>("scan");
   const [settingsSection, setSettingsSection] = useState<"cookies" | undefined>(undefined);
   const [scanPrefillUrl, setScanPrefillUrl] = useState<string>("");
+  const [scanWorkspaceState, setScanWorkspaceState] = useState<PersistentScanWorkspaceState>(
+    createInitialScanWorkspaceState
+  );
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const scanScrollTopRef = useRef<number>(0);
 
   const openExternal = (url: string) => {
     if (window.api?.openExternalUrl) {
@@ -106,6 +117,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeTab !== "settings") setSettingsSection(undefined);
+    if (activeTab === "scan") {
+      const targetTop = scanScrollTopRef.current;
+      requestAnimationFrame(() => {
+        if (mainScrollRef.current) {
+          mainScrollRef.current.scrollTop = targetTop;
+        }
+      });
+    }
   }, [activeTab]);
   const { preference: themePreference, resolved: resolvedTheme, setPreference: setThemePreference } =
     useDesktopTheme();
@@ -208,6 +227,11 @@ export const App: React.FC = () => {
   const [selectedGalleryIds, setSelectedGalleryIds] = useState<Set<string>>(new Set());
   const [recoveryBanner, setRecoveryBanner] = useState<RecoverySummary | null>(null);
   const [isRecovering, setIsRecovering] = useState<boolean>(false);
+  const [retryingAll, setRetryingAll] = useState<boolean>(false);
+  const strictFailedCount = useMemo(
+    () => downloadTasks.filter((t) => t.status === "failed").length,
+    [downloadTasks]
+  );
 
   // Performance & Windowing State (Milestone 21)
   const [galleryPage, setGalleryPage] = useState<number>(1);
@@ -787,6 +811,50 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleRetryDownload = async (taskId: string) => {
+    if (!window.api?.retryDownload) return;
+    try {
+      const res = await window.api.retryDownload(taskId);
+      if (res.retried) {
+        setDownloadTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  status: "queued",
+                  error_message: undefined,
+                  last_error: undefined,
+                  current_operation: "Queued for retry...",
+                }
+              : t
+          )
+        );
+      }
+      fetchDownloadTasks();
+      fetchQueueState();
+    } catch (err) {
+      console.error("Failed to retry download:", err);
+    }
+  };
+
+  const handleRetryAll = async () => {
+    if (!window.api?.retryAllDownloads || retryingAll) return;
+    setRetryingAll(true);
+    try {
+      const res = await window.api.retryAllDownloads(false);
+      if (res.tasks && res.tasks.length > 0) {
+        const updatedMap = new Map(res.tasks.map((t) => [t.id, t]));
+        setDownloadTasks((prev) => prev.map((t) => updatedMap.get(t.id) ?? t));
+      }
+      await fetchDownloadTasks();
+      await fetchQueueState();
+    } catch (err) {
+      console.error("Failed to retry all downloads:", err);
+    } finally {
+      setRetryingAll(false);
+    }
+  };
+
   const handleRecoverTasks = async (autoResume: boolean = true) => {
     if (!window.api?.recoverInterruptedTasks) return;
     setIsRecovering(true);
@@ -1026,7 +1094,16 @@ export const App: React.FC = () => {
 
     const unsubResumed = window.api.onDownloadResumed?.((data) => {
       setDownloadTasks((prev) =>
-        prev.map((t) => (t.id === data.task_id ? { ...t, status: "queued" } : t))
+        prev.map((t) =>
+          t.id === data.task_id
+            ? {
+                ...(data.task ?? t),
+                status: data.task?.status ?? "queued",
+                error_message: data.task?.error_message,
+                last_error: data.task?.last_error,
+              }
+            : t
+        )
       );
       fetchQueueState();
     });
@@ -1161,20 +1238,20 @@ export const App: React.FC = () => {
       <aside className="d-sidebar flex w-60 shrink-0 flex-col justify-between p-3">
         <div>
           {/* Brand */}
-          <div className="-mx-1 mb-5 overflow-hidden rounded-2xl border border-hairline bg-surface/80 px-3 py-3.5 shadow-sm">
-            <div className="flex items-center gap-3">
+          <div className="-mx-1 mb-5 overflow-hidden rounded-2xl border border-hairline bg-surface/80 px-3 py-3 shadow-sm">
+            <div className="flex items-center gap-2.5">
               <img
                 src="./XakuMedia.svg"
                 alt="XakuMedia logo"
-                className="h-10 w-10 shrink-0 object-contain"
+                className="h-9 w-9 shrink-0 rounded-lg object-contain"
                 draggable={false}
               />
               <div className="min-w-0">
                 <span className="block truncate text-[15px] font-bold tracking-tight text-ink">
                   Xaku<span className="text-accent">Media</span>
                 </span>
-                <span className="block truncate font-mono text-[10px] uppercase tracking-[0.16em] text-faint">
-                  Local media toolkit
+                <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
+                  V{RELEASE_CONFIG.version || "2.0.0"}
                 </span>
               </div>
             </div>
@@ -1266,44 +1343,36 @@ export const App: React.FC = () => {
                 </span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setUpdateModalOpen(true);
-                if (!updateInfo || !updateInfo.hasUpdate) {
-                  void handleCheckUpdates(false);
-                }
-              }}
-              disabled={checkingUpdates}
-              title={
-                updateInfo?.hasUpdate
-                  ? `Update available: ${updateInfo.latestVersion}`
-                  : "Check for XakuMedia updates"
-              }
-              className={`flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                updateInfo?.hasUpdate
-                  ? "border-accent/45 bg-accent text-on-accent shadow-sm shadow-accent/25 hover:bg-accent-vivid"
-                  : "border-hairline bg-surface text-muted hover:bg-raised hover:text-ink"
-              }`}
-            >
-              {checkingUpdates ? (
-                <RefreshCw className="h-3 w-3 animate-spin" />
-              ) : (
-                <Download className="h-3 w-3" />
-              )}
-              <span>
-                {updateInfo?.hasUpdate
-                  ? `Update ${updateInfo.latestVersion}`
-                  : checkingUpdates
-                  ? "Checking..."
-                  : "Update"}
-              </span>
-            </button>
+            {shouldShowUpdateButton(updateInfo) && (
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                disabled={checkingUpdates}
+                title={`Update available: ${updateInfo?.latestVersion ?? ""}`}
+                className="flex items-center gap-1.5 rounded-full border border-accent/45 bg-accent px-3 py-1 font-mono text-[11px] font-semibold text-on-accent shadow-sm shadow-accent/25 transition-colors hover:bg-accent-vivid disabled:opacity-60"
+              >
+                {checkingUpdates ? (
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                <span>Update {updateInfo?.latestVersion}</span>
+              </button>
+            )}
           </div>
         </header>
 
         {/* Main View Content */}
-        <div className="flex-1 overflow-y-auto px-8 py-7">
+        <div
+          ref={mainScrollRef}
+          data-scroll-container="main"
+          onScroll={(e) => {
+            if (activeTab === "scan") {
+              scanScrollTopRef.current = e.currentTarget.scrollTop;
+            }
+          }}
+          className="flex-1 overflow-y-auto px-8 py-7"
+        >
           {activeTab === "scan" && (window.api?.startScan ? (
             <BulkScanView
               prefillUrl={scanPrefillUrl}
@@ -1314,6 +1383,8 @@ export const App: React.FC = () => {
                 setActiveTab("settings");
               }}
               onOpenExternal={openExternal}
+              workspaceState={scanWorkspaceState}
+              onWorkspaceStateChange={setScanWorkspaceState}
               onPreviewItem={(item, opts) => void handleOpenPreview(item, null, opts)}
             />
           ) : (
@@ -2240,6 +2311,18 @@ export const App: React.FC = () => {
                       <Play className="h-3 w-3" />
                       <span>Resume All</span>
                     </button>
+                    {strictFailedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleRetryAll}
+                        disabled={retryingAll}
+                        className="px-2.5 py-1.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/35 rounded-md text-xs font-mono text-red-700 dark:text-red-300 flex items-center space-x-1 transition-colors disabled:opacity-50"
+                        title="Retry all failed downloads safely"
+                      >
+                        <RotateCcw className={`h-3 w-3 ${retryingAll ? "animate-spin" : ""}`} />
+                        <span>{retryingAll ? "Retrying..." : `Retry All (${strictFailedCount})`}</span>
+                      </button>
+                    )}
                     <button
                       onClick={handleCancelAll}
                       className="px-2.5 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline rounded-md text-xs font-mono text-amber-700 dark:text-amber-300 flex items-center space-x-1 transition-colors"
@@ -2588,10 +2671,12 @@ export const App: React.FC = () => {
                                 <>
                                   <button
                                     onClick={() =>
-                                      handleStartDownload(
-                                        task.media_item,
-                                        task.selected_format
-                                      )
+                                      isFailed && window.api?.retryDownload
+                                        ? void handleRetryDownload(task.id)
+                                        : void handleStartDownload(
+                                            task.media_item,
+                                            task.selected_format
+                                          )
                                     }
                                     className="px-2.5 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline rounded-md text-xs font-mono text-ink flex items-center space-x-1.5 transition-colors"
                                     title="Retry download"
@@ -3448,7 +3533,7 @@ export const App: React.FC = () => {
                       : "XakuMedia Updates"}
                   </h3>
                   <p className="text-xs font-mono text-muted">
-                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "1.5.0"}
+                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.0.0"}
                   </p>
                 </div>
               </div>

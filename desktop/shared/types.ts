@@ -198,6 +198,8 @@ export interface ScanProgressPayload {
   total_posts?: number | null;
   total_media?: number | null;
   total_pages?: number | null;
+  percent?: number | null;
+  stage_label?: string | null;
   phase?: string | null;
 }
 
@@ -521,6 +523,18 @@ export interface PauseAllDownloadsResult {
   paused_count: number;
 }
 
+export interface RetryDownloadResult {
+  task_id: string;
+  retried: boolean;
+}
+
+export interface RetryAllDownloadsResult {
+  retried_count: number;
+  skipped_count: number;
+  task_ids: string[];
+  tasks: DownloadTaskRecord[];
+}
+
 export interface CookieProfileRecord {
   id: string;
   domain: string;
@@ -557,6 +571,7 @@ export interface SavedSourceRecord {
   category?: string | null;
   author?: string | null;
   thumbnail_url?: string | null;
+  cached_avatar_path?: string | null;
   tags: string[];
   last_scanned_at?: string | null;
   last_item_count: number;
@@ -679,6 +694,14 @@ export interface DesktopApi {
   clearScanHistory: (scanId?: string) => Promise<ClearScanHistoryResult>;
 
   /**
+   * Delete a scan from the Scan Media workspace and purge its scan-result rows while keeping its history entry.
+   */
+  deleteScan?: (params: {
+    job_id?: string | null;
+    scan_id?: string | null;
+  }) => Promise<{ deleted: boolean; job_id?: string | null; scan_id?: string | null }>;
+
+  /**
    * Start a bulk discovery scan job. Returns immediately; results stream in
    * through the scan:* event subscriptions below.
    */
@@ -781,6 +804,34 @@ export interface DesktopApi {
   ) => Promise<{ removed: boolean; identity: string }>;
 
   /**
+   * Permanently delete an entire user folder (media files, manifests, and DB records).
+   */
+  deleteLibraryUserFolder?: (userFolderPath: string) => Promise<{
+    deleted: boolean;
+    user_path: string;
+    platform: string;
+    user: string;
+    removed_db_tasks: number;
+  }>;
+
+  /**
+   * Merge two or more user folders under one platform into a single unified user folder.
+   */
+  mergeLibraryUserFolders?: (
+    userFolderPaths: string[],
+    targetUsername: string
+  ) => Promise<{
+    merged: boolean;
+    platform: string;
+    target_username: string;
+    target_path: string;
+    deleted_sources: string[];
+    files_moved: number;
+    manifest_entries: number;
+    remapped_db_tasks: number;
+  }>;
+
+  /**
    * Subscribe to live updates when the download library folder changes on disk.
    */
   onLibraryChanged?: (callback: () => void) => () => void;
@@ -860,6 +911,16 @@ export interface DesktopApi {
    * Resume all paused download tasks.
    */
   resumeAllDownloads?: () => Promise<ResumeAllDownloadsResult>;
+
+  /**
+   * Retry a single failed or cancelled download task in-place.
+   */
+  retryDownload?: (taskId: string) => Promise<RetryDownloadResult>;
+
+  /**
+   * Retry all eligible failed download tasks.
+   */
+  retryAllDownloads?: (includeCancelled?: boolean) => Promise<RetryAllDownloadsResult>;
 
   /**
    * Cancel all active and queued download tasks.
@@ -1084,6 +1145,11 @@ export interface DesktopApi {
   selectCookieFile?: (defaultPath?: string) => Promise<string | null>;
 
   /**
+   * Open native multi-file dialog to select one or more cookie text files (.txt).
+   */
+  selectCookieFiles?: (defaultPath?: string) => Promise<string[]>;
+
+  /**
    * Save or bookmark a media source (channel, gallery, artist profile).
    */
   saveSource?: (source: Partial<SavedSourceRecord> & { url: string; title: string }) => Promise<{ source: SavedSourceRecord }>;
@@ -1112,6 +1178,11 @@ export interface DesktopApi {
    * Perform an incremental rescan across all saved sources.
    */
   rescanAllSources?: (tag?: string) => Promise<{ summary: RescanAllSummary }>;
+
+  /**
+   * Refresh and locally cache a saved source's avatar thumbnail.
+   */
+  refreshSourceAvatar?: (sourceId: string) => Promise<{ source: SavedSourceRecord | null }>;
 }
 
 export interface AppPreferences {
@@ -1125,6 +1196,7 @@ export interface AppPreferences {
   default_video_resolution: string;
   default_video_container: string;
   default_image_format: string;
+  chronological_date_naming?: boolean;
   theme: "dark" | "light" | "system";
   log_level: string;
   /** Preferred browser for one-click cookie import. */

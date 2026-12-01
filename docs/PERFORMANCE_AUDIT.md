@@ -307,3 +307,15 @@ Measured on Windows 11 (Python 3.12.10, `tracemalloc` + 25 ms RSS sampling):
 
 - **Rust (`_xaku_native.pyd`) — Default Production Engine:** Direct HTTP transfers & pooled scheduling (`NativeRustTransferClient`), adaptive per-host 429/503 concurrency control, Range/checksum/disk-space verification, parallel directory/manifest library scanning, batch manifest writes, and DASH MPD XML parsing.
 - **Python 3.12 — Retained Orchestration & Extraction Layer:** `yt-dlp`, `gallery-dl`, `httpx`/`BeautifulSoup` platform extractors, progressive `ScanManager`, `FFmpeg`/`FFprobe` muxing, `BandwidthThrottler`, and WAL-pooled SQLite schema/queries, plus automatic Python fallback whenever `_xaku_native.pyd` is absent.
+
+---
+
+## 9. UI Virtualization & Large-Collection Scaling Verification (V1.5.0 Release)
+
+| Scenario / Workload | Before (Dom-Limited Slices) | After (`VirtualGrid` + `React.memo` + Static Library Video Posters) |
+| :--- | :--- | :--- |
+| **1,000-item media grid viewport slice** | Unbounded slice growth on "Show more"; mass closures re-render all mounted cards on selection | **`40` mounted DOM cards** (across `250` rows, `0.114 ms` window calc) |
+| **10,000-item media grid viewport slice** | All expanded cards remain mounted in DOM; heavy `backdrop-blur` layers | **`40` mounted DOM cards** (across `2,500` rows, `0.0134 ms` window calc) |
+| **10,000-item composable review filters (`Long Videos >= 120s` + `Large Files >= 25MB`)** | N/A | **`5.992 ms`** (`500` matches) |
+| **9,981-item Shift+Click visual range selection** | N/A | **`5.663 ms`** (`m10..m9990`) |
+| **Download Library video cards (`DownloadLibraryView.tsx`)** | Eager `<video preload="metadata">` hardware decoder per card | Lightweight static poster cards + `VirtualGrid` windowing + `decoding="async"` |

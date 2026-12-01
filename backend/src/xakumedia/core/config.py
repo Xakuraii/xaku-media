@@ -13,7 +13,7 @@ class AppConfig(BaseModel):
 
     app_name: str = "XakuMedia"
     app_author: str = "XAKURAII"
-    version: str = "1.5.0"
+    version: str = "2.0.0"
 
     # Base Paths
     data_dir: Path = Field(default_factory=lambda: Path(user_data_dir("XakuMedia", "XAKURAII")))
@@ -35,6 +35,7 @@ class AppConfig(BaseModel):
     default_video_resolution: VideoResolution = VideoResolution.RES_1080P
     default_video_container: VideoContainer = VideoContainer.MP4
     default_image_format: ImageFormat = ImageFormat.ORIGINAL
+    chronological_date_naming: bool = False
 
     # Media Processing & External Tools
     ffmpeg_binary: Path | None = None

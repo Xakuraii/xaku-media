@@ -1,210 +1,234 @@
-<p align="center">
-  <img src="frontend/public/XakuMedia.svg" alt="XakuMedia Logo" width="130" />
+<div align="center">
+
+<img src="frontend/public/XakuMedia.svg" alt="XakuMedia Logo" width="112" />
+
+# XakuMedia
+
+**Open-source, local-first Windows desktop bulk media downloader**  
+*Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
+
+<p>
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.0">
+    <img src="https://img.shields.io/badge/release-v2.0.0-e11d48?style=flat-square" alt="Release v2.0.0" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
+  </a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/stack-Electron%20%7C%20React%20%7C%20Python%203.12%20%7C%20Rust-111827?style=flat-square" alt="Tech Stack" />
 </p>
 
-<h1 align="center">XakuMedia</h1>
-
-<p align="center">
-  <strong>Local-first Windows Desktop Bulk Media Downloader.</strong>
-  <br />
- A desktop media downloader for discovering, previewing, and bulk-downloading online videos and images.
+<p>
+  <a href="#download--installation">Download</a> •
+  <a href="#whats-new-in-v200">What&apos;s New in v2.0.0</a> •
+  <a href="#supported-platforms">Supported Platforms</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#development--build-from-source">Build from Source</a> •
+  <a href="#documentation">Docs</a>
 </p>
+
+</div>
 
 ---
 
 ## Overview
 
-**XakuMedia** is a local-first Windows 11 desktop application designed to discover, preview, organize, and bulk-download publicly accessible images and videos from URLs.
+**XakuMedia** is a local-first Windows 10/11 desktop application for discovering, previewing, filtering, and bulk-downloading publicly accessible photos and videos—without cloud accounts, rate-throttled web wrappers, or lossy recompression.
 
-Collecting media from web sources or social platforms often involves tedious manual saving, lossy compression, or unreliable browser extensions. XakuMedia provides an intuitive, high-performance workflow with fine-grained control over resolution, codecs, formats, and directory organization, storing all metadata and task history locally via SQLite without cloud dependencies.
-
----
-
-## Core Capabilities
-
-### 🔍 Progressive URL Scanning & Multi-Provider Extraction
-- **Direct Resource Scanner:** Probes HTTP `HEAD`/`Range GET` headers to discover direct image and video files without downloading complete bodies.
-- **`yt-dlp` Video Extraction:** Detects native video resolutions (up to 4K/1080p), containers (`mp4`, `webm`, `mkv`), video/audio codecs, and stream merging requirements.
-- **`gallery-dl` Album Extraction:** Discovers multi-item galleries, albums, and collections without polluting standard I/O channels.
-- **SSRF Hardened:** Multi-format IP literal parser rejects private RFC 1918 addresses, loopbacks, link-local, non-global CGNAT (`100.64.0.0/10`), cloud instance metadata endpoints, and blocked internal TLDs.
-
-### 📥 High-Performance Download Manager & Resumption
-- **Worker Slot Scheduling:** Strict concurrency bounds (configurable 1–10 simultaneous downloads, default 4). Remaining tasks queue safely without OS socket exhaustion.
-- **HTTP Range Resumption:** Seamlessly resumes partially downloaded `.part` files via `Range: bytes={offset}-` headers.
-- **Non-Destructive Sequential Naming:** Groups downloads into `<Platform>/<username>/Videos|Images/` libraries (`Youtube/`, `Facebook/`, `Instagram/`, `Tiktok/`, `X/`) with per-creator sequences (`xakuraii-vdo-1.mp4`, `xakuraii-img-1.jpg`). Deleted numbers are closed up on the next download, so the sequence is always `1..N` with no gaps, and existing files are never overwritten.
-- **Token-Bucket Bandwidth Throttling:** Dynamic download speed limits (e.g., 500 KB/s, 2 MB/s, 10 MB/s, Unlimited) shared across all concurrent worker threads with micro-slice sleep scheduling.
-
-### 🎞️ Stream Merging & Technical Media Inspection
-- **Dynamic FFmpeg/FFprobe Discovery:** Auto-detects local FFmpeg installations or bundled binaries.
-- **Lossless Stream Multiplexing:** Merges high-definition video-only and audio-only streams using copy mode (`-c copy`) without CPU-intensive re-encoding.
-- **Container Format Conversion:** Optional post-download conversion between MP4, WebM, MKV, MP3, and AAC.
-
-### 🖼️ In-App Preview & Media Library
-- **Integrated Video/Audio Player:** Modal media player with progress bar, volume controls, and loop toggle.
-- **High-Resolution Lightbox:** Image lightbox supporting keyboard navigation (Escape, +/-, 0, R), zoom (25%–400%), and 90° rotation.
-- **Media Library Search & Sorting:** Real-time query search, container filters, and 5-way sorting (`newest`, `oldest`, `title`, `size_desc`, `size_asc`).
-- **Pillow & FFmpeg Thumbnail Caching:** Generates and caches lightweight local thumbnails to eliminate remote image loading overhead.
-
-### 🔐 Session Credentials & Cookie Management
-- **Netscape Cookie Import:** Fault-tolerant parser supporting `#HttpOnly_` prefixes and standard 7-field formats.
-- **Automated Browser Cookie Extraction:** Imports cookies directly from local browsers (`Chrome`, `Edge`, `Firefox`, `Brave`, `Opera`, `Vivaldi`) using DPAPI decryption.
-- **Subdomain-Hierarchical Headers:** Merges domain-specific request headers across all extraction and download streams.
-
-### 📑 Saved Sources & Differential Rescanning
-- **One-Click Source Bookmarking:** Bookmark channels, profiles, and feeds with custom tags.
-- **Incremental Rescan:** Differential engine compares discovered URLs against local database records in $O(1)$ time, allowing 1-click batch download of only new items.
+Paste creator profiles, channels, albums, playlists, stories, or direct media URLs; inspect results inside virtualized 60 FPS media grids synced against local `xakumedia-library.json` manifests; skip what you don't need; and batch-download cleanly into organized `<Platform>/<Creator>/Videos|Images` folders.
 
 ---
 
-## Technical Stack
+## What's New in v2.0.0
+
+Version **2.0.0** is a major architectural and extraction milestone combining native Rust acceleration, full 5-platform story/profile discovery, multi-account cookie failover, and smarter library management:
+
+- **🦀 Hybrid Rust + Python Core (`_xaku_native.pyd`):** Native PyO3 multi-threaded HTTP streaming, fast local library/JSON manifest scanning, and XML DASH MPD parsing with transparent Python fallback.
+- **🔐 Multi-File Cookie Import & 5-Platform Failover:** Import multiple Netscape `.txt` cookie files at once in **Settings → Cookies & Sessions**. XakuMedia ranks active unlocked accounts first and fails over sequentially across saved cookies on **Facebook, TikTok, Instagram, X, YouTube**, `gallery-dl`, and direct media streams (`HTTP 401/403`).
+- **📸 Complete 5-Platform Discovery:**
+  - **Facebook:** Reels, Videos, Photos (`/photos_by`, `/photos_of`), Albums (`/photos_albums`, `/media/set/`), Featured Story Highlights, 24h Stories, Avatar, and Timeline sweeps—filtering out Notes and reshared posts while canonicalizing saved links to profile roots.
+  - **TikTok:** Profiles, Videos, Photo-mode Slideshows, and Active Stories (`/@user/stories`).
+  - **Instagram:** Posts, Reels, 24h Stories, and Story Highlights (preserving music-backed video audio tracks).
+  - **X (Twitter):** Media timelines + original timeline sweeps (including embedded videos/articles).
+  - **YouTube:** Channels, Shorts, Playlists, and single videos with short-edge quality selection (`1080p` / `4K` / best) and lossless FFmpeg stream merging.
+- **⚡ Real-% Progress & 60 FPS Virtualized Grids:** Monotonic multi-stage `%` progress bars during discovery, persistent `Completed` / `Skipped` badges across tab switches, composable review filters (`New only`, `Skipped Only`, `Long Videos`, `Large Files`), and cross-tab **Shift-Click** range selection.
+- **🗂️ Library Folder Management & Chronological Naming:** Delete or merge creator folders when a username changes (combining files and `xakumedia-library.json` history into one folder), plus optional chronological oldest-to-newest post-date filename sequencing.
+
+---
+
+## Supported Platforms
+
+| Platform | Discovered Scopes | Auth / Cookie Support | Notes |
+| :--- | :--- | :--- | :--- |
+| **Facebook** | Profiles, Reels, Videos, Photos, Albums, Featured Highlights, Stories, Avatar | Multi-account `.txt` failover & locked-profile ranking | Filters Notes/reshares; merges adaptive DASH audio + video via FFmpeg |
+| **TikTok** | Profiles, Videos, Photo Slideshows, Active Stories | Chrome-impersonated `yt-dlp` + multi-cookie failover | Preserves multi-image slideshows alongside HD videos & stories |
+| **Instagram** | Profiles, Posts, Reels, Stories, Highlights | Multi-account `.txt` failover | Preserves music tracks on Story/Highlight videos; supports 1080p DASH streams |
+| **X (Twitter)** | Media tabs, Original timelines, Statuses | Multi-account `.txt` failover | Captures photos, GIFs, video streams, and preview posters |
+| **YouTube** | Channels, Shorts, Playlists, Direct videos | Multi-account `.txt` failover | Short-edge resolution matching up to 4K + lossless `-c copy` muxing |
+| **Web / Galleries** | Direct media URLs & `gallery-dl` extractors | Domain-matched cookie profiles + custom headers | Range-resumable `.part` downloads with SSRF and NTFS ADS validation |
+
+> [!NOTE]
+> Extraction depends on public availability or the permissions of cookies you import locally. XakuMedia never bypasses DRM, paywalls, or platform access controls.
+
+---
+
+## Download & Installation
+
+Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, native **Rust** extension, and **FFmpeg/FFprobe**—no external dependencies required.
+
+| Artifact | Format | Verified Size | Notes |
+| :--- | :--- | :--- | :--- |
+| **Setup Installer** | `XakuMedia-Setup-2.0.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.0.0.exe` | ~155 MB | Single-file zero-install binary |
+
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+
+### Windows SmartScreen Notice
+Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
+
+### System Requirements
+- **OS:** Windows 10 / Windows 11 (64-bit x86_64)
+- **RAM:** 4 GB minimum (8 GB recommended for 4K FFmpeg stream merges)
+- **Disk:** ~350 MB for the app + space for downloaded media
+
+---
+
+## Architecture
+
+XakuMedia cleanly separates its Electron desktop shell, React UI, Python orchestration engine, and Rust native core over a strict context-isolated IPC and stdio JSON-RPC 2.0 boundary:
+
+```mermaid
+flowchart LR
+    UI["React + TypeScript + Vite UI\n(60 FPS Virtual Grids, Lightbox, Player)"]
+    PRE["Electron Preload Bridge\n(contextIsolation, typed DesktopApi)"]
+    MAIN["Electron Main Process\n(Dialogs, media-loader:// Range Stream, Updater)"]
+    PY["Python 3.12 Engine\n(Providers: yt-dlp, gallery-dl, Facebook/IG/X)"]
+    RS["Rust Native Core (_xaku_native.pyd)\n(HTTP Streaming, Library/JSON Scan, DASH XML)"]
+    DATA["Local Storage\n(SQLite WAL + xakumedia-library.json + FFmpeg)"]
+
+    UI <--> PRE
+    PRE <--> MAIN
+    MAIN <-->|"Stdio JSON-RPC 2.0"| PY
+    PY <-->|"PyO3 FFI"| RS
+    PY <--> DATA
+    RS <--> DATA
+```
+
+### Technical Stack
 
 | Layer | Technology |
 | :--- | :--- |
-| **Desktop Shell** | Electron (Process isolation, context-isolated minimal preload API) |
-| **Frontend** | React, TypeScript, Vite, Tailwind CSS, Lucide Icons |
-| **Media Engine** | Python 3.12 (Modular architecture, `httpx`, `yt-dlp`, `gallery-dl`, `Pillow`) |
-| **Media Processing** | FFmpeg & FFprobe (Stream merging, metadata probing) |
-| **Local Storage** | SQLite 3 in WAL mode (Metadata, task queue, settings, cookies, sources) |
-
----
-
-## Documentation Index
-
-Comprehensive technical documentation is maintained in the `docs/` directory:
-
-| Document | Description |
-| :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier architecture, IPC boundary, security isolation, and data flows. |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Milestone completion tracking, runtime verification records, and test results. |
-| **[docs/DEVELOPMENT_ROADMAP.md](docs/DEVELOPMENT_ROADMAP.md)** | Phase-by-phase development milestones and acceptance criteria. |
-| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite schema (Migrations V1–V4), ERD diagram, covering indexes, and maintenance CLI. |
-| **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 protocol reference and Electron Preload API contracts. |
-| **[docs/SECURITY.md](docs/SECURITY.md)** | Security threat model, SSRF multi-format IP defense, NTFS ADS mitigation, and CSP rules. |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | Production v0.1.0 release notes, benchmark evidence, and package distribution info. |
-| **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Public landing page Vercel deployment and GitHub Release binary distribution workflows. |
-| **[docs/SETUP.md](docs/SETUP.md)** | Developer environment setup, virtual environment commands, and build guides. |
+| **Desktop Shell** | Electron 33 (Process isolation, strict CSP, context-isolated preload IPC) |
+| **Frontend** | React 18, TypeScript, Vite 5, Tailwind CSS, Lucide Icons |
+| **Backend Engine** | Python 3.12 (`httpx`, `pydantic`, `yt-dlp`, `gallery-dl`, `curl_cffi`, `Pillow`) |
+| **Native Acceleration** | Rust via PyO3 (`reqwest`, `tokio`, `rayon`, `quick-xml`, `serde`) |
+| **Media Processing** | FFmpeg & FFprobe (Lossless `-c copy` muxing, probing, thumbnail extraction) |
+| **Persistence** | SQLite 3 (WAL mode, schema migrations) + portable `xakumedia-library.json` |
 
 ---
 
 ## Repository Structure
 
 ```text
-xakumedia/
-├── AGENTS.md               # Universal shared AI agent instructions
-├── README.md               # Project overview and documentation index
-├── .gitignore              # Repository exclusions (venv, node_modules, cache, media)
-├── package.json            # Root workspace orchestrator
-├── config/                 # Build & toolchain configuration
-│   └── electron-builder.yml # Windows NSIS & Portable packaging configuration
-│
-├── frontend/               # Vite + React + TypeScript desktop UI
-│   ├── package.json        # Frontend dependencies & scripts
-│   ├── index.html          # HTML application shell
-│   ├── vite.config.ts      # Vite configuration & path aliases
-│   ├── tsconfig.json       # TypeScript compiler settings
-│   ├── tailwind.config.js  # Dark/light theme styling tokens
-│   └── src/                # Modular UI source (components, hooks, styles)
-│
-├── desktop/                # Electron desktop shell
-│   ├── main/               # Electron main process & Python process manager
-│   ├── preload/            # Context-isolated secure preload bridge
-│   ├── shared/             # Shared IPC types and contracts
-│   └── dist/               # Bundled main and preload CJS output
-│
-├── backend/                # Python 3.12 media engine
-│   ├── pyproject.toml      # PEP 621 package metadata & dev tooling
-│   ├── .venv/              # Isolated virtual environment (gitignored)
-│   ├── src/xakumedia/      # Media engine modules (auth, db, downloader, extractors, etc.)
-│   └── tests/              # Pytest automated test suites (140 tests)
-│
-├── scripts/                # Developer, packaging, and database utilities
-├── docs/                   # Technical documentation and architecture blueprints
-├── .agents/                # Project agent instructions & learning system (local)
-└── my-learning/            # Personal educational walkthroughs (local)
+xaku-media/
+├── AGENTS.md                 # Shared engineering & verification standards
+├── LICENSE                   # MIT License
+├── package.json              # Root workspace scripts (dev, test, build, package)
+├── config/
+│   └── electron-builder.yml  # Windows NSIS & Portable packaging config
+├── desktop/
+│   ├── main/                 # Electron main process, JSON-RPC bridge, updater
+│   ├── preload/              # Context-isolated preload API
+│   └── shared/               # Shared TypeScript IPC contracts
+├── frontend/
+│   └── src/
+│       ├── components/       # Desktop workspace UI (Scan, Library, Queue, Settings)
+│       └── landing/          # Dual-mode public product landing page (Vercel-ready)
+├── backend/
+│   ├── pyproject.toml        # PEP 621 package config, Ruff & pytest settings
+│   ├── src/xakumedia/        # Python engine (auth, db, downloader, providers, scanning, server)
+│   └── tests/                # Automated pytest test suites
+├── engine-rs/                # Rust native PyO3 acceleration crate (`_xaku_native`)
+├── scripts/                  # Dev runner, desktop bundler, staging & clean utilities
+└── docs/                     # Architecture, DB schema, IPC, security & release docs
 ```
 
 ---
 
-## Getting Started
+## Development & Build from Source
 
 ### Prerequisites
-- **Windows 11 or Windows 10** (64-bit)
+- **Windows 10 / 11** (64-bit)
 - **Python 3.12+**
-- **Node.js 20+** (Active LTS) / **npm 10+**
-- **FFmpeg & FFprobe** in system PATH
+- **Node.js 20+** (LTS) & **npm 10+**
+- **FFmpeg & FFprobe** available on `PATH`
+- **Rust toolchain (`cargo` / `rustc`)** *(optional—only needed if modifying `engine-rs/`)*
 
-For step-by-step setup instructions, refer to [docs/SETUP.md](docs/SETUP.md).
-
-### Quick Start (Development)
+### Local Setup
 
 ```powershell
-# 1. Clone repository
-git clone https://github.com/Laykimhoung/xakumedia-downloader.git
-cd xakumedia-downloader
+# 1. Clone the repository
+git clone https://github.com/Xakuraii/xaku-media.git
+cd xaku-media
 
-# 2. Set up Python environment
+# 2. Create and populate the Python virtual environment
 python -m venv backend/.venv
 .\backend\.venv\Scripts\pip install -e "backend[dev]"
 
 # 3. Install frontend dependencies
 npm --prefix frontend install
 
-# 4. Launch development application (Hot-reload React + Electron + Python)
+# 4. Launch development mode (Vite HMR + Electron + Python engine)
 npm run dev
 ```
 
-### Verification & Testing
+### Tests, Linting & Packaging
 
 ```powershell
-# Run full cross-stack test suite (Desktop smoke + all 140 Python tests)
-npm test
-
-# Run Python automated test suite
-npm run test:python
-
-# Check Python code formatting & linting
+# Lint & typecheck
 npm run lint:python
-
-# Typecheck frontend TypeScript
 npm run typecheck
+
+# Run unit, UI, and desktop smoke tests
+npm run test:python
+npm run test:frontend
+npm run test:desktop
+cargo test --manifest-path engine-rs/Cargo.toml
+
+# Build production Windows installers (dist-package/)
+npm run build
+npm run package:win
 ```
+
+Output installers are written to `dist-package/`:
+- `XakuMedia-Setup-2.0.0.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.0.0.exe` (Portable Executable)
+- `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
 
-## Windows Packaging & Distribution
+## Documentation
 
-XakuMedia can be packaged into standalone Windows executables with bundled Python runtimes and FFmpeg:
-
-```powershell
-# 1. Prepare standalone Python 3.12 runtime and FFmpeg binaries
-npm run package:prepare
-
-# 2. Build Windows NSIS Installer (.exe)
-npm run package:nsis
-
-# 3. Build Windows Portable Executable (.exe)
-npm run package:portable
-
-# 4. Build unpacked directory bundle
-npm run package:dir
-```
-
-Output files are generated in `dist-package/`:
-- `XakuMedia-Setup-0.1.0.exe` (167 MB NSIS Installer)
-- `XakuMedia-Portable-0.1.0.exe` (148 MB Portable Executable)
-- `win-unpacked/XakuMedia.exe` (Unpacked Directory Bundle)
+| Document | Description |
+| :--- | :--- |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.0.0 changes, and verified test benchmarks |
+| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, covering indexes, and maintenance CLI |
+| **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
+| **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.0.0 changelog, architecture highlights, and installer artifacts |
+| **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
+| **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 
 ---
 
-## Development Principles
+## Privacy & Responsible Use
 
-- **Non-Destructive:** Existing user downloads are never overwritten; sequential numbering scans the folder, closes numbering gaps, and keeps stored download paths in sync.
-- **No Faked Features:** Incomplete or unverified features are never shown as functional.
-- **Local Privacy:** No telemetry, no third-party cloud backends, no DRM bypassing.
-- **Step-by-Step Delivery:** Development proceeds milestone-by-milestone with explicit verification at each step.
+- **Zero Telemetry & Local-First:** Scan history, queues, library manifests, and cookie files never leave your machine.
+- **Responsible Archiving:** XakuMedia is intended strictly for personal offline archiving of publicly accessible content or content your authenticated sessions legitimately allow. Always respect creator rights, copyright laws, and platform terms of service.
 
 ---
 
 ## License
 
-Personal and Private Project — Developed under the **XAKURAII** identity.
+Released under the **[MIT License](LICENSE)** · Copyright © 2026 **Xakuraii**.

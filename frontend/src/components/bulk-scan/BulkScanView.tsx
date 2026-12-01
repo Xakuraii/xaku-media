@@ -17,6 +17,10 @@ import type {
   ScanErrorInfo,
 } from "./types";
 import { isItemSkipped, itemKeys } from "./types";
+import {
+  createInitialScanWorkspaceState,
+  type PersistentScanWorkspaceState,
+} from "./selectionUtils";
 import { useScanJobs } from "./useScanJobs";
 import { useScanSelection } from "./useScanSelection";
 import {
@@ -37,6 +41,8 @@ export function BulkScanView({
   onDownloadStarted,
   onOpenSettings,
   onOpenExternal,
+  workspaceState,
+  onWorkspaceStateChange,
   onPreviewItem,
 }: BulkScanViewProps) {
   const {
@@ -50,13 +56,164 @@ export function BulkScanView({
     cancel,
     removeJob,
     refreshStats,
+    markItemsStatus,
   } = useScanJobs();
+
+  const [fallbackWorkspace, setFallbackWorkspace] = useState<PersistentScanWorkspaceState>(
+    createInitialScanWorkspaceState
+  );
+  const workspace = workspaceState ?? fallbackWorkspace;
+  const setWorkspace = onWorkspaceStateChange ?? setFallbackWorkspace;
+
+  const {
+    filter,
+    search,
+    focusedJobId,
+    hideSkipped,
+    showNewOnly,
+    skippedOnly,
+    longVideosOnly,
+    longVideoMinSeconds,
+    largeFilesOnly,
+    largeFileMinMb,
+    includeUnknownSize,
+  } = workspace;
+
+  const setFilter = useCallback(
+    (next: MediaFilter) => setWorkspace((prev) => ({ ...prev, filter: next })),
+    [setWorkspace]
+  );
+  const setSearch = useCallback(
+    (next: string) => setWorkspace((prev) => ({ ...prev, search: next })),
+    [setWorkspace]
+  );
+  const setFocusedJobId = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        focusedJobId: typeof next === "function" ? next(prev.focusedJobId) : next,
+      })),
+    [setWorkspace]
+  );
+  const toggleHideSkipped = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        hideSkipped: !prev.hideSkipped,
+        skippedOnly: !prev.hideSkipped ? false : prev.skippedOnly,
+      })),
+    [setWorkspace]
+  );
+  const toggleShowNewOnly = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        showNewOnly: !prev.showNewOnly,
+        skippedOnly: !prev.showNewOnly ? false : prev.skippedOnly,
+      })),
+    [setWorkspace]
+  );
+  const toggleSkippedOnly = useCallback(
+    () =>
+      setWorkspace((prev) => {
+        const next = !prev.skippedOnly;
+        return {
+          ...prev,
+          skippedOnly: next,
+          showNewOnly: next ? false : prev.showNewOnly,
+          hideSkipped: next ? false : prev.hideSkipped,
+        };
+      }),
+    [setWorkspace]
+  );
+  const toggleLongVideosOnly = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        longVideosOnly: !prev.longVideosOnly,
+      })),
+    [setWorkspace]
+  );
+  const setLongVideoMinSeconds = useCallback(
+    (seconds: number) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        longVideoMinSeconds: Math.max(1, Math.round(seconds)),
+      })),
+    [setWorkspace]
+  );
+  const toggleLargeFilesOnly = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        largeFilesOnly: !prev.largeFilesOnly,
+      })),
+    [setWorkspace]
+  );
+  const setLargeFileMinMb = useCallback(
+    (mb: number) =>
+      setWorkspace((prev) => ({
+        ...prev,
+        largeFileMinMb: Math.max(1, Math.round(mb)),
+      })),
+    [setWorkspace]
+  );
+  const toggleIncludeUnknownSize = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        includeUnknownSize: !prev.includeUnknownSize,
+      })),
+    [setWorkspace]
+  );
+  const clearReviewFilters = useCallback(
+    () =>
+      setWorkspace((prev) => ({
+        ...prev,
+        filter: "all",
+        search: "",
+        hideSkipped: false,
+        showNewOnly: false,
+        skippedOnly: false,
+        longVideosOnly: false,
+        largeFilesOnly: false,
+        includeUnknownSize: false,
+      })),
+    [setWorkspace]
+  );
+
+  const selectionControl = useMemo(
+    () => ({
+      selectedById: workspace.selectedById,
+      anchorByScope: workspace.anchorByScope,
+      onSelectionStateChange: (
+        updater: (prev: {
+          selectedById: Record<string, string>;
+          anchorByScope: Record<string, string | null>;
+        }) => {
+          selectedById: Record<string, string>;
+          anchorByScope: Record<string, string | null>;
+        }
+      ) => {
+        setWorkspace((prev) => {
+          const updated = updater({
+            selectedById: prev.selectedById,
+            anchorByScope: prev.anchorByScope,
+          });
+          return {
+            ...prev,
+            selectedById: updated.selectedById,
+            anchorByScope: updated.anchorByScope,
+          };
+        });
+      },
+    }),
+    [workspace.selectedById, workspace.anchorByScope, setWorkspace]
+  );
 
   const [input, setInput] = useState<string>("");
   const [error, setError] = useState<ScanErrorInfo | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [filter, setFilter] = useState<MediaFilter>("all");
-  const [search, setSearch] = useState<string>("");
   const [maxPosts, setMaxPosts] = useState<string>("");
   const [maxMedia, setMaxMedia] = useState<string>("");
   const [includeImages, setIncludeImages] = useState<boolean>(true);
@@ -64,16 +221,12 @@ export function BulkScanView({
   const [downloading, setDownloading] = useState<boolean>(false);
   const [showOptions, setShowOptions] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
-  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
-  const [downloaded, setDownloaded] = useState<Set<string>>(new Set());
-  const [skipped, setSkipped] = useState<Set<string>>(new Set());
+  const [completedTaskKeys, setCompletedTaskKeys] = useState<Set<string>>(new Set());
   const [skipping, setSkipping] = useState<boolean>(false);
   const [bookmarking, setBookmarking] = useState<boolean>(false);
   const [savedLinks, setSavedLinks] = useState<Set<string>>(new Set());
   const [savedAvatars, setSavedAvatars] = useState<Map<string, string>>(new Map());
   const [preferredResolution, setPreferredResolution] = useState<string>("1080p");
-  const [hideSkipped, setHideSkipped] = useState<boolean>(false);
-  const [showNewOnly, setShowNewOnly] = useState<boolean>(false);
   const [refreshingStats, setRefreshingStats] = useState<boolean>(false);
   const [savingUrls, setSavingUrls] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -98,44 +251,79 @@ export function BulkScanView({
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [prefillUrl, onPrefillConsumed]);
 
-  const refreshDownloaded = async () => {
+  const refreshDownloaded = useCallback(async () => {
     try {
       const result = await window.api?.getDownloadTasks?.(undefined, 500);
       const next = new Set<string>();
       for (const task of result?.tasks || []) {
         if (task.status !== "completed") continue;
         const item = task.media_item;
-        if (item?.id) next.add(item.id);
-        if (item?.provider_media_id) next.add(item.provider_media_id);
-        if (item?.original_url) next.add(item.original_url);
+        if (!item) continue;
+        itemKeys(item).forEach((key) => next.add(key));
+        if (item.id) next.add(item.id);
+        if (item.provider_media_id) next.add(item.provider_media_id);
+        if (item.original_url) next.add(item.original_url);
       }
-      setDownloaded(next);
+      setCompletedTaskKeys(next);
     } catch {
       // Non-fatal; "select new" will just be conservative.
     }
-  };
+  }, []);
 
   useEffect(() => {
     void refreshDownloaded();
-    const off = window.api?.onDownloadCompleted?.((completedTask) => {
+    const offDownload = window.api?.onDownloadCompleted?.((completedTask) => {
       const item = completedTask?.media_item;
       if (!item) {
         void refreshDownloaded();
         return;
       }
+      markItemsStatus([item], "downloaded");
       const keys = [item.id, item.provider_media_id, item.original_url, ...itemKeys(item)].filter(
         (k): k is string => Boolean(k)
       );
       if (keys.length === 0) return;
-      setDownloaded((prev) => {
+      setCompletedTaskKeys((prev) => {
         if (keys.every((k) => prev.has(k))) return prev;
         const next = new Set(prev);
         keys.forEach((k) => next.add(k));
         return next;
       });
     });
-    return () => off?.();
-  }, []);
+    const offLibrary = window.api?.onLibraryChanged?.(() => {
+      void refreshDownloaded();
+    });
+    return () => {
+      offDownload?.();
+      offLibrary?.();
+    };
+  }, [markItemsStatus, refreshDownloaded]);
+
+  // Derive downloaded and skipped badges directly from live library_status + completed tasks
+  // so tab switching never loses completed/skipped state and unskipping clears immediately.
+  const downloaded = useMemo(() => {
+    const next = new Set<string>(completedTaskKeys);
+    for (const post of allPosts) {
+      for (const item of post.media_items) {
+        if (item.library_status === "downloaded") {
+          itemKeys(item).forEach((key) => next.add(key));
+        }
+      }
+    }
+    return next;
+  }, [allPosts, completedTaskKeys]);
+
+  const skipped = useMemo(() => {
+    const next = new Set<string>();
+    for (const post of allPosts) {
+      for (const item of post.media_items) {
+        if (item.library_status === "skipped") {
+          itemKeys(item).forEach((key) => next.add(key));
+        }
+      }
+    }
+    return next;
+  }, [allPosts]);
 
   const refreshSavedLinks = useCallback(async () => {
     try {
@@ -159,33 +347,6 @@ export function BulkScanView({
     void refreshSavedLinks();
   }, [refreshSavedLinks]);
 
-  // Scan payloads carry the folder-manifest status, so a rescan (or a scan from
-  // another device) marks already downloaded/skipped items without a restart.
-  useEffect(() => {
-    const nextDownloaded = new Set<string>();
-    const nextSkipped = new Set<string>();
-    for (const post of allPosts) {
-      for (const item of post.media_items) {
-        if (item.library_status === "downloaded") itemKeys(item).forEach((key) => nextDownloaded.add(key));
-        else if (item.library_status === "skipped") itemKeys(item).forEach((key) => nextSkipped.add(key));
-      }
-    }
-    if (nextDownloaded.size > 0) {
-      setDownloaded((prev) => {
-        const merged = new Set(prev);
-        nextDownloaded.forEach((key) => merged.add(key));
-        return merged;
-      });
-    }
-    if (nextSkipped.size > 0) {
-      setSkipped((prev) => {
-        const merged = new Set(prev);
-        nextSkipped.forEach((key) => merged.add(key));
-        return merged;
-      });
-    }
-  }, [allPosts]);
-
   const saveScanLink = async (
     url: string,
     title: string,
@@ -203,20 +364,31 @@ export function BulkScanView({
     setError(null);
     try {
       const alreadySaved = savedLinks.has(url);
-      await window.api.saveSource({
+      const res = await window.api.saveSource({
         url,
         title: title || url,
         author: extra?.author || undefined,
         thumbnail_url: extra?.thumbnail_url || undefined,
       });
-      setSavedLinks((prev) => new Set(prev).add(url));
+      const canonicalUrl = res?.source?.url || url;
+      setSavedLinks((prev) => {
+        const next = new Set(prev);
+        next.add(url);
+        next.add(canonicalUrl);
+        return next;
+      });
       if (extra?.thumbnail_url) {
-        setSavedAvatars((prev) => new Map(prev).set(url, extra.thumbnail_url!));
+        setSavedAvatars((prev) => {
+          const next = new Map(prev);
+          next.set(url, extra.thumbnail_url!);
+          next.set(canonicalUrl, extra.thumbnail_url!);
+          return next;
+        });
       }
       setNotice(
         alreadySaved && extra?.thumbnail_url
-          ? `Updated profile avatar for ${title || url} in Saved Sources.`
-          : `Saved source link: ${url}`
+          ? `Updated profile avatar for ${res?.source?.title || title || canonicalUrl} in Saved Sources.`
+          : `Saved source link: ${canonicalUrl}`
       );
     } catch (err) {
       setError(explainStartFailure(err));
@@ -245,6 +417,7 @@ export function BulkScanView({
     clearSelection,
     selectByType,
     invertSelection,
+    pruneJobSelection,
   } = useScanSelection(
     allPosts,
     filteredPosts,
@@ -252,7 +425,18 @@ export function BulkScanView({
     downloaded,
     skipped,
     showNewOnly,
-    hideSkipped
+    hideSkipped,
+    focusedJobId,
+    selectionControl,
+    {
+      skippedOnly,
+      longVideosOnly,
+      longVideoMinSeconds,
+      largeFilesOnly,
+      largeFileMinMb,
+      includeUnknownSize,
+      preferredResolution,
+    }
   );
 
   const isUsableAvatarCandidate = (candidate?: string | null): candidate is string => {
@@ -396,13 +580,19 @@ export function BulkScanView({
           ? matchingJob.posts
           : allPosts.filter((p) => p.source_url === url || p.post_url === url);
         const details = pickSourceDetailsFromPosts(url, relatedPosts);
-        await window.api.saveSource({
+        const res = await window.api.saveSource({
           url,
           title: details.title,
           author: details.author,
           thumbnail_url: details.thumbnail_url,
         });
-        setSavedLinks((prev) => new Set(prev).add(url));
+        const canonicalUrl = res?.source?.url || url;
+        setSavedLinks((prev) => {
+          const next = new Set(prev);
+          next.add(url);
+          next.add(canonicalUrl);
+          return next;
+        });
         saved += 1;
       }
       setNotice(`Bookmarked ${saved} link${saved === 1 ? "" : "s"}.`);
@@ -469,15 +659,19 @@ export function BulkScanView({
   };
 
   const deleteScan = async (job: JobEntry) => {
-    const scanId = job.snapshot.scan_id;
+    const scanId = job.snapshot.scan_id ?? null;
+    const jobId = job.snapshot.job_id;
     try {
-      if (scanId && window.api?.clearScanHistory) {
+      if (window.api?.deleteScan) {
+        await window.api.deleteScan({ job_id: jobId, scan_id: scanId });
+      } else if (scanId && window.api?.clearScanHistory) {
         await window.api.clearScanHistory(scanId);
       }
-      removeJob(job.snapshot.job_id);
-      if (focusedJobId === job.snapshot.job_id) setFocusedJobId(null);
+      removeJob(jobId);
+      pruneJobSelection(jobId);
+      if (focusedJobId === jobId) setFocusedJobId(null);
       refreshStats();
-      setNotice("Scan deleted.");
+      setNotice("Scan removed from Scan Media (entry retained in Scan History).");
     } catch (err) {
       setError(explainStartFailure(err));
     }
@@ -565,11 +759,7 @@ export function BulkScanView({
     setNotice(null);
     try {
       const result = await window.api.skipMediaItems(selectedItems);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        for (const item of selectedItems) itemKeys(item).forEach((key) => next.add(key));
-        return next;
-      });
+      markItemsStatus(selectedItems, "skipped");
       setNotice(
         `Skipped ${result.count} item${result.count === 1 ? "" : "s"}; they will not show as new again.`
       );
@@ -592,11 +782,7 @@ export function BulkScanView({
     setNotice(null);
     try {
       const result = await window.api.unskipMediaItems(toUnskip);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        for (const item of toUnskip) itemKeys(item).forEach((key) => next.delete(key));
-        return next;
-      });
+      markItemsStatus(toUnskip, null);
       setNotice(
         `Restored ${result.count} item${result.count === 1 ? "" : "s"} as new.`
       );
@@ -613,21 +799,13 @@ export function BulkScanView({
     if (currentlySkipped) {
       if (!window.api?.unskipMediaItems) return false;
       await window.api.unskipMediaItems([item]);
-      setSkipped((prev) => {
-        const next = new Set(prev);
-        itemKeys(item).forEach((key) => next.delete(key));
-        return next;
-      });
+      markItemsStatus([item], null);
       setNotice("Restored item as new.");
       return false;
     }
     if (!window.api?.skipMediaItems) return false;
     await window.api.skipMediaItems([item]);
-    setSkipped((prev) => {
-      const next = new Set(prev);
-      itemKeys(item).forEach((key) => next.add(key));
-      return next;
-    });
+    markItemsStatus([item], "skipped");
     setNotice("Marked item as skipped; it will not show as new again.");
     return true;
   };
@@ -772,9 +950,22 @@ export function BulkScanView({
           onUnskip={() => void unskipSelected()}
           skipping={skipping}
           hideSkipped={hideSkipped}
-          onToggleHideSkipped={() => setHideSkipped((value) => !value)}
+          onToggleHideSkipped={toggleHideSkipped}
           showNewOnly={showNewOnly}
-          onToggleShowNewOnly={() => setShowNewOnly((value) => !value)}
+          onToggleShowNewOnly={toggleShowNewOnly}
+          skippedOnly={skippedOnly}
+          onToggleSkippedOnly={toggleSkippedOnly}
+          longVideosOnly={longVideosOnly}
+          longVideoMinSeconds={longVideoMinSeconds}
+          onToggleLongVideosOnly={toggleLongVideosOnly}
+          onLongVideoMinSecondsChange={setLongVideoMinSeconds}
+          largeFilesOnly={largeFilesOnly}
+          largeFileMinMb={largeFileMinMb}
+          includeUnknownSize={includeUnknownSize}
+          onToggleLargeFilesOnly={toggleLargeFilesOnly}
+          onLargeFileMinMbChange={setLargeFileMinMb}
+          onToggleIncludeUnknownSize={toggleIncludeUnknownSize}
+          onClearFilters={clearReviewFilters}
           onPreviewItem={(item) =>
             onPreviewItem?.(item, {
               isSkipped: isItemSkipped(item, skipped),
