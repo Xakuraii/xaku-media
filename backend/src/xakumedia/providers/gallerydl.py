@@ -283,6 +283,7 @@ class GalleryDlProvider(BaseProvider):
                 pagination=False,
                 images=True,
                 videos=True,
+                has_cookies=has_cookies,
                 notes="No gallery-dl extractor matched this URL.",
             )
         return ProviderCapabilities(
@@ -350,6 +351,10 @@ class GalleryDlProvider(BaseProvider):
                     # Scope cookies to this site's extractor instead of leaking
                     # one site's session to every gallery-dl request.
                     gdl_config.set(("extractor", category), "cookies", str(cookie_path))
+                else:
+                    gdl_config.set(("extractor", category), "cookies", None)
+            elif category:
+                gdl_config.set(("extractor", category), "cookies", None)
             if category in MERGED_VIDEO_CATEGORIES:
                 gdl_config.set(("extractor", category), "videos", "merged")
             if category == "twitter":

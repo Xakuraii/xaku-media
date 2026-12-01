@@ -27,6 +27,7 @@ from ..base import (
     TotalCallback,
     WarningCallback,
     host_of,
+    lookup_cookie_profile,
     make_media_item,
     make_post,
 )
@@ -394,10 +395,13 @@ def _extract_tokens_and_preload_vars(
     dtsg_match = re.search(r'"DTSGInitialData",\[\],\{"token":"([^"]+)"', clean)
     lsd_match = re.search(r'"LSD",\[\],\{"token":"([^"]+)"', clean)
     preload_vars: dict[str, Any] = {}
-    for m in re.finditer(r'"variables":(\{"collectionToken"[^}]+\})', clean):
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r'"variables":(\{"collectionToken")', clean):
         try:
-            preload_vars = json.loads(m.group(1))
-            break
+            parsed, _ = decoder.raw_decode(clean, m.start(1))
+            if isinstance(parsed, dict):
+                preload_vars = parsed
+                break
         except Exception:
             continue
     return (
@@ -405,6 +409,32 @@ def _extract_tokens_and_preload_vars(
         lsd_match.group(1) if lsd_match else None,
         preload_vars,
     )
+
+
+def _extract_preloader_query(
+    clean_html: str,
+    preloader_prefix: str,
+    query_name: str | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Safely extract ``(query_id, variables_dict)`` for a Relay preloader JSON block."""
+    pattern = (
+        rf'"adp_{re.escape(preloader_prefix)}_[^"]+",'
+        r'"queryID":"(\d+)","variables":'
+    )
+    decoder = json.JSONDecoder()
+    for m in re.finditer(pattern, clean_html):
+        try:
+            variables, end_idx = decoder.raw_decode(clean_html, m.end())
+        except Exception:
+            continue
+        if not isinstance(variables, dict):
+            continue
+        if query_name:
+            tail = clean_html[end_idx : end_idx + len(query_name) + 32]
+            if f'"queryName":"{query_name}"' not in tail:
+                continue
+        return m.group(1), variables
+    return None
 
 
 def _resolve_doc_id_from_bundles(
@@ -475,23 +505,35 @@ def _resolve_doc_id_from_bundles(
 
 def _find_nested_connection(obj: Any, conn_keys: tuple[str, ...]) -> dict[str, Any] | None:
     """Locate a Relay connection dict (`edges` + `page_info`) anywhere in a response tree."""
+    conn, _ = _find_nested_connection_with_id(obj, conn_keys)
+    return conn
+
+
+def _find_nested_connection_with_id(
+    obj: Any,
+    conn_keys: tuple[str, ...],
+    parent_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Locate ``(connection_dict, enclosing_node_id)`` anywhere in a Relay response tree."""
     if isinstance(obj, list):
         for item in obj:
-            found = _find_nested_connection(item, conn_keys)
-            if found is not None:
-                return found
-        return None
+            conn, cid = _find_nested_connection_with_id(item, conn_keys, parent_id)
+            if conn is not None:
+                return conn, cid
+        return None, None
     if not isinstance(obj, dict):
-        return None
+        return None, None
+    raw_id = obj.get("id")
+    current_id = str(raw_id) if isinstance(raw_id, str) and raw_id else parent_id
     for key in conn_keys:
         val = obj.get(key)
         if isinstance(val, dict) and ("page_info" in val or "edges" in val):
-            return val
+            return val, current_id
     for val in obj.values():
-        found = _find_nested_connection(val, conn_keys)
-        if found is not None:
-            return found
-    return None
+        conn, cid = _find_nested_connection_with_id(val, conn_keys, current_id)
+        if conn is not None:
+            return conn, cid
+    return None, None
 
 
 def _extract_video_ids_from_edges(edges: Any) -> list[str]:
@@ -619,6 +661,11 @@ def _extract_highlight_bucket_ids(
         if not isinstance(obj, dict):
             return
         typename = str(obj.get("__typename") or "")
+        if (
+            typename == "DirectMessageThreadBucket"
+            or obj.get("__isStoryBucket") == "DirectMessageThreadBucket"
+        ):
+            return
         now_inside = (
             inside_bucket
             or "__isStoryBucket" in obj
@@ -657,6 +704,32 @@ def _extract_highlight_bucket_ids(
     return ordered
 
 
+def _is_fb_note_story(story: dict[str, Any]) -> bool:
+    """Return True for Facebook Messenger/Profile Note cards backed by a user's PFP."""
+    if not isinstance(story, dict):
+        return False
+    card_info = story.get("story_card_info")
+    if isinstance(card_info, dict):
+        bucket = card_info.get("bucket")
+        if (
+            isinstance(bucket, dict)
+            and bucket.get("__isStoryBucket") == "DirectMessageThreadBucket"
+        ):
+            return True
+    for ov in story.get("story_overlays") or ():
+        if not isinstance(ov, dict):
+            continue
+        tn = str(ov.get("__typename") or "")
+        is_ov = str(ov.get("__isStoryOverlay") or "")
+        if (
+            "FBNotes" in tn
+            or "FBNotes" in is_ov
+            or isinstance(ov.get("msgr_user_rich_status"), dict)
+        ):
+            return True
+    return False
+
+
 def _collect_story_nodes_from_payloads(
     payloads: list[Any],
     *,
@@ -668,12 +741,17 @@ def _collect_story_nodes_from_payloads(
     owner_name: str | None = None
 
     def _is_other_bucket(obj: dict[str, Any]) -> bool:
+        typename = str(obj.get("__typename") or "")
+        bid = obj.get("id")
+        if (
+            typename == "DirectMessageThreadBucket"
+            or obj.get("__isStoryBucket") == "DirectMessageThreadBucket"
+        ) and (not target_bucket_id or str(bid or "") != target_bucket_id):
+            return True
         if not target_bucket_id:
             return False
-        bid = obj.get("id")
         if not isinstance(bid, (str, int)) or not str(bid):
             return False
-        typename = str(obj.get("__typename") or "")
         is_bucket = (
             "__isStoryBucket" in obj
             or "Bucket" in typename
@@ -800,9 +878,8 @@ class FacebookProvider(GalleryDlProvider):
 
     def capabilities_for(self, url: str) -> ProviderCapabilities:
         target = _parse_facebook_url(url)
-        has_cookies = super().capabilities_for("https://www.facebook.com/").has_cookies
+        has_cookies = lookup_cookie_profile(self._cookie_candidate_urls(url)) is not None
         if target.scope == "stories":
-            caps = super().capabilities_for("https://www.facebook.com/")
             return ProviderCapabilities(
                 provider=self.name,
                 label=self.label,
@@ -881,15 +958,18 @@ class FacebookProvider(GalleryDlProvider):
             getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
             for c in (getattr(extractor, "cookies", None) or ())
         )
+        warm_html = ""
         try:
-            extractor.request(f"{profile_base}/photos_by", fatal=False)
+            resp = extractor.request(f"{profile_base}/photos_by", fatal=False)
+            warm_html = getattr(resp, "text", "") or ""
         except Exception:
             pass
         has_c_user = any(
             getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
             for c in (getattr(extractor, "cookies", None) or ())
         )
-        if had_c_user and not has_c_user:
+        logged_out_html = '"ACCOUNT_ID":"0"' in warm_html or '"USER_ID":"0"' in warm_html
+        if had_c_user and (not has_c_user or logged_out_html):
             setattr(extractor, "_xaku_session_expired", True)
         return extractor
 
@@ -1472,6 +1552,52 @@ class FacebookProvider(GalleryDlProvider):
             if resume_state is not None:
                 resume_state["cursor"] = cursor
 
+    def _fetch_top_app_section_connection(
+        self,
+        clean_html: str,
+        *,
+        extractor: Any,
+        dtsg: str | None,
+        lsd: str | None,
+        referer: str,
+        conn_keys: tuple[str, ...],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Resolve a deferred tab connection via ``ProfileCometTopAppSectionQuery``."""
+        if not lsd:
+            return None, None
+        pre = _extract_preloader_query(
+            clean_html,
+            "ProfileCometTopAppSectionQuery",
+            "ProfileCometTopAppSectionQuery",
+        ) or _extract_preloader_query(
+            clean_html,
+            "ProfileCometTopAppSectionQuery",
+        )
+        if pre is None:
+            return None, None
+        doc_id, pre_vars = pre
+        raw = self._graphql_post_raw(
+            extractor,
+            fb_dtsg=dtsg or "",
+            lsd=lsd,
+            friendly_name="ProfileCometTopAppSectionQuery",
+            doc_id=doc_id,
+            variables=pre_vars,
+            referer=referer,
+        )
+        if not raw:
+            return None, None
+        chunks = _parse_ndjson_chunks(raw)
+        conn, col_id = _find_nested_connection_with_id(chunks, conn_keys)
+        if conn is not None and col_id:
+            return conn, col_id
+        clean_raw = raw.replace("\\/", "/")
+        for key in conn_keys:
+            ext_conn, ext_id = _extract_connection_info(clean_raw, key)
+            if ext_conn is not None and ext_id:
+                return ext_conn, ext_id
+        return conn, col_id
+
     def _iter_paginated_reels(
         self,
         profile_base: str,
@@ -1500,6 +1626,15 @@ class FacebookProvider(GalleryDlProvider):
         clean = html_text.replace("\\/", "/")
         dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
         shorts_conn, col_id = _extract_connection_info(clean, "aggregated_fb_shorts")
+        if (shorts_conn is None or not col_id) and lsd:
+            shorts_conn, col_id = self._fetch_top_app_section_connection(
+                clean,
+                extractor=extractor,
+                dtsg=dtsg,
+                lsd=lsd,
+                referer=reels_url,
+                conn_keys=("aggregated_fb_shorts",),
+            )
 
         author_fallback = profile_base.rsplit("/", 1)[-1]
         m_title = re.search(r"<title>([^<|]+)", html_text)
@@ -1632,29 +1767,108 @@ class FacebookProvider(GalleryDlProvider):
         state: _DiscoveryState,
         seen_video_ids: set[str],
     ) -> Iterator[Post]:
+        pending: list[str] = []
         for vid in video_ids:
-            if cancel_event.is_set() or state.limit_reached():
-                return
             if not vid or vid in seen_video_ids:
                 continue
             seen_video_ids.add(vid)
+            pending.append(vid)
+        if not pending:
+            return
+
+        def _fetch_one(vid: str, ex: Any) -> tuple[list[Post], list[str]]:
+            local_warns: list[str] = []
             posts = self._extract_single_facebook_video(
                 f"https://www.facebook.com/watch/?v={vid}",
-                extractor,
+                ex,
                 fallback_author=author_fallback,
-                warn=warn,
+                warn=local_warns.append,
             )
             if not posts:
                 posts = self._extract_single_facebook_video(
                     f"https://www.facebook.com/reel/{vid}",
-                    extractor,
+                    ex,
                     fallback_author=author_fallback,
-                    warn=warn,
+                    warn=local_warns.append,
                 )
-            for post in posts:
-                state.posts_emitted += 1
-                state.media_count += len(post.media_items)
-                yield post
+            return posts, local_warns
+
+        use_parallel = (
+            len(pending) >= 2
+            and getattr(extractor, "session", None) is not None
+            and getattr(extractor, "cookies", None) is not None
+        )
+        if not use_parallel:
+            for vid in pending:
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                posts, local_warns = _fetch_one(vid, extractor)
+                for w_msg in local_warns:
+                    warn(w_msg)
+                for post in posts:
+                    state.posts_emitted += 1
+                    state.media_count += len(post.media_items)
+                    yield post
+            return
+
+        import requests as _requests
+
+        thread_local = threading.local()
+        base_cookies = getattr(extractor, "cookies", None)
+        base_headers = dict(getattr(getattr(extractor, "session", None), "headers", {}) or {})
+
+        class _VideoWorkerExtractor:
+            def __init__(self) -> None:
+                self.cookies = base_cookies
+
+            def _session(self) -> _requests.Session:
+                sess = getattr(thread_local, "session", None)
+                if sess is None:
+                    sess = _requests.Session()
+                    if base_headers:
+                        sess.headers.update(base_headers)
+                    if base_cookies is not None:
+                        sess.cookies.update(base_cookies)
+                    thread_local.session = sess
+                return sess
+
+            def request(
+                self,
+                url: str,
+                *,
+                method: str = "GET",
+                headers: dict[str, str] | None = None,
+                data: dict[str, Any] | None = None,
+                fatal: bool = False,
+            ) -> Any:
+                _ = fatal
+                return self._session().request(
+                    method, url, headers=headers, data=data, timeout=15.0
+                )
+
+        worker_ex = _VideoWorkerExtractor()
+        batch_size = 4
+        with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
+            for start in range(0, len(pending), batch_size):
+                if cancel_event.is_set() or state.limit_reached():
+                    return
+                batch = pending[start : start + batch_size]
+                futures = [pool.submit(_fetch_one, vid, worker_ex) for vid in batch]
+                for fut in futures:
+                    if cancel_event.is_set() or state.limit_reached():
+                        return
+                    try:
+                        posts, local_warns = fut.result()
+                    except Exception:
+                        continue
+                    for w_msg in local_warns:
+                        warn(w_msg)
+                    for post in posts:
+                        if cancel_event.is_set() or state.limit_reached():
+                            return
+                        state.posts_emitted += 1
+                        state.media_count += len(post.media_items)
+                        yield post
 
     def _iter_paginated_videos(
         self,
@@ -1761,6 +1975,15 @@ class FacebookProvider(GalleryDlProvider):
             vb_conn, vb_col_id = _extract_connection_info(vb_clean, "pageItems")
             if vb_conn is None or not vb_col_id:
                 vb_conn, vb_col_id = _extract_connection_info(vb_clean, "all_videos")
+            if (vb_conn is None or not vb_col_id) and lsd:
+                vb_conn, vb_col_id = self._fetch_top_app_section_connection(
+                    vb_clean,
+                    extractor=extractor,
+                    dtsg=dtsg,
+                    lsd=lsd,
+                    referer=videos_by_url,
+                    conn_keys=("pageItems", "all_videos"),
+                )
 
             if vb_conn and vb_col_id and vb_col_id != page_id:
                 base_vb_vars = {
@@ -1934,18 +2157,15 @@ class FacebookProvider(GalleryDlProvider):
             not (s.get("attachments") or s.get("media")) for s in initial_stories
         )
         if needs_gql and lsd:
-            m_pre = re.search(
-                r'"adp_StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader_[^"]+",'
-                r'"queryID":"(\d+)","variables":(\{.*?\}),'
-                r'"queryName":"StoriesSuspenseContentPaneRootWithEntryPointQuery"',
+            pre_story = _extract_preloader_query(
                 clean,
+                "StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader",
+                STORIES_CONTENT_QUERY_NAME,
             )
-            if m_pre:
-                doc_id = m_pre.group(1)
-                try:
-                    variables = json.loads(m_pre.group(2))
-                except Exception:
-                    variables = {}
+            if pre_story is not None:
+                doc_id, variables = pre_story
+                variables = dict(variables)
+                variables["isFbNotesIncluded"] = False
             else:
                 doc_id = _resolve_doc_id_from_bundles(clean, STORIES_CONTENT_QUERY_NAME)
                 variables = {
@@ -1956,7 +2176,7 @@ class FacebookProvider(GalleryDlProvider):
                     "focusCommentID": None,
                     "initialBucketID": bucket_id,
                     "initialLoad": True,
-                    "isFbNotesIncluded": True,
+                    "isFbNotesIncluded": False,
                     "isStoriesArchive": False,
                     "scale": 1,
                     "shouldDeferLoad": False,
@@ -1983,6 +2203,8 @@ class FacebookProvider(GalleryDlProvider):
         for story in initial_stories:
             if cancel_event.is_set() or state.limit_reached():
                 return
+            if _is_fb_note_story(story):
+                continue
             story_id = str(story.get("id") or "")
             attachments = story.get("attachments") or []
             media_candidates: list[dict[str, Any]] = []
@@ -2202,46 +2424,44 @@ class FacebookProvider(GalleryDlProvider):
             _walk(objs)
             return views
 
-        m_pre = re.search(
-            r'"adp_ProfileCometTimelineListViewRootQueryRelayPreloader_[^"]+",'
-            r'"queryID":"(\d+)","variables":(\{.*?\}),'
-            r'"queryName":"ProfileCometTimelineListViewRootQuery"',
+        pre_tl_root = _extract_preloader_query(
             clean,
+            "ProfileCometTimelineListViewRootQueryRelayPreloader",
+            TIMELINE_ROOT_QUERY_NAME,
         )
-        m_hdr_pre = re.search(
-            r'"adp_ProfileCometHeaderQueryRelayPreloader_[^"]+",'
-            r'"queryID":"(\d+)","variables":(\{.*?\}),'
-            r'"queryName":"ProfileCometHeaderQuery"',
+        pre_hdr = _extract_preloader_query(
             clean,
+            "ProfileCometHeaderQueryRelayPreloader",
+            "ProfileCometHeaderQuery",
         )
         if lsd:
             dtsg_token = dtsg or ""
             try:
-                if m_hdr_pre:
+                if pre_hdr is not None:
                     hdr_raw = self._graphql_post_raw(
                         extractor,
                         fb_dtsg=dtsg_token,
                         lsd=lsd,
                         friendly_name="ProfileCometHeaderQuery",
-                        doc_id=m_hdr_pre.group(1),
-                        variables=json.loads(m_hdr_pre.group(2)),
+                        doc_id=pre_hdr[0],
+                        variables=pre_hdr[1],
                         referer=profile_base,
                     )
                     if hdr_raw:
                         payloads.extend(_parse_ndjson_chunks(hdr_raw))
 
-                variables = json.loads(m_pre.group(2)) if m_pre else {}
+                variables = pre_tl_root[1] if pre_tl_root is not None else {}
                 target_uid = str(variables.get("userID") or "")
                 has_next, cursor, ssr_uid = _find_tile_page_info(payloads)
                 target_uid = ssr_uid or target_uid
 
-                if not cursor and m_pre:
+                if not cursor and pre_tl_root is not None:
                     raw_gql = self._graphql_post_raw(
                         extractor,
                         fb_dtsg=dtsg_token,
                         lsd=lsd,
                         friendly_name=TIMELINE_ROOT_QUERY_NAME,
-                        doc_id=m_pre.group(1),
+                        doc_id=pre_tl_root[0],
                         variables=variables,
                         referer=profile_base,
                     )
@@ -2635,21 +2855,23 @@ class FacebookProvider(GalleryDlProvider):
 
         initial_conn: dict[str, Any] | None = None
         album_node_id: str | None = None
-        m_pre = re.search(
-            r'"adp_ProfileCometLegacyAlbumViewRootQueryRelayPreloader_[^"]+",'
-            r'"queryID":"(\d+)","variables":(\{.*?\})',
+        pre_album = _extract_preloader_query(
             clean,
+            "ProfileCometLegacyAlbumViewRootQueryRelayPreloader",
+            ALBUM_VIEW_ROOT_QUERY_NAME,
+        ) or _extract_preloader_query(
+            clean,
+            "ProfileCometLegacyAlbumViewRootQueryRelayPreloader",
         )
-        if m_pre and lsd:
+        if pre_album is not None and lsd:
             try:
-                root_vars = json.loads(m_pre.group(2))
                 raw = self._graphql_post_raw(
                     extractor,
                     fb_dtsg=dtsg or "",
                     lsd=lsd,
                     friendly_name=ALBUM_VIEW_ROOT_QUERY_NAME,
-                    doc_id=m_pre.group(1),
-                    variables=root_vars,
+                    doc_id=pre_album[0],
+                    variables=pre_album[1],
                     referer=album_url,
                 )
                 chunks = _parse_ndjson_chunks(raw) if raw else []
@@ -2693,6 +2915,7 @@ class FacebookProvider(GalleryDlProvider):
                 had_warning = True
             warn(msg)
 
+        edges_seen = 0
         for edges in self._paginate_connection(
             extractor=extractor,
             clean_html=clean,
@@ -2717,6 +2940,7 @@ class FacebookProvider(GalleryDlProvider):
             label="album",
         ):
             for edge in edges:
+                edges_seen += 1
                 if cancel_event.is_set() or state.limit_reached():
                     return
                 post = self._photo_post_from_gql_edge(
@@ -2731,8 +2955,15 @@ class FacebookProvider(GalleryDlProvider):
                     yield post
 
         if album_status is not None:
+            initial_pinfo = (
+                initial_conn.get("page_info") if isinstance(initial_conn, dict) else None
+            )
+            clean_empty_album = (
+                isinstance(initial_pinfo, dict)
+                and initial_pinfo.get("has_next_page") is False
+            )
             album_status["count"] = gql_count
-            album_status["complete"] = gql_count > 0 and not had_warning
+            album_status["complete"] = (edges_seen > 0 or clean_empty_album) and not had_warning
 
     def _iter_paginated_photo_collections(
         self,
@@ -2768,6 +2999,7 @@ class FacebookProvider(GalleryDlProvider):
                     break
                 is_primary_tab = tab_idx == 0
                 gql_photo_count = 0
+                edges_seen = 0
                 gql_had_warning = False
 
                 def _photos_warn(msg: str) -> None:
@@ -2784,6 +3016,15 @@ class FacebookProvider(GalleryDlProvider):
                         clean = html_text.replace("\\/", "/")
                         dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
                         conn, col_id = _extract_connection_info(clean, "pageItems")
+                        if (conn is None or not col_id) and lsd:
+                            conn, col_id = self._fetch_top_app_section_connection(
+                                clean,
+                                extractor=extractor,
+                                dtsg=dtsg,
+                                lsd=lsd,
+                                referer=photos_url,
+                                conn_keys=("pageItems",),
+                            )
                         if conn and col_id:
                             base_vars = {
                                 k: v
@@ -2814,6 +3055,7 @@ class FacebookProvider(GalleryDlProvider):
                                 label="photos" if is_primary_tab else "tagged photos",
                             ):
                                 for edge in edges:
+                                    edges_seen += 1
                                     if cancel_event.is_set() or state.limit_reached():
                                         return
                                     post = self._photo_post_from_gql_edge(
@@ -2832,7 +3074,7 @@ class FacebookProvider(GalleryDlProvider):
                         warn(f"Facebook older photos pagination failed: {exc}")
                 if is_primary_tab and photos_status is not None:
                     photos_status["count"] = gql_photo_count
-                    photos_status["complete"] = gql_photo_count > 0 and not gql_had_warning
+                    photos_status["complete"] = edges_seen > 0 and not gql_had_warning
 
         if include_albums_tab and not cancel_event.is_set() and not state.limit_reached():
             albums_url = f"{profile_base}/photos_albums"
@@ -2846,6 +3088,15 @@ class FacebookProvider(GalleryDlProvider):
                     clean = html_text.replace("\\/", "/")
                     dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
                     conn, col_id = _extract_connection_info(clean, "pageItems")
+                    if (conn is None or not col_id) and lsd:
+                        conn, col_id = self._fetch_top_app_section_connection(
+                            clean,
+                            extractor=extractor,
+                            dtsg=dtsg,
+                            lsd=lsd,
+                            referer=albums_url,
+                            conn_keys=("pageItems",),
+                        )
                     if conn and col_id:
                         base_vars = {
                             k: v
@@ -3050,21 +3301,14 @@ class FacebookProvider(GalleryDlProvider):
         if not lsd:
             return
 
-        m_pre = re.search(
-            r'"adp_ProfileCometTimelineFeedQueryRelayPreloader_[^"]+",'
-            r'"queryID":"(\d+)","variables":(\{.*?\}),'
-            r'"queryName":"ProfileCometTimelineFeedQuery"',
+        pre = _extract_preloader_query(
             clean,
-        )
-        if not m_pre:
+            "ProfileCometTimelineFeedQueryRelayPreloader",
+            TIMELINE_FEED_QUERY_NAME,
+        ) or _extract_preloader_query(clean, "ProfileCometTimelineFeedQuery")
+        if pre is None:
             return
-
-        try:
-            feed_vars = json.loads(m_pre.group(2))
-        except Exception:
-            return
-        if not isinstance(feed_vars, dict):
-            return
+        feed_doc_id, feed_vars = pre
 
         profile_uid = str(
             feed_vars.get("userID") or feed_vars.get("id") or ""
@@ -3080,21 +3324,61 @@ class FacebookProvider(GalleryDlProvider):
             if candidate and candidate.lower() != "facebook":
                 author_fallback = candidate
 
+        _skip_feed_info_keys = {
+            "feedback",
+            "comments",
+            "comment_rendering_instance",
+            "attached_story",
+            "attached_story_layout",
+            "shared_from",
+            "reshared_story",
+            "shared_post",
+        }
+        _timeline_skip_keys = _skip_feed_info_keys | {
+            "actors",
+            "story_bucket_owner",
+            "profile_header_renderer",
+            "profilePhoto",
+            "profilePicLarge",
+            "profilePicMedium",
+            "profilePicSmall",
+            "profile_picture_for_sticky_bar",
+            "user_avatar",
+        }
+
         def _extract_feed_page_info(chunks: list[Any]) -> dict[str, Any] | None:
-            found: dict[str, Any] | None = None
-            stack = list(chunks)
-            while stack:
-                node = stack.pop()
+            for chunk in chunks:
+                if not isinstance(chunk, dict):
+                    continue
+                path = chunk.get("path") or []
+                if isinstance(path, list) and "timeline_list_feed_units" in path:
+                    data = chunk.get("data")
+                    if isinstance(data, dict):
+                        pinfo = data.get("page_info")
+                        if isinstance(pinfo, dict) and "has_next_page" in pinfo:
+                            return pinfo
+            queue: list[Any] = list(chunks)
+            fallback: dict[str, Any] | None = None
+            while queue:
+                node = queue.pop(0)
                 if isinstance(node, list):
-                    stack.extend(node)
+                    queue.extend(node)
                 elif isinstance(node, dict):
-                    pinfo = node.get("page_info")
-                    if isinstance(pinfo, dict) and "has_next_page" in pinfo:
-                        found = pinfo
-                    for val in node.values():
+                    units = node.get("timeline_list_feed_units")
+                    if isinstance(units, dict):
+                        upinfo = units.get("page_info")
+                        if isinstance(upinfo, dict) and "has_next_page" in upinfo:
+                            return upinfo
+                    if fallback is None:
+                        pinfo = node.get("page_info")
+                        if isinstance(pinfo, dict) and "has_next_page" in pinfo:
+                            fallback = pinfo
+                    for key, val in node.items():
+                        if key in _skip_feed_info_keys:
+                            continue
                         if isinstance(val, (dict, list)):
-                            stack.append(val)
-            return found
+                            queue.append(val)
+            return fallback
 
         def _collect_own_timeline_nodes(
             chunks: list[dict[str, Any]],
@@ -3102,7 +3386,7 @@ class FacebookProvider(GalleryDlProvider):
             for chunk in chunks:
                 path = chunk.get("path") or []
                 if isinstance(path, list) and any(
-                    seg in ("attached_story", "shared_from") for seg in path
+                    seg in _timeline_skip_keys for seg in path
                 ):
                     continue
                 stack = [chunk.get("data")]
@@ -3114,6 +3398,8 @@ class FacebookProvider(GalleryDlProvider):
                     if not isinstance(obj, dict):
                         continue
                     tn = obj.get("__typename")
+                    if tn in ("Note", "FBNote", "StoryOverlayFBNotesSticker", "Comment"):
+                        continue
                     if tn in ("Photo", "Video") and obj.get("id"):
                         owner = obj.get("owner") if isinstance(obj.get("owner"), dict) else {}
                         owner_id = str(owner.get("id") or "").strip()
@@ -3136,7 +3422,7 @@ class FacebookProvider(GalleryDlProvider):
                         )
                         continue
                     for k, val in obj.items():
-                        if k in ("attached_story", "shared_from"):
+                        if k in _timeline_skip_keys:
                             continue
                         if isinstance(val, (dict, list)):
                             stack.append(val)
@@ -3151,7 +3437,7 @@ class FacebookProvider(GalleryDlProvider):
             fb_dtsg=dtsg_token,
             lsd=lsd,
             friendly_name=TIMELINE_FEED_QUERY_NAME,
-            doc_id=m_pre.group(1),
+            doc_id=feed_doc_id,
             variables=query_vars,
             referer=profile_base,
         )
@@ -3160,9 +3446,11 @@ class FacebookProvider(GalleryDlProvider):
 
         seen_cursors: set[str] = set()
         page_index = 0
+        empty_own_pages = 0
         current_chunks = _parse_ndjson_chunks(raw)
         while current_chunks and not cancel_event.is_set() and not state.limit_reached():
             page_index += 1
+            page_emitted = 0
             if on_page is not None:
                 on_page(page_index)
                 state.page_reported = True
@@ -3216,6 +3504,7 @@ class FacebookProvider(GalleryDlProvider):
                     if post is not None:
                         state.posts_emitted += 1
                         state.media_count += len(post.media_items)
+                        page_emitted += 1
                         yield post
                 elif tn == "Photo" and options.include_images:
                     img_obj = (
@@ -3258,7 +3547,13 @@ class FacebookProvider(GalleryDlProvider):
                     post.media_items[0].metadata_extra["post_key"] = group_key
                     state.posts_emitted += 1
                     state.media_count += len(post.media_items)
+                    page_emitted += 1
                     yield post
+
+            if page_emitted == 0:
+                empty_own_pages += 1
+            else:
+                empty_own_pages = 0
 
             pinfo = _extract_feed_page_info(current_chunks)
             next_cur = (pinfo or {}).get("end_cursor")
@@ -3268,6 +3563,7 @@ class FacebookProvider(GalleryDlProvider):
                 or not isinstance(next_cur, str)
                 or not next_cur
                 or next_cur in seen_cursors
+                or empty_own_pages >= 10
                 or page_index >= 50
                 or not refetch_doc_id
             ):

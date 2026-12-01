@@ -421,8 +421,10 @@ class ScanManager:
 
         def on_page(page: int, total_pages: int | None = None) -> None:
             job.progress.pages_fetched = max(job.progress.pages_fetched, page)
-            if total_pages is not None and total_pages > 0:
+            if total_pages is not None and total_pages > 0 and page <= total_pages:
                 job.progress.total_pages = total_pages
+            else:
+                job.progress.total_pages = None
             emit_progress()
 
         def on_total(

@@ -10,10 +10,14 @@ from xakumedia.models.post import Post, ScanOptions
 from xakumedia.providers.base import make_media_item, make_post
 from xakumedia.providers.gallerydl import GalleryDlProvider, _DiscoveryState
 from xakumedia.providers.platforms.facebook import (
+    ALBUM_VIEW_ROOT_QUERY_NAME,
     ALBUMS_PAGINATION_QUERY_NAME,
     GRID_PAGINATION_QUERY_NAME,
     PHOTOS_PAGINATION_QUERY_NAME,
     REELS_PAGINATION_QUERY_NAME,
+    STORIES_CONTENT_QUERY_NAME,
+    TIMELINE_FEED_QUERY_NAME,
+    TIMELINE_REFETCH_QUERY_NAME,
     VIDEOS_PAGINATION_QUERY_NAME,
     FacebookProvider,
 )
@@ -936,3 +940,331 @@ def test_photos_of_and_album_grid_graphql_pagination() -> None:
     assert ids == ["ph_by_1", "ph_of_1", "alb_1", "alb_2"]
     assert gdl_calls == []
     assert warnings == []
+
+
+def test_highlights_skip_direct_message_thread_bucket_and_fb_notes() -> None:
+    """Profile Notes buckets & Note overlay cards must never be emitted as PFP highlights."""
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/creator"
+
+    highlights_html = _tokens_html(
+        '"featured_highlights":{"edges":['
+        '{"node":{"__typename":"DirectMessageThreadBucket",'
+        '"__isStoryBucket":"DirectMessageThreadBucket","id":"999000111"}},'
+        '{"node":{"__typename":"StoryBucket","__isStoryBucket":"FeaturedStoryBucket",'
+        '"id":"111000222","url":"https://www.facebook.com/stories/highlights/111000222/"}}'
+        ']},'
+        '"adp_StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader_1",'
+        '"queryID":"555555","variables":'
+        '{"bucketID":"111000222","initialBucketID":"111000222","isFbNotesIncluded":true}'
+        ',"queryName":"StoriesSuspenseContentPaneRootWithEntryPointQuery"'
+    )
+    hl_page_html = _tokens_html(
+        '"adp_StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader_2",'
+        '"queryID":"555555","variables":'
+        '{"bucketID":"111000222","initialBucketID":"111000222","isFbNotesIncluded":true}'
+        ',"queryName":"StoriesSuspenseContentPaneRootWithEntryPointQuery"'
+    )
+
+    def handle_gql(call: dict[str, Any]) -> FakeResponse:
+        if call.get("friendly_name") == STORIES_CONTENT_QUERY_NAME:
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "bucket": {
+                                "id": "111000222",
+                                "__isStoryBucket": "FeaturedStoryBucket",
+                                "story_bucket_owner": {"name": "Creator One"},
+                                "unified_stories": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "id": "note_card_1",
+                                                "story_overlays": [
+                                                    {
+                                                        "__typename": "StoryOverlayFBNotesSticker",
+                                                        "msgr_user_rich_status": {"text": "mood"},
+                                                    }
+                                                ],
+                                                "attachments": [
+                                                    {
+                                                        "media": {
+                                                            "__typename": "Photo",
+                                                            "id": "pfp_img_999",
+                                                            "image": {
+                                                                "uri": "https://cdn.example.com/pfp_note.jpg"
+                                                            },
+                                                        }
+                                                    }
+                                                ],
+                                            }
+                                        },
+                                        {
+                                            "node": {
+                                                "id": "hl_card_1",
+                                                "attachments": [
+                                                    {
+                                                        "media": {
+                                                            "__typename": "Photo",
+                                                            "id": "hl_img_111",
+                                                            "image": {
+                                                                "uri": "https://cdn.example.com/hl_photo.jpg"
+                                                            },
+                                                        }
+                                                    }
+                                                ],
+                                            }
+                                        },
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                )
+            )
+        return FakeResponse(json.dumps({"data": {}}))
+
+    extractor = FakeExtractor(
+        {
+            profile_base: FakeResponse(highlights_html),
+            "https://www.facebook.com/stories/111000222": FakeResponse(hl_page_html),
+        },
+        graphql_handler=handle_gql,
+    )
+    state = _DiscoveryState(options=ScanOptions(include_images=True, include_videos=True))
+    posts = list(
+        provider._iter_profile_highlights(
+            profile_base,
+            extractor,
+            options=ScanOptions(include_images=True, include_videos=True),
+            cancel_event=threading.Event(),
+            warn=lambda _m: None,
+            on_page=None,
+            state=state,
+            seen_video_ids=set(),
+        )
+    )
+
+    assert [p.provider_post_id for p in posts] == ["hl_img_111"]
+    assert all(
+        call["variables"].get("isFbNotesIncluded") is False
+        for call in extractor.graphql_calls
+        if call.get("friendly_name") == STORIES_CONTENT_QUERY_NAME
+    )
+
+
+def test_timeline_media_skips_shared_attached_story_layout_and_profile_photo() -> None:
+    """Timeline discovery must ignore shared posts, Notes, PFPs, and nested comment page_info."""
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/creator"
+
+    profile_html = _tokens_html(
+        '"adp_ProfileCometTimelineFeedQueryRelayPreloader_1",'
+        '"queryID":"777001","variables":{"userID":"1001","nested":{"ok":true}},'
+        '"queryName":"ProfileCometTimelineFeedQuery",'
+        '"ProfileCometTimelineFeedRefetchQuery":"777002"'
+    )
+
+    page1_payload = {
+        "data": {
+            "timeline_list_feed_units": {
+                "page_info": {"has_next_page": False, "end_cursor": None},
+                "edges": [
+                    {
+                        "node": {
+                            "comet_sections": {
+                                "content": {
+                                    "story": {
+                                        "attached_story_layout": {
+                                            "attachments": [
+                                                {
+                                                    "media": {
+                                                        "__typename": "Photo",
+                                                        "id": "shared_ph_1",
+                                                        "owner": {
+                                                            "id": "1001",
+                                                            "name": "Creator One",
+                                                        },
+                                                        "viewer_image": {
+                                                            "uri": "https://cdn.example.com/shared.jpg"
+                                                        },
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                        "feedback": {
+                                            "comments": {
+                                                "page_info": {
+                                                    "has_next_page": True,
+                                                    "end_cursor": "comment_cur_should_ignore",
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            "profilePhoto": {
+                                "__typename": "Photo",
+                                "id": "pfp_header_1",
+                                "owner": {"id": "1001"},
+                                "viewer_image": {"uri": "https://cdn.example.com/pfp.jpg"},
+                            },
+                            "own_attachment_media": {
+                                "__typename": "Photo",
+                                "id": "own_ph_1",
+                                "owner": {"id": "1001", "name": "Creator One"},
+                                "viewer_image": {"uri": "https://cdn.example.com/own.jpg"},
+                            },
+                        }
+                    }
+                ],
+            }
+        }
+    }
+
+    def handle_gql(call: dict[str, Any]) -> FakeResponse:
+        if call.get("friendly_name") == TIMELINE_FEED_QUERY_NAME:
+            return FakeResponse(json.dumps(page1_payload))
+        raise AssertionError(f"Unexpected GraphQL refetch call: {call}")
+
+    extractor = FakeExtractor(
+        {profile_base: FakeResponse(profile_html)},
+        graphql_handler=handle_gql,
+    )
+    state = _DiscoveryState(options=ScanOptions(include_images=True, include_videos=True))
+    posts = list(
+        provider._iter_profile_timeline_media(
+            profile_base,
+            extractor,
+            options=ScanOptions(include_images=True, include_videos=True),
+            cancel_event=threading.Event(),
+            warn=lambda _m: None,
+            on_page=None,
+            state=state,
+            seen_video_ids=set(),
+            seen_photo_keys=set(),
+        )
+    )
+
+    assert [p.provider_post_id for p in posts] == ["own_ph_1"]
+    assert len(extractor.graphql_calls) == 1
+    assert extractor.graphql_calls[0]["friendly_name"] == TIMELINE_FEED_QUERY_NAME
+
+
+def test_album_nested_preloader_json_and_clean_empty_album_skip_gdl_fallback() -> None:
+    """Nested preloader variables and valid empty GraphQL albums must not run slow gallery-dl."""
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/creator"
+    empty_album_url = "https://www.facebook.com/media/set/?set=a.888888&type=3"
+
+    albums_html = _tokens_html(
+        json.dumps(
+            {
+                "node": {
+                    "id": "col_alb_empty",
+                    "pageItems": {
+                        "edges": [{"node": {"url": empty_album_url}}],
+                        "page_info": {"has_next_page": False, "end_cursor": None},
+                    },
+                }
+            }
+        )
+    )
+    empty_album_html = _tokens_html(
+        '"adp_ProfileCometLegacyAlbumViewRootQueryRelayPreloader_1",'
+        '"queryID":"40309059012073760","variables":{"mediaSetToken":"a.888888","nested":{"a":1}},'
+        '"queryName":"ProfileCometLegacyAlbumViewRootQuery"'
+    )
+
+    def handle_gql(call: dict[str, Any]) -> FakeResponse:
+        if call.get("friendly_name") == ALBUM_VIEW_ROOT_QUERY_NAME:
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "data": {
+                            "__isMediaSet": "Album",
+                            "id": "888888",
+                            "grid_media": {
+                                "edges": [],
+                                "page_info": {"has_next_page": False, "end_cursor": None},
+                            },
+                        }
+                    }
+                )
+            )
+        return FakeResponse(json.dumps({"data": {}}))
+
+    extractor = FakeExtractor(
+        {
+            f"{profile_base}/photos_albums": FakeResponse(albums_html),
+            empty_album_url: FakeResponse(empty_album_html),
+        },
+        graphql_handler=handle_gql,
+    )
+    gdl_calls: list[str] = []
+
+    def fail_gdl(self: Any, safe_url: str, *args: Any, **kwargs: Any) -> Any:
+        gdl_calls.append(safe_url)
+        return iter(())
+
+    state = _DiscoveryState(options=ScanOptions(include_images=True, include_videos=False))
+    warnings: list[str] = []
+    with (
+        patch.object(provider, "_warm_facebook_session", return_value=extractor),
+        patch.object(GalleryDlProvider, "_discover", new=fail_gdl),
+    ):
+        posts = list(
+            provider._iter_profile_photos_and_albums(
+                profile_base,
+                include_photos_tab=False,
+                include_albums_tab=True,
+                include_avatar=False,
+                cancel_event=threading.Event(),
+                warn=warnings.append,
+                on_page=None,
+                state=state,
+            )
+        )
+
+    assert posts == []
+    assert gdl_calls == []
+    assert warnings == []
+    assert any(
+        call.get("friendly_name") == ALBUM_VIEW_ROOT_QUERY_NAME
+        and call.get("variables", {}).get("nested") == {"a": 1}
+        for call in extractor.graphql_calls
+    )
+
+
+def test_capabilities_for_and_session_expiry_detection() -> None:
+    """capabilities_for reflects saved Facebook cookies and _warm_facebook_session detects logout."""  # noqa: E501
+    provider = FacebookProvider()
+    with patch(
+        "xakumedia.providers.platforms.facebook.lookup_cookie_profile",
+        return_value=object(),
+    ):
+        prof_caps = provider.capabilities_for("https://www.facebook.com/slkemneakag66")
+        hl_caps = provider.capabilities_for("https://www.facebook.com/stories/highlights/123")
+    assert prof_caps.has_cookies is True
+    assert prof_caps.requires_auth is False
+    assert hl_caps.has_cookies is True
+    assert hl_caps.requires_auth is False
+
+    with patch(
+        "xakumedia.providers.platforms.facebook.lookup_cookie_profile",
+        return_value=None,
+    ):
+        no_cookie_caps = provider.capabilities_for("https://www.facebook.com/slkemneakag66")
+    assert no_cookie_caps.has_cookies is False
+    assert no_cookie_caps.requires_auth is True
+
+    cookie_obj = type("Cookie", (), {"name": "c_user", "value": "1000725"})()
+    extractor = FakeExtractor(
+        {"https://www.facebook.com/slkemneakag66/photos_by": FakeResponse('"ACCOUNT_ID":"0"')}
+    )
+    extractor.cookies = [cookie_obj]
+    with patch.object(provider, "_prepare_extractor", return_value=extractor):
+        warmed = provider._warm_facebook_session("https://www.facebook.com/slkemneakag66")
+    assert getattr(warmed, "_xaku_session_expired", False) is True
+    assert TIMELINE_REFETCH_QUERY_NAME  # ensure imported symbol exercised

@@ -244,7 +244,9 @@ export function JobStatusList({
                 <span>
                   {formatElapsed(progress.elapsed)} elapsed
                   {progress.running && snapshot.progress.pages_fetched > 0
-                    ? progress.totalPages && progress.totalPages > 1
+                    ? progress.totalPages &&
+                      progress.totalPages > 1 &&
+                      progress.totalPages >= snapshot.progress.pages_fetched
                       ? ` · page ${snapshot.progress.pages_fetched}/${progress.totalPages}`
                       : ` · page ${snapshot.progress.pages_fetched}`
                     : ""}

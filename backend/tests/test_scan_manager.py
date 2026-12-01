@@ -324,3 +324,36 @@ def test_list_jobs_reannotates_completed_and_skipped_items(
     unskip_items([m2])
     after_unskip = manager.list_jobs()
     assert after_unskip[0]["posts"][1]["media_items"][0]["library_status"] is None
+
+
+def test_on_page_clears_stale_total_pages_when_stage_omits_total(fake_manager, monkeypatch) -> None:
+    """Subsequent indeterminate stages must clear an earlier stage's total_pages denominator."""
+    import threading
+
+    manager, _ = fake_manager
+    gate = threading.Event()
+    job_holder: dict[str, dict] = {}
+
+    class MultiStageProvider(FakeProvider):
+        def iter_posts(
+            self, url, options, cancel_event, on_page=None, on_warning=None, on_total=None
+        ):
+            gate.wait(2.0)
+            job_id = job_holder["job"]["job_id"]
+            if on_page:
+                on_page(2, 5)
+                snap_with_total = manager.get(job_id)
+                assert snap_with_total["progress"]["pages_fetched"] == 2
+                assert snap_with_total["progress"]["total_pages"] == 5
+
+                on_page(21)
+                snap_indeterminate = manager.get(job_id)
+                assert snap_indeterminate["progress"]["pages_fetched"] == 21
+                assert snap_indeterminate["progress"]["total_pages"] is None
+            yield from ()
+
+    monkeypatch.setattr(scan_module, "resolve_provider", lambda _url: MultiStageProvider())
+    job = manager.start("https://example.com/profile")
+    job_holder["job"] = job
+    gate.set()
+    _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
