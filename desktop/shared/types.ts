@@ -1145,6 +1145,11 @@ export interface DesktopApi {
   selectCookieFile?: (defaultPath?: string) => Promise<string | null>;
 
   /**
+   * Open native multi-file dialog to select one or more cookie text files (.txt).
+   */
+  selectCookieFiles?: (defaultPath?: string) => Promise<string[]>;
+
+  /**
    * Save or bookmark a media source (channel, gallery, artist profile).
    */
   saveSource?: (source: Partial<SavedSourceRecord> & { url: string; title: string }) => Promise<{ source: SavedSourceRecord }>;

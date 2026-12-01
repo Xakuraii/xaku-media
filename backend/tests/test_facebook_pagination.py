@@ -1268,3 +1268,80 @@ def test_capabilities_for_and_session_expiry_detection() -> None:
         warmed = provider._warm_facebook_session("https://www.facebook.com/slkemneakag66")
     assert getattr(warmed, "_xaku_session_expired", False) is True
     assert TIMELINE_REFETCH_QUERY_NAME  # ensure imported symbol exercised
+
+
+def test_facebook_multi_cookie_prioritizes_friend_profile_and_fails_over(tmp_path) -> None:
+    """When one Facebook cookie sees a locked profile, friend account cookie runs and succeeds."""
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/locked_girl"
+    c1 = str(tmp_path / "fb_stranger.txt")
+    c2 = str(tmp_path / "fb_friend.txt")
+
+    stranger_ex = FakeExtractor(
+        {
+            f"{profile_base}/photos_by": FakeResponse(
+                '<html><title>Locked | Facebook</title><body>She locked her profile</body></html>'
+            )
+        }
+    )
+    friend_ex = FakeExtractor(
+        {
+            f"{profile_base}/photos_by": FakeResponse(
+                _tokens_html(
+                    json.dumps(
+                        {
+                            "node": {
+                                "id": "col_friend_ph",
+                                "pageItems": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "__typename": "Photo",
+                                                "id": "pfp_friend_view",
+                                                "image": {
+                                                    "uri": "https://cdn.example.com/friend_pfp.jpg"
+                                                },
+                                            }
+                                        }
+                                    ],
+                                    "page_info": {"has_next_page": False, "end_cursor": None},
+                                },
+                            }
+                        }
+                    )
+                )
+            )
+        }
+    )
+
+    warm_order: list[str | None] = []
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None) -> FakeExtractor:
+        warm_order.append(cookie_file_override)
+        return friend_ex if cookie_file_override == c2 else stranger_ex
+
+    # Ensure locked stranger probe marks _xaku_profile_locked cleanly when probed
+    setattr(stranger_ex, "_xaku_profile_locked", True)
+    setattr(stranger_ex, "_xaku_has_photo_edges", False)
+    setattr(friend_ex, "_xaku_profile_locked", False)
+    setattr(friend_ex, "_xaku_has_photo_edges", True)
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c1, c2]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+        patch.object(GalleryDlProvider, "_discover", return_value=iter(())),
+    ):
+        posts = list(
+            provider.iter_posts(
+                profile_base,
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert warm_order == [c1, c2]
+    assert [p.provider_post_id for p in posts] == ["pfp_friend_view"]

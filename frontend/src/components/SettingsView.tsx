@@ -218,25 +218,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleFileImport = async () => {
-    if (!window.api?.selectCookieFile || !window.api?.importCookiesFile) return;
+    if (!window.api?.importCookiesFile) return;
     setAuthFeedback(null);
     try {
-      const filePath = await window.api.selectCookieFile();
-      if (!filePath) return;
-      const res = await window.api.importCookiesFile(filePath);
-      const profiles = res.profiles ?? [];
-      const primary = res.profile ?? profiles[0] ?? null;
-      const count = res.count ?? profiles.length;
-      if (!primary) throw new Error("No valid cookies found in the selected file.");
+      let filePaths: string[] = [];
+      if (window.api.selectCookieFiles) {
+        filePaths = await window.api.selectCookieFiles();
+      } else if (window.api.selectCookieFile) {
+        const single = await window.api.selectCookieFile();
+        if (single) filePaths = [single];
+      }
+      if (filePaths.length === 0) return;
+
+      const importedDomains = new Map<string, number>();
+      let totalProfiles = 0;
+      let totalCookies = 0;
+      const errors: string[] = [];
+
+      for (const filePath of filePaths) {
+        try {
+          const res = await window.api.importCookiesFile(filePath);
+          const profiles = res.profiles ?? (res.profile ? [res.profile] : []);
+          if (profiles.length === 0) {
+            errors.push(`${filePath.split(/[\\/]/).pop()}: no valid cookies`);
+            continue;
+          }
+          totalProfiles += res.count ?? profiles.length;
+          for (const p of profiles) {
+            totalCookies += p.cookie_count ?? 0;
+            importedDomains.set(p.domain, (importedDomains.get(p.domain) ?? 0) + 1);
+          }
+        } catch (err: any) {
+          const name = filePath.split(/[\\/]/).pop() || filePath;
+          errors.push(`${name}: ${err?.message || "import failed"}`);
+        }
+      }
+
+      if (totalProfiles === 0) {
+        throw new Error(errors[0] || "No valid cookies found in the selected file(s).");
+      }
+
+      const domainSummary = Array.from(importedDomains.entries())
+        .slice(0, 4)
+        .map(([dom, n]) => (n > 1 ? `${dom} ×${n}` : dom))
+        .join(", ");
+      const more = importedDomains.size > 4 ? ", …" : "";
+      const fileSummary = filePaths.length > 1 ? ` across ${filePaths.length} files` : "";
+      const warningSuffix = errors.length > 0 ? ` (${errors.length} failed: ${errors[0]})` : "";
+
       setAuthFeedback({
-        type: "success",
+        type: errors.length > 0 ? "error" : "success",
         message:
-          count > 1
-            ? `Imported ${count} site profiles (${profiles
-                .map((p) => p.domain)
-                .slice(0, 4)
-                .join(", ")}${count > 4 ? ", …" : ""}) from file.`
-            : `Imported ${primary.cookie_count} cookies for '${primary.domain}' from file.`,
+          totalProfiles > 1
+            ? `Imported ${totalProfiles} cookie profiles (${domainSummary}${more})${fileSummary}.${warningSuffix}`
+            : `Imported ${totalCookies} cookies for '${Array.from(importedDomains.keys())[0]}' from file.${warningSuffix}`,
       });
       await loadAuthData();
     } catch (err: any) {
@@ -1040,7 +1075,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Manual Netscape File & Text Import</span>
                 </div>
                 <p className="text-[11px] text-muted font-mono">
-                  Import Netscape `.txt` cookies exported from browser extensions or paste raw headers.
+                  Import one or multiple Netscape `.txt` cookie files (including multiple accounts per platform) or paste raw headers.
                 </p>
                 <div className="flex items-center space-x-2 pt-1">
                   <button
@@ -1049,7 +1084,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="flex-1 px-3 py-1.5 bg-page hover:bg-raised border border-hairline text-ink/90 rounded-lg text-xs font-mono transition-colors flex items-center justify-center space-x-1.5"
                   >
                     <Upload className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                    <span>Import .txt File</span>
+                    <span>Import .txt File(s)</span>
                   </button>
                   <button
                     type="button"

@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from .base import (
     extract_published_timestamp,
     host_of,
     lookup_cookie_profile,
+    lookup_cookie_profiles,
     make_media_item,
     make_post,
 )
@@ -396,15 +398,56 @@ class YtDlpProvider(BaseProvider):
         }
         return opts
 
-    def _apply_auth(self, url: str, opts: dict[str, Any]) -> None:
+    def _candidate_cookie_paths(self, url: str) -> list[str]:
+        paths: list[str] = []
+        seen: set[str] = set()
+        for profile in lookup_cookie_profiles(self._cookie_candidate_urls(url)):
+            path_str = getattr(profile, "cookie_file_path", None)
+            if not path_str or path_str in seen:
+                continue
+            cookie_path = Path(path_str)
+            if cookie_path.exists() and cookie_path.is_file():
+                seen.add(path_str)
+                paths.append(path_str)
+        return paths
+
+    @contextmanager
+    def _using_cookie_override(self, cookie_path: str | None) -> Iterator[None]:
+        local = getattr(self, "_cookie_override_local", None)
+        if local is None:
+            local = threading.local()
+            self._cookie_override_local = local
+        prev = getattr(local, "path", None)
+        local.path = cookie_path
+        try:
+            yield
+        finally:
+            local.path = prev
+
+    def _current_cookie_override(self) -> str | None:
+        local = getattr(self, "_cookie_override_local", None)
+        return getattr(local, "path", None) if local is not None else None
+
+    def _apply_auth(
+        self,
+        url: str,
+        opts: dict[str, Any],
+        cookie_file_override: str | None = None,
+    ) -> None:
         try:
             from ..db import default_repository
 
-            profile = lookup_cookie_profile(self._cookie_candidate_urls(url))
-            if profile and profile.cookie_file_path:
-                cookie_path = Path(profile.cookie_file_path)
+            effective_override = cookie_file_override or self._current_cookie_override()
+            if effective_override:
+                cookie_path = Path(effective_override)
                 if cookie_path.exists() and cookie_path.is_file():
                     opts["cookiefile"] = str(cookie_path)
+            else:
+                profile = lookup_cookie_profile(self._cookie_candidate_urls(url))
+                if profile and profile.cookie_file_path:
+                    cookie_path = Path(profile.cookie_file_path)
+                    if cookie_path.exists() and cookie_path.is_file():
+                        opts["cookiefile"] = str(cookie_path)
             headers = default_repository.get_domain_headers(url)
             if headers:
                 opts["http_headers"] = headers
@@ -500,12 +543,15 @@ class YtDlpProvider(BaseProvider):
                         if is_tiktok(source_url) and options.include_images:
                             entry_url = entry.get("url") or entry.get("webpage_url")
                             if entry_url:
-                                fallback_post = self._tiktok_image_post(
-                                    normalize_tiktok_photo_url(str(entry_url)),
-                                    source_url,
-                                    entry,
-                                    warn,
-                                )
+                                with self._using_cookie_override(
+                                    hydrate_opts.get("cookiefile")
+                                ):
+                                    fallback_post = self._tiktok_image_post(
+                                        normalize_tiktok_photo_url(str(entry_url)),
+                                        source_url,
+                                        entry,
+                                        warn,
+                                    )
                                 if fallback_post is not None and fallback_post.media_items:
                                     emitted += 1
                                     yield fallback_post
@@ -523,7 +569,8 @@ class YtDlpProvider(BaseProvider):
                         logger.debug(f"Hydration failed for {label}: {error}")
                         submit_next()
                         continue
-                    post = self._post_from_info(info, source_url, warn)
+                    with self._using_cookie_override(hydrate_opts.get("cookiefile")):
+                        post = self._post_from_info(info, source_url, warn)
                     if post is None:
                         # TikTok photo post with no retrievable slides. The
                         # fallback already warned; never emit the audio track.
@@ -1437,20 +1484,70 @@ class YtDlpProvider(BaseProvider):
         on_total: TotalCallback | None = None,
     ) -> Iterator[Post]:
         safe_url = normalize_tiktok_photo_url(validate_url_security(url))
-        collection = is_collection_url(safe_url)
         warn = on_warning or (lambda _msg: None)
-
         if not options.include_videos and not (
             options.include_images and is_tiktok(safe_url)
         ):
             return
+
+        cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
+        last_exc: Exception | None = None
+        for idx, cpath in enumerate(cookie_paths):
+            if cancel_event.is_set():
+                return
+            emitted_any = False
+            try:
+                for post in self._iter_posts_with_cookie(
+                    safe_url,
+                    url,
+                    options,
+                    cancel_event,
+                    on_page,
+                    warn,
+                    on_total,
+                    cookie_file_override=cpath,
+                ):
+                    emitted_any = True
+                    yield post
+                if emitted_any or idx + 1 >= len(cookie_paths):
+                    return
+            except (ExtractionError, DownloadError, ExtractorError) as exc:
+                if emitted_any:
+                    raise
+                last_exc = exc
+                if idx + 1 < len(cookie_paths):
+                    logger.info(
+                        "yt-dlp cookie profile %d/%d failed for %s (%s); trying next profile.",
+                        idx + 1,
+                        len(cookie_paths),
+                        safe_url,
+                        exc,
+                    )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
+    def _iter_posts_with_cookie(
+        self,
+        safe_url: str,
+        raw_url: str,
+        options: ScanOptions,
+        cancel_event: threading.Event,
+        on_page: PageCallback | None,
+        warn: Callable[[str], None],
+        on_total: TotalCallback | None,
+        *,
+        cookie_file_override: str | None = None,
+    ) -> Iterator[Post]:
+        collection = is_collection_url(safe_url)
 
         if is_tiktok(safe_url):
             story_match = _TIKTOK_STORIES_PATH.match(urlsplit(safe_url).path)
             if story_match:
                 username = story_match.group(1)
                 story_opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
-                self._apply_auth(safe_url, story_opts)
+                self._apply_auth(safe_url, story_opts, cookie_file_override=cookie_file_override)
                 emitted_stories = 0
                 for story_post in self._iter_tiktok_stories(
                     username,
@@ -1477,12 +1574,13 @@ class YtDlpProvider(BaseProvider):
             if on_total:
                 on_total(1, None)
             opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
-            self._apply_auth(safe_url, opts)
+            self._apply_auth(safe_url, opts, cookie_file_override=cookie_file_override)
             try:
                 info = self._extract_single_info(opts, safe_url)
             except (DownloadError, ExtractorError) as exc:
                 if is_tiktok(safe_url) and options.include_images:
-                    slideshow = self._tiktok_image_post(safe_url, safe_url, {}, warn)
+                    with self._using_cookie_override(cookie_file_override):
+                        slideshow = self._tiktok_image_post(safe_url, safe_url, {}, warn)
                     if slideshow is not None:
                         if on_page:
                             on_page(1)
@@ -1490,10 +1588,11 @@ class YtDlpProvider(BaseProvider):
                         return
                 raise parse_yt_dlp_error(str(exc), safe_url) from exc
             if not info:
-                raise MediaUnavailableError(f"Could not extract video metadata from: {url}")
+                raise MediaUnavailableError(f"Could not extract video metadata from: {raw_url}")
             if on_page:
                 on_page(1)
-            post = self._post_from_info(info, safe_url, warn)
+            with self._using_cookie_override(cookie_file_override):
+                post = self._post_from_info(info, safe_url, warn)
             if post is None or not post.media_items:
                 raise MediaUnavailableError(
                     "TikTok returned no downloadable video or slide images for this post. "
@@ -1509,8 +1608,8 @@ class YtDlpProvider(BaseProvider):
             "ignoreerrors": "only_download",
         }
         hydrate_opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
-        self._apply_auth(safe_url, enum_opts)
-        self._apply_auth(safe_url, hydrate_opts)
+        self._apply_auth(safe_url, enum_opts, cookie_file_override=cookie_file_override)
+        self._apply_auth(safe_url, hydrate_opts, cookie_file_override=cookie_file_override)
 
         entries: list[dict[str, Any]] = []
         seen_entries: set[str] = set()
@@ -1603,7 +1702,7 @@ class YtDlpProvider(BaseProvider):
                             },
                         ) from first_error
                     raise parse_yt_dlp_error(err_text, safe_url) from first_error
-                raise MediaUnavailableError(f"No posts found in collection: {url}")
+                raise MediaUnavailableError(f"No posts found in collection: {raw_url}")
 
             if on_total:
                 on_total(min(limit, len(entries)), None)

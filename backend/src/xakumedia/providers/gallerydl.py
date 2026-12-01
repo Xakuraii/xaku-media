@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,7 @@ from .base import (
     extract_published_timestamp,
     host_of,
     lookup_cookie_profile,
+    lookup_cookie_profiles,
     make_media_item,
     make_post,
 )
@@ -237,6 +239,7 @@ class _DiscoveryState:
     page_reported: bool = False
     visited: set[str] = field(default_factory=set)
     progress_tracker: Any = None
+    cookie_file_path: str | None = None
 
     def post_limit_reached(self) -> bool:
         return self.options.max_posts is not None and self.posts_emitted >= self.options.max_posts
@@ -266,6 +269,90 @@ class GalleryDlProvider(BaseProvider):
 
     def _cookie_candidate_urls(self, url: str) -> tuple[str, ...]:
         return (url,)
+
+    def _candidate_cookie_paths(self, url: str) -> list[str]:
+        """Return ordered unique existing cookie file paths matching ``url``."""
+        paths: list[str] = []
+        seen: set[str] = set()
+        for profile in lookup_cookie_profiles(self._cookie_candidate_urls(url)):
+            path_str = getattr(profile, "cookie_file_path", None)
+            if not path_str or path_str in seen:
+                continue
+            cookie_path = Path(path_str)
+            if cookie_path.exists() and cookie_path.is_file():
+                seen.add(path_str)
+                paths.append(path_str)
+        return paths
+
+    @contextmanager
+    def _using_cookie_override(self, cookie_path: str | None) -> Iterator[None]:
+        """Temporarily bind an explicit cookie file for the current thread."""
+        local = getattr(self, "_cookie_override_local", None)
+        if local is None:
+            local = threading.local()
+            self._cookie_override_local = local
+        prev = getattr(local, "path", None)
+        local.path = cookie_path
+        try:
+            yield
+        finally:
+            local.path = prev
+
+    def _current_cookie_override(self) -> str | None:
+        local = getattr(self, "_cookie_override_local", None)
+        return getattr(local, "path", None) if local is not None else None
+
+    def _run_with_cookie_failover(
+        self,
+        safe_url: str,
+        state: _DiscoveryState,
+        cancel_event: threading.Event,
+        runner: Any,
+    ) -> Iterator[Post]:
+        """Run ``runner(cookie_path)`` across all matching cookie profiles until one succeeds."""
+        cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
+        last_exc: Exception | None = None
+        for idx, cpath in enumerate(cookie_paths):
+            if cancel_event.is_set():
+                return
+            state.cookie_file_path = cpath
+            state.visited.clear()
+            emitted_before = state.posts_emitted
+            try:
+                with self._using_cookie_override(cpath):
+                    yield from runner(cpath)
+                if state.posts_emitted > emitted_before:
+                    return
+                if idx + 1 < len(cookie_paths):
+                    logger.info(
+                        "Cookie profile %d/%d yielded no media for %s; trying next profile.",
+                        idx + 1,
+                        len(cookie_paths),
+                        safe_url,
+                    )
+            except (
+                AuthenticationError,
+                AuthorizationError,
+                NotFoundError,
+                HttpError,
+                NoExtractorError,
+                ExtractionError,
+            ) as exc:
+                if state.posts_emitted > emitted_before:
+                    raise
+                last_exc = exc
+                if idx + 1 < len(cookie_paths):
+                    logger.info(
+                        "Cookie profile %d/%d failed for %s (%s); trying next profile.",
+                        idx + 1,
+                        len(cookie_paths),
+                        safe_url,
+                        exc,
+                    )
+                    continue
+                raise
+        if last_exc is not None and state.posts_emitted == 0:
+            raise last_exc
 
     def capabilities_for(self, url: str) -> ProviderCapabilities:
         category, subcategory = self._extractor_info(url)
@@ -334,7 +421,7 @@ class GalleryDlProvider(BaseProvider):
             },
         )
 
-    def _prepare_extractor(self, safe_url: str):
+    def _prepare_extractor(self, safe_url: str, cookie_file_override: str | None = None):
         extractor = _find_extractor(safe_url)
         if extractor is None:
             raise UnsupportedSourceError(
@@ -344,16 +431,23 @@ class GalleryDlProvider(BaseProvider):
         gdl_config.set(("extractor",), "timeout", float(default_config.request_timeout_seconds))
         gdl_config.set(("extractor",), "retries", int(default_config.max_retries))
         try:
-            profile = lookup_cookie_profile(self._cookie_candidate_urls(safe_url))
             category = getattr(extractor, "category", None)
-            if category and profile and profile.cookie_file_path:
-                cookie_path = Path(profile.cookie_file_path)
-                if cookie_path.exists() and cookie_path.is_file():
-                    # Scope cookies to this site's extractor instead of leaking
-                    # one site's session to every gallery-dl request.
-                    gdl_config.set(("extractor", category), "cookies", str(cookie_path))
-                else:
-                    gdl_config.set(("extractor", category), "cookies", None)
+            effective_override = cookie_file_override or self._current_cookie_override()
+            cookie_path: Path | None = None
+            if effective_override:
+                candidate = Path(effective_override)
+                if candidate.exists() and candidate.is_file():
+                    cookie_path = candidate
+            else:
+                profile = lookup_cookie_profile(self._cookie_candidate_urls(safe_url))
+                if profile and profile.cookie_file_path:
+                    candidate = Path(profile.cookie_file_path)
+                    if candidate.exists() and candidate.is_file():
+                        cookie_path = candidate
+            if category and cookie_path is not None:
+                # Scope cookies to this site's extractor instead of leaking
+                # one site's session to every gallery-dl request.
+                gdl_config.set(("extractor", category), "cookies", str(cookie_path))
             elif category:
                 gdl_config.set(("extractor", category), "cookies", None)
             if category in MERGED_VIDEO_CATEGORIES:
@@ -454,10 +548,7 @@ class GalleryDlProvider(BaseProvider):
         facebook_profile = (
             _facebook_profile_base(safe_url) if options.include_videos else None
         )
-        try:
-            # Facebook's profile extractor only lists photos/albums. Discover
-            # profile videos first so a media cap still leaves room for both
-            # kinds instead of letting a large photo set consume every slot.
+        def _run_attempt(_cpath: str | None) -> Iterator[Post]:
             if facebook_profile is not None and not cancel_event.is_set():
                 yield from self._facebook_profile_videos(
                     facebook_profile,
@@ -475,6 +566,9 @@ class GalleryDlProvider(BaseProvider):
                     state,
                     depth=0,
                 )
+
+        try:
+            yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_attempt)
         except (AuthenticationError, AuthorizationError) as exc:
             raise self._explain(parse_gallery_dl_error(exc, safe_url), safe_url) from exc
         except (NotFoundError, HttpError, NoExtractorError) as exc:
@@ -599,7 +693,8 @@ class GalleryDlProvider(BaseProvider):
             return
         state.visited.add(safe_url)
 
-        extractor = self._prepare_extractor(safe_url)
+        with self._using_cookie_override(state.cookie_file_path or self._current_cookie_override()):
+            extractor = self._prepare_extractor(safe_url)
         category = getattr(extractor, "category", None) or "gallery"
 
         group_key: str | None = None

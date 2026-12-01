@@ -1428,8 +1428,8 @@ class MediaRepository:
                 updated_at=row["updated_at"],
             )
 
-    def get_cookie_profile_for_domain(self, domain: str) -> Any | None:
-        """Find the active cookie profile matching a domain or parent domain."""
+    def get_cookie_profiles_for_domain(self, domain: str) -> list[Any]:
+        """Return all active cookie profiles matching a domain or parent domain."""
         from ..auth.headers import extract_domain_from_url
 
         clean_dom = extract_domain_from_url(domain)
@@ -1440,11 +1440,23 @@ class MediaRepository:
             parts.pop(0)
 
         profiles = self.list_cookie_profiles()
+        matched: list[Any] = []
+        seen_keys: set[str] = set()
         for cand in candidates:
             for profile in profiles:
-                if profile.domain == cand:
-                    return profile
-        return None
+                if profile.domain != cand or not profile.cookie_file_path:
+                    continue
+                dedupe_key = str(profile.cookie_file_path)
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                matched.append(profile)
+        return matched
+
+    def get_cookie_profile_for_domain(self, domain: str) -> Any | None:
+        """Find the active cookie profile matching a domain or parent domain."""
+        profiles = self.get_cookie_profiles_for_domain(domain)
+        return profiles[0] if profiles else None
 
     def list_cookie_profiles(self) -> list[Any]:
         """Return all saved cookie profiles ordered by updated timestamp."""

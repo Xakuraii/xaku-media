@@ -7,7 +7,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -72,6 +72,32 @@ def _open_media_stream(
             "GET", url, headers=retry_headers, cookies=cookies, timeout=timeout
         ) as retry:
             yield retry
+
+
+@contextmanager
+def _open_accessible_stream(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    cookie_candidates: list[dict[str, str]],
+    timeout: httpx.Timeout | float | None = None,
+) -> Iterator[httpx.Response]:
+    """Open a stream, failing over across alternate saved cookie profiles on 401/403."""
+    with ExitStack() as stack:
+        response: httpx.Response | None = None
+        for idx, candidate in enumerate(cookie_candidates):
+            stack.close()
+            response = stack.enter_context(
+                _open_media_stream(client, url, headers, candidate, timeout)
+            )
+            if (
+                response.status_code in (401, 403)
+                and idx + 1 < len(cookie_candidates)
+            ):
+                continue
+            break
+        assert response is not None
+        yield response
 
 CHUNK_SIZE = 512 * 1024  # 512 KB streaming buffer (tuned across 256 KB-1 MB sweeps)
 PROGRESS_EMIT_INTERVAL = 0.25  # Emit progress update every 250ms to reduce overhead
@@ -214,17 +240,32 @@ def download_stream(
         extra_headers=headers,
     )
 
-    # Resolve domain-specific cookies and merge
-    req_cookies: dict[str, str] = {}
+    # Resolve domain-specific cookie candidates (supports multiple accounts per site)
+    cookie_candidates: list[dict[str, str]] = []
     try:
-        cookie_profile = default_repository.get_cookie_profile_for_domain(url)
-        if cookie_profile and cookie_profile.cookie_file_path:
-            req_cookies.update(get_cookies_dict_from_file(cookie_profile.cookie_file_path))
+        getter = getattr(default_repository, "get_cookie_profiles_for_domain", None)
+        profiles = (
+            list(getter(url) or [])
+            if callable(getter)
+            else (
+                [p]
+                if (p := default_repository.get_cookie_profile_for_domain(url)) is not None
+                else []
+            )
+        )
+        for cookie_profile in profiles:
+            if cookie_profile and cookie_profile.cookie_file_path:
+                loaded = get_cookies_dict_from_file(cookie_profile.cookie_file_path)
+                if loaded:
+                    merged = dict(loaded)
+                    if cookies:
+                        merged.update(cookies)
+                    cookie_candidates.append(merged)
     except Exception as c_err:
         logger.debug(f"Could not load domain cookies for {url}: {c_err}")
 
-    if cookies:
-        req_cookies.update(cookies)
+    if not cookie_candidates:
+        cookie_candidates = [dict(cookies) if cookies else {}]
 
     if existing_bytes > 0:
         req_headers["Range"] = f"bytes={existing_bytes}-"
@@ -293,8 +334,8 @@ def download_stream(
                 0.0,
                 "Waiting for server response...",
             )
-            with _open_media_stream(
-                http_client, url, req_headers, req_cookies, timeout
+            with _open_accessible_stream(
+                http_client, url, req_headers, cookie_candidates, timeout
             ) as response:
                 if response.status_code in (401, 403):
                     unlink_part_on_error = True

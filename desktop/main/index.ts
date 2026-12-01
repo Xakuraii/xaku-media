@@ -1097,6 +1097,26 @@ function safeHttpsUrl(raw: unknown): string | null {
     }
   );
 
+  ipcMain.handle(
+    "dialog:selectCookieFiles",
+    async (_event, defaultPath?: string): Promise<string[]> => {
+      const focusedWindow = BrowserWindow.getFocusedWindow() || mainWindow;
+      const result = await dialog.showOpenDialog(focusedWindow || (undefined as any), {
+        title: "Select One or More Netscape Cookie Files",
+        defaultPath: defaultPath || undefined,
+        properties: ["openFile", "multiSelections"],
+        filters: [
+          { name: "Cookie Files (*.txt)", extensions: ["txt"] },
+          { name: "All Files (*.*)", extensions: ["*"] },
+        ],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return [];
+      }
+      return result.filePaths;
+    }
+  );
+
   // Saved Sources & Incremental Rescan
   ipcMain.handle("python:saveSource", async (_event, sourceData: any) => {
     return pythonBridge.sendRequest("save_source", sourceData);

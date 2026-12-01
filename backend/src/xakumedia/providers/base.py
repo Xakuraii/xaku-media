@@ -110,6 +110,37 @@ def host_of(url: str) -> str:
         return ""
 
 
+def lookup_cookie_profiles(candidate_urls: tuple[str, ...] | list[str]) -> list[Any]:
+    """Return all unique matching cookie profiles across candidate URLs/aliases."""
+    try:
+        from ..db import default_repository
+
+        seen_urls: set[str] = set()
+        seen_paths: set[str] = set()
+        results: list[Any] = []
+        for url in candidate_urls:
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            primary = default_repository.get_cookie_profile_for_domain(url)
+            if primary is None:
+                continue
+            getter = getattr(default_repository, "get_cookie_profiles_for_domain", None)
+            if callable(getter):
+                matches = getter(url) or []
+            else:
+                matches = [primary]
+            for profile in matches:
+                path_val = getattr(profile, "cookie_file_path", None)
+                if not path_val or path_val in seen_paths:
+                    continue
+                seen_paths.add(path_val)
+                results.append(profile)
+        return results
+    except Exception:
+        return []
+
+
 def lookup_cookie_profile(candidate_urls: tuple[str, ...] | list[str]) -> Any | None:
     """Return the first matching cookie profile across candidate URLs/aliases."""
     try:

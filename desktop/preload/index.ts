@@ -520,6 +520,9 @@ const api: DesktopApi = {
   selectCookieFile: async (defaultPath?: string): Promise<string | null> => {
     return ipcRenderer.invoke("dialog:selectCookieFile", defaultPath);
   },
+  selectCookieFiles: async (defaultPath?: string): Promise<string[]> => {
+    return ipcRenderer.invoke("dialog:selectCookieFiles", defaultPath);
+  },
   saveSource: async (
     source: Partial<SavedSourceRecord> & { url: string; title: string }
   ): Promise<{ source: SavedSourceRecord }> => {

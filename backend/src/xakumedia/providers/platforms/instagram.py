@@ -887,71 +887,60 @@ class InstagramProvider(GalleryDlProvider):
             on_total(1, None)
 
         try:
-            if target.scope == "post" and target.shortcode:
-                extractor = self._prepare_extractor(target.canonical_url)
-                raw = self._hydrate_ig_media_by_code(extractor, target.shortcode)
-                if raw is not None:
-                    post = self._build_post_from_ig_media(
-                        raw,
-                        source_url=target.canonical_url,
-                        fallback_author=target.username or "instagram",
-                        options=options,
-                    )
-                    if post is not None:
-                        state.posts_emitted += 1
-                        state.media_count += len(post.media_items)
-                        yield post
-                        return
-                yield from super()._discover(
-                    target.canonical_url, cancel_event, warn, on_page, state, depth=0
-                )
+            def _run_attempt(cpath: str | None) -> Iterator[Post]:
+                seen_pks.clear()
+                seen_codes.clear()
+                state.visited.clear()
 
-            elif target.scope == "profile" and target.username:
-                extractor = self._prepare_extractor(f"{target.canonical_url}posts/")
-                # Warm user resolution cleanly before iterating tabs.
-                user_info = extractor.api.user(target.username)
-                ig_media_count = (
-                    user_info.get("media_count")
-                    if isinstance(user_info, dict) and isinstance(user_info.get("media_count"), int)
-                    else None
-                )
-                if on_total is not None and ig_media_count and ig_media_count > 0:
-                    cap = (
-                        min(ig_media_count, options.max_posts)
-                        if options.max_posts
-                        else ig_media_count
-                    )
-                    on_total(cap, None)
-                ig_stages: list[tuple[str, float]] = [("posts", 50.0)]
-                if options.include_videos:
-                    ig_stages.append(("reels", 22.0))
-                ig_stages.extend([("stories", 10.0), ("highlights", 18.0)])
-                tracker = StageProgressTracker(ig_stages, on_total, options=options)
+                def _prep(target_url: str):
+                    with self._using_cookie_override(cpath):
+                        return self._prepare_extractor(target_url)
 
-                yield from tracker.track(
-                    "posts",
-                    self._iter_profile_posts_tab(
-                        extractor,
-                        target.username,
-                        source_url=target.canonical_url,
-                        options=options,
-                        cancel_event=cancel_event,
-                        warn=warn,
-                        on_page=on_page,
-                        state=state,
-                        seen_pks=seen_pks,
-                        seen_codes=seen_codes,
-                    ),
-                    state,
-                )
-                if (
-                    options.include_videos
-                    and not cancel_event.is_set()
-                    and not state.limit_reached()
-                ):
+                if target.scope == "post" and target.shortcode:
+                    extractor = _prep(target.canonical_url)
+                    raw = self._hydrate_ig_media_by_code(extractor, target.shortcode)
+                    if raw is not None:
+                        post = self._build_post_from_ig_media(
+                            raw,
+                            source_url=target.canonical_url,
+                            fallback_author=target.username or "instagram",
+                            options=options,
+                        )
+                        if post is not None:
+                            state.posts_emitted += 1
+                            state.media_count += len(post.media_items)
+                            yield post
+                            return
+                    yield from super(InstagramProvider, self)._discover(
+                        target.canonical_url, cancel_event, warn, on_page, state, depth=0
+                    )
+
+                elif target.scope == "profile" and target.username:
+                    extractor = _prep(f"{target.canonical_url}posts/")
+                    # Warm user resolution cleanly before iterating tabs.
+                    user_info = extractor.api.user(target.username)
+                    ig_media_count = (
+                        user_info.get("media_count")
+                        if isinstance(user_info, dict)
+                        and isinstance(user_info.get("media_count"), int)
+                        else None
+                    )
+                    if on_total is not None and ig_media_count and ig_media_count > 0:
+                        cap = (
+                            min(ig_media_count, options.max_posts)
+                            if options.max_posts
+                            else ig_media_count
+                        )
+                        on_total(cap, None)
+                    ig_stages: list[tuple[str, float]] = [("posts", 50.0)]
+                    if options.include_videos:
+                        ig_stages.append(("reels", 22.0))
+                    ig_stages.extend([("stories", 10.0), ("highlights", 18.0)])
+                    tracker = StageProgressTracker(ig_stages, on_total, options=options)
+
                     yield from tracker.track(
-                        "reels",
-                        self._iter_profile_reels_tab(
+                        "posts",
+                        self._iter_profile_posts_tab(
                             extractor,
                             target.username,
                             source_url=target.canonical_url,
@@ -965,101 +954,124 @@ class InstagramProvider(GalleryDlProvider):
                         ),
                         state,
                     )
-                if not cancel_event.is_set() and not state.limit_reached():
-                    yield from tracker.track(
-                        "stories",
-                        self._iter_profile_stories(
-                            extractor,
-                            target.username,
-                            source_url=target.canonical_url,
-                            options=options,
-                            cancel_event=cancel_event,
-                            warn=warn,
-                            state=state,
-                            seen_pks=seen_pks,
-                            best_effort=True,
-                        ),
-                        state,
+                    if (
+                        options.include_videos
+                        and not cancel_event.is_set()
+                        and not state.limit_reached()
+                    ):
+                        yield from tracker.track(
+                            "reels",
+                            self._iter_profile_reels_tab(
+                                extractor,
+                                target.username,
+                                source_url=target.canonical_url,
+                                options=options,
+                                cancel_event=cancel_event,
+                                warn=warn,
+                                on_page=on_page,
+                                state=state,
+                                seen_pks=seen_pks,
+                                seen_codes=seen_codes,
+                            ),
+                            state,
+                        )
+                    if not cancel_event.is_set() and not state.limit_reached():
+                        yield from tracker.track(
+                            "stories",
+                            self._iter_profile_stories(
+                                extractor,
+                                target.username,
+                                source_url=target.canonical_url,
+                                options=options,
+                                cancel_event=cancel_event,
+                                warn=warn,
+                                state=state,
+                                seen_pks=seen_pks,
+                                best_effort=True,
+                            ),
+                            state,
+                        )
+                    if not cancel_event.is_set() and not state.limit_reached():
+                        yield from tracker.track(
+                            "highlights",
+                            self._iter_profile_highlights(
+                                extractor,
+                                target.username,
+                                source_url=target.canonical_url,
+                                options=options,
+                                cancel_event=cancel_event,
+                                warn=warn,
+                                state=state,
+                                seen_pks=seen_pks,
+                                best_effort=True,
+                            ),
+                            state,
+                        )
+
+                elif target.scope == "reels" and target.username:
+                    extractor = _prep(target.canonical_url)
+                    yield from self._iter_profile_reels_tab(
+                        extractor,
+                        target.username,
+                        source_url=target.canonical_url,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        on_page=on_page,
+                        state=state,
+                        seen_pks=seen_pks,
+                        seen_codes=seen_codes,
                     )
-                if not cancel_event.is_set() and not state.limit_reached():
-                    yield from tracker.track(
-                        "highlights",
-                        self._iter_profile_highlights(
-                            extractor,
-                            target.username,
-                            source_url=target.canonical_url,
-                            options=options,
-                            cancel_event=cancel_event,
-                            warn=warn,
-                            state=state,
-                            seen_pks=seen_pks,
-                            best_effort=True,
-                        ),
-                        state,
+
+                elif target.scope == "stories" and target.username:
+                    extractor = _prep(target.canonical_url)
+                    yield from self._iter_profile_stories(
+                        extractor,
+                        target.username,
+                        source_url=target.canonical_url,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        state=state,
+                        seen_pks=seen_pks,
+                        best_effort=False,
                     )
 
-            elif target.scope == "reels" and target.username:
-                extractor = self._prepare_extractor(target.canonical_url)
-                yield from self._iter_profile_reels_tab(
-                    extractor,
-                    target.username,
-                    source_url=target.canonical_url,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    on_page=on_page,
-                    state=state,
-                    seen_pks=seen_pks,
-                    seen_codes=seen_codes,
-                )
+                elif target.scope == "highlights" and target.username:
+                    extractor = _prep(target.canonical_url)
+                    yield from self._iter_profile_highlights(
+                        extractor,
+                        target.username,
+                        source_url=target.canonical_url,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        state=state,
+                        seen_pks=seen_pks,
+                        best_effort=False,
+                    )
 
-            elif target.scope == "stories" and target.username:
-                extractor = self._prepare_extractor(target.canonical_url)
-                yield from self._iter_profile_stories(
-                    extractor,
-                    target.username,
-                    source_url=target.canonical_url,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    state=state,
-                    seen_pks=seen_pks,
-                    best_effort=False,
-                )
+                elif target.scope == "highlight" and target.highlight_id:
+                    extractor = _prep(target.canonical_url)
+                    yield from self._iter_highlights_by_ids(
+                        extractor,
+                        [f"highlight:{target.highlight_id}"],
+                        username="instagram",
+                        source_url=target.canonical_url,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        state=state,
+                        seen_pks=seen_pks,
+                        best_effort=False,
+                    )
 
-            elif target.scope == "highlights" and target.username:
-                extractor = self._prepare_extractor(target.canonical_url)
-                yield from self._iter_profile_highlights(
-                    extractor,
-                    target.username,
-                    source_url=target.canonical_url,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    state=state,
-                    seen_pks=seen_pks,
-                    best_effort=False,
-                )
+                else:
+                    yield from super(InstagramProvider, self)._discover(
+                        target.canonical_url, cancel_event, warn, on_page, state, depth=0
+                    )
 
-            elif target.scope == "highlight" and target.highlight_id:
-                extractor = self._prepare_extractor(target.canonical_url)
-                yield from self._iter_highlights_by_ids(
-                    extractor,
-                    [f"highlight:{target.highlight_id}"],
-                    username="instagram",
-                    source_url=target.canonical_url,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    state=state,
-                    seen_pks=seen_pks,
-                    best_effort=False,
-                )
-
-            else:
-                yield from super()._discover(
-                    target.canonical_url, cancel_event, warn, on_page, state, depth=0
-                )
+            yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_attempt)
 
         except (AuthenticationError, AuthorizationError) as exc:
             raise self._explain(parse_gallery_dl_error(exc, safe_url), safe_url) from exc
