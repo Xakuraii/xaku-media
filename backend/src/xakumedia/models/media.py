@@ -136,13 +136,26 @@ class MediaItem(BaseModel):
                 ]
                 pool = playable or video_tracks
 
-        def score(fmt: MediaFormatInfo) -> tuple[int, int, float, int]:
+        def _codec_compat_score(fmt: MediaFormatInfo) -> int:
+            raw = f"{fmt.video_codec or ''} {fmt.format_id or ''}".lower()
+            if "h264" in raw or "avc" in raw:
+                return 3
+            if "vp9" in raw or "vp8" in raw:
+                return 2
+            if "av1" in raw or "av01" in raw:
+                return 1
+            if any(k in raw for k in ("hevc", "h265", "hvc1", "hev1", "bytevc")):
+                return 0
+            return 2
+
+        def score(fmt: MediaFormatInfo) -> tuple[int, int, int, float, int]:
             has_audio = int(
                 bool(fmt.audio_codec and fmt.audio_codec.lower() != "none")
             )
             return (
                 fmt.quality_tier,
                 has_audio,
+                _codec_compat_score(fmt),
                 fmt.fps or 0.0,
                 fmt.filesize_bytes or 0,
             )

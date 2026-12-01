@@ -547,6 +547,8 @@ class XProvider(GalleryDlProvider):
                 page += 1
                 on_page(page)
                 state.page_reported = True
+                if index > 1:
+                    cancel_event.wait(0.25)
 
             post = self._build_post_from_tweet(
                 raw_tweet,
@@ -598,6 +600,15 @@ class XProvider(GalleryDlProvider):
                         and isinstance(user_info.get("legacy"), dict)
                         else user_info
                     )
+                    if (
+                        isinstance(legacy_info, dict)
+                        and legacy_info.get("protected") is True
+                        and legacy_info.get("following") is False
+                    ):
+                        raise AuthorizationError(
+                            f"Protected X @{target.username} "
+                            "is not followed by this session."
+                        )
                     x_media_count = (
                         legacy_info.get("media_count")
                         if isinstance(legacy_info, dict)

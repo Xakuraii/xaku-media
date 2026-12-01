@@ -712,3 +712,82 @@ def extract_audio(
         raise FormatConversionError(f"Audio extraction failed: {stderr}")
 
     return output_path
+
+
+def prepare_playable_preview(
+    input_path: Path | str,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Return a Chromium-playable H.264/AAC MP4 path for a local downloaded video.
+
+    Leaves the original downloaded file untouched. Files already encoded with
+    browser-compatible video/audio in ``.mp4``/``.webm`` are returned as-is;
+    HEVC/H.265 or unsupported containers are transcoded once into a cached MP4.
+    """
+    import hashlib
+    import os
+
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source media file not found: {src}")
+
+    v_codec, a_codec = _probe_stream_codecs(src)
+    ext = src.suffix.lower()
+    v_lower = (v_codec or "").lower()
+    a_lower = (a_codec or "").lower()
+    browser_video = v_lower in {"h264", "avc1", "vp8", "vp9", "av1"}
+    browser_audio = not a_lower or a_lower in {"aac", "mp3", "opus", "vorbis", "flac"}
+    if ext in {".mp4", ".m4v", ".webm"} and browser_video and browser_audio:
+        return src
+
+    ff_bin = find_ffmpeg()
+    if not ff_bin:
+        return src
+
+    stat = src.stat()
+    key = hashlib.sha256(
+        f"{src.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()
+    ).hexdigest()[:24]
+    preview_dir = (cache_dir or default_config.cache_dir) / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    cached_mp4 = preview_dir / f"{key}.mp4"
+    if cached_mp4.is_file() and cached_mp4.stat().st_size > 0:
+        return cached_mp4
+
+    tmp_mp4 = preview_dir / f".{key}.{os.getpid()}.tmp.mp4"
+    cmd = [
+        str(ff_bin),
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac" if not browser_audio else "copy",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(tmp_mp4),
+    ]
+    returncode, stderr = _run_ffmpeg_command(
+        cmd,
+        output_path=tmp_mp4,
+        operation="Preview transcode",
+    )
+    if returncode != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size == 0:
+        tmp_mp4.unlink(missing_ok=True)
+        raise FormatConversionError(f"Could not build playable video preview: {stderr}")
+    os.replace(tmp_mp4, cached_mp4)
+    return cached_mp4

@@ -92,3 +92,39 @@ def test_classified_url_defaults() -> None:
     assert classified.is_supported is True
     assert classified.requires_auth is False
     assert classified.category == UrlCategory.SOCIAL_POST
+
+
+def test_find_best_format_prefers_h264_over_hevc_at_equal_height() -> None:
+    from xakumedia.models.media import MediaFormatInfo, MediaItem, MediaType
+    from xakumedia.models.quality import VideoResolution
+
+    hevc = MediaFormatInfo(
+        format_id="bytevc1_1080p",
+        resolution="1080x1920",
+        height=1920,
+        width=1080,
+        container="mp4",
+        video_codec="hev1.1.6.L120.90",
+        audio_codec="mp4a.40.2",
+        requires_merge=False,
+    )
+    h264 = MediaFormatInfo(
+        format_id="h264_1080p",
+        resolution="1080x1920",
+        height=1920,
+        width=1080,
+        container="mp4",
+        video_codec="avc1.64002a",
+        audio_codec="mp4a.40.2",
+        requires_merge=False,
+    )
+    item = MediaItem(
+        id="tt-vdo",
+        source_url="https://www.tiktok.com/@user",
+        original_url="https://www.tiktok.com/@user/video/123",
+        media_type=MediaType.VIDEO,
+        available_formats=[hevc, h264],
+    )
+    best = item.find_best_format(VideoResolution.RES_1080P)
+    assert best is not None
+    assert best.format_id == "h264_1080p"

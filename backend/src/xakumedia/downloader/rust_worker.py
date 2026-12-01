@@ -199,7 +199,11 @@ def _prepare_transfer_payload(
         "chunk_size": int(chunk_size),
         "preserve_partial_on_error": preserve_partial_on_error,
         "allow_private": allow_private,
-        "alternate_ua": alternate_user_agent(req_headers.get("User-Agent")),
+        "alternate_ua": alternate_user_agent(
+            req_headers.get("User-Agent"),
+            url=url,
+            has_cookies=bool(req_cookies),
+        ),
         "max_retries": int(max(0, max_retries)),
         "stall_threshold_secs": float(default_config.stall_threshold_seconds),
         "max_speed_kbps": int(max(0, max_speed_kbps)),

@@ -6,7 +6,6 @@ import https from "https";
 import netModule from "net";
 import path from "path";
 import { Readable } from "stream";
-import { pathToFileURL } from "url";
 import type {
   AppPreferences,
   AppUpdateCheckResult,
@@ -91,6 +90,169 @@ interface PreviewStreamEntry {
   url: string;
   headers: Record<string, string>;
   cookieHeader?: string | null;
+  refererOrigin?: string | null;
+}
+
+const DEFAULT_PREVIEW_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  ".mp4",
+  ".webm",
+  ".mkv",
+  ".avi",
+  ".mov",
+  ".flv",
+  ".ts",
+  ".mp3",
+  ".m4a",
+  ".wav",
+  ".aac",
+  ".flac",
+  ".ogg",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".ico",
+  ".bmp",
+  ".avif",
+  ".svg",
+  ".part",
+  ".tmp",
+]);
+
+const OPENABLE_MEDIA_EXTENSIONS = new Set(
+  [...ALLOWED_MEDIA_EXTENSIONS].filter((ext) => ext !== ".part" && ext !== ".tmp")
+);
+
+const MEDIA_MIME_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".mov": "video/quicktime",
+  ".flv": "video/x-flv",
+  ".ts": "video/mp2t",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".svg": "image/svg+xml",
+};
+
+function serveLocalMediaWithRange(
+  filePath: string,
+  stat: fs.Stats,
+  method: string,
+  rangeHeader: string | null,
+  ext: string
+): Response {
+  const total = stat.size;
+  const contentType = MEDIA_MIME_TYPES[ext] || "application/octet-stream";
+  const upperMethod = (method || "GET").toUpperCase();
+
+  if (upperMethod === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(total),
+        "Accept-Ranges": "bytes",
+      },
+    });
+  }
+
+  if (rangeHeader && rangeHeader.trim().toLowerCase().startsWith("bytes=")) {
+    const spec = rangeHeader.trim().slice(6).split(",")[0].trim();
+    const dashIndex = spec.indexOf("-");
+    if (dashIndex === -1) {
+      return new Response("Malformed Range", {
+        status: 416,
+        headers: { "Content-Range": `bytes */${total}` },
+      });
+    }
+    const startPart = spec.slice(0, dashIndex).trim();
+    const endPart = spec.slice(dashIndex + 1).trim();
+
+    let start = 0;
+    let end = total > 0 ? total - 1 : 0;
+
+    if (!startPart && endPart) {
+      const suffixLen = Number.parseInt(endPart, 10);
+      if (!Number.isFinite(suffixLen) || suffixLen <= 0 || total === 0) {
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${total}` },
+        });
+      }
+      start = Math.max(0, total - suffixLen);
+      end = total - 1;
+    } else {
+      start = Number.parseInt(startPart, 10);
+      end = endPart ? Number.parseInt(endPart, 10) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total) {
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${total}` },
+        });
+      }
+      end = Math.min(end, total - 1);
+      if (start > end) {
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${total}` },
+        });
+      }
+    }
+
+    const chunkSize = end - start + 1;
+    const nodeStream = fs.createReadStream(filePath, { start, end });
+    const webStream = Readable.toWeb(nodeStream) as ReadableStream;
+    return new Response(webStream, {
+      status: 206,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Range": `bytes ${start}-${end}/${total}`,
+        "Content-Length": String(chunkSize),
+        "Accept-Ranges": "bytes",
+      },
+    });
+  }
+
+  if (total === 0) {
+    return new Response(new Uint8Array(0), {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": "0",
+        "Accept-Ranges": "bytes",
+      },
+    });
+  }
+
+  const nodeStream = fs.createReadStream(filePath);
+  const webStream = Readable.toWeb(nodeStream) as ReadableStream;
+  return new Response(webStream, {
+    status: 200,
+    headers: {
+      "Content-Type": contentType,
+      "Content-Length": String(total),
+      "Accept-Ranges": "bytes",
+    },
+  });
 }
 
 const previewStreamRegistry = new Map<string, PreviewStreamEntry>();
@@ -124,10 +286,17 @@ async function fetchRemoteStreamViaNode(
     }
     const parsedTarget = new URL(targetUrl);
     const outHeaders: Record<string, string> = { ...entry.headers };
+    const lowerKeys = new Set(Object.keys(outHeaders).map((k) => k.toLowerCase()));
+    if (!lowerKeys.has("user-agent")) {
+      outHeaders["User-Agent"] = DEFAULT_PREVIEW_USER_AGENT;
+    }
+    if (entry.refererOrigin && !lowerKeys.has("referer")) {
+      outHeaders["Referer"] = entry.refererOrigin;
+    }
     if (
       entry.cookieHeader &&
       sameRegistrableSite(initialHost, parsedTarget.hostname) &&
-      !Object.keys(outHeaders).some((k) => k.toLowerCase() === "cookie")
+      !lowerKeys.has("cookie")
     ) {
       outHeaders["Cookie"] = entry.cookieHeader;
     }
@@ -840,6 +1009,52 @@ function safeHttpsUrl(raw: unknown): string | null {
     }
   });
 
+  ipcMain.handle("app:openMediaExternally", async (_event, targetPath: string): Promise<boolean> => {
+    if (!targetPath || typeof targetPath !== "string") return false;
+    const trimmed = targetPath.trim();
+    if (
+      trimmed.startsWith("\\\\") ||
+      trimmed.startsWith("//") ||
+      trimmed.includes("\0") ||
+      path.basename(trimmed).includes(":") ||
+      !path.isAbsolute(trimmed)
+    ) {
+      return false;
+    }
+    const normalized = path.normalize(trimmed);
+    const ext = path.extname(normalized).toLowerCase();
+    if (!OPENABLE_MEDIA_EXTENSIONS.has(ext)) {
+      console.warn(`[security] Blocked non-media file launch: ${ext}`);
+      return false;
+    }
+    try {
+      const stat = await fs.promises.stat(normalized);
+      if (!stat.isFile()) return false;
+      const errMsg = await shell.openPath(normalized);
+      return !errMsg;
+    } catch (err) {
+      console.warn(`[desktop] Failed to open media externally ${normalized}:`, err);
+      return false;
+    }
+  });
+
+  ipcMain.handle(
+    "app:preparePlayablePreview",
+    async (
+      _event,
+      sourcePath: string
+    ): Promise<{ preview_path: string | null; transcoded: boolean }> => {
+      if (!sourcePath || typeof sourcePath !== "string") {
+        return { preview_path: null, transcoded: false };
+      }
+      return pythonBridge.sendRequest<{ preview_path: string | null; transcoded: boolean }>(
+        "prepare_playable_preview",
+        { source_path: sourcePath },
+        EXTRACTION_TIMEOUT_MS
+      );
+    }
+  );
+
   ipcMain.handle(
     "app:registerPreviewStream",
     async (
@@ -859,6 +1074,18 @@ function safeHttpsUrl(raw: unknown): string | null {
           const lower = key.toLowerCase();
           if (lower === "host" || lower === "content-length" || lower === "connection") continue;
           sanitizedHeaders[key] = value;
+        }
+      }
+
+      let refererOrigin: string | null = null;
+      if (typeof sourceUrl === "string" && sourceUrl.trim()) {
+        try {
+          const parsedSource = new URL(sourceUrl.trim());
+          if (parsedSource.protocol === "http:" || parsedSource.protocol === "https:") {
+            refererOrigin = `${parsedSource.origin}/`;
+          }
+        } catch {
+          refererOrigin = null;
         }
       }
 
@@ -887,6 +1114,7 @@ function safeHttpsUrl(raw: unknown): string | null {
         url: safeUrl,
         headers: sanitizedHeaders,
         cookieHeader,
+        refererOrigin,
       });
       return `media-loader://remote/${token}`;
     }
@@ -1138,14 +1366,14 @@ function safeHttpsUrl(raw: unknown): string | null {
   });
 
   ipcMain.handle("python:rescanSource", async (_event, sourceId: string) => {
-    return pythonBridge.sendRequest("rescan_source", { source_id: sourceId }, EXTRACTION_TIMEOUT_MS);
+    return pythonBridge.sendRequest("rescan_source", { source_id: sourceId }, 300000);
   });
 
   ipcMain.handle("python:rescanAllSources", async (_event, tag?: string) => {
     return pythonBridge.sendRequest(
       "rescan_all_sources",
       tag ? { tag } : {},
-      EXTRACTION_TIMEOUT_MS
+      300000
     );
   });
 
@@ -1430,34 +1658,6 @@ app.whenReady().then(async () => {
   setupSecurityHeaders();
   registerIpcHandlers();
 
-  // Allowed media file extensions for privileged streaming protocol
-  const ALLOWED_MEDIA_EXTENSIONS = new Set([
-    ".mp4",
-    ".webm",
-    ".mkv",
-    ".avi",
-    ".mov",
-    ".flv",
-    ".ts",
-    ".mp3",
-    ".m4a",
-    ".wav",
-    ".aac",
-    ".flac",
-    ".ogg",
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".gif",
-    ".ico",
-    ".bmp",
-    ".avif",
-    ".svg",
-    ".part",
-    ".tmp",
-  ]);
-
   // Register protocol handler for streaming local & header-authenticated remote media
   protocol.handle("media-loader", async (request) => {
     try {
@@ -1525,7 +1725,13 @@ app.whenReady().then(async () => {
         return new Response("Resource is not a file", { status: 400 });
       }
 
-      return net.fetch(pathToFileURL(normalized).toString());
+      return serveLocalMediaWithRange(
+        normalized,
+        stat,
+        request.method,
+        request.headers.get("range"),
+        ext
+      );
     } catch (err) {
       console.warn("[desktop] media-loader request failed:", err);
       return new Response("Internal error", { status: 500 });

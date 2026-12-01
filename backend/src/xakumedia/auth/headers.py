@@ -15,9 +15,44 @@ IDENTIFYING_USER_AGENT = (
 )
 
 
-def alternate_user_agent(current: str | None) -> str | None:
-    """Return the other built-in user agent, or None when a custom UA is set."""
-    if not current:
+_SOCIAL_AND_CDN_HOSTS = {
+    "facebook.com",
+    "fb.com",
+    "fb.watch",
+    "fbcdn.net",
+    "fbsbx.com",
+    "instagram.com",
+    "instagr.am",
+    "cdninstagram.com",
+    "tiktok.com",
+    "tiktokcdn.com",
+    "tiktokv.com",
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "ytimg.com",
+}
+
+
+def is_sensitive_platform_url(url: str) -> bool:
+    """Return True when URL belongs to a major social or signed-CDN host."""
+    host = extract_domain_from_url(url)
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _SOCIAL_AND_CDN_HOSTS)
+
+
+def alternate_user_agent(
+    current: str | None,
+    *,
+    url: str | None = None,
+    has_cookies: bool = False,
+) -> str | None:
+    """Return the other built-in user agent when safe, never with session cookies."""
+    if not current or has_cookies or (url and is_sensitive_platform_url(url)):
         return None
     if current == DEFAULT_USER_AGENT:
         return IDENTIFYING_USER_AGENT

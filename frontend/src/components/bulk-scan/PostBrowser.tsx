@@ -26,7 +26,14 @@ import {
   type MediaFilter,
   type PostWithScan,
 } from "./types";
-import { chooseFormat, formatBytes, hostOf, visibleMedia } from "./utils";
+import {
+  chooseFormat,
+  formatBytes,
+  hostOf,
+  partitionImagePosts,
+  visibleMedia,
+  type ImageEntry,
+} from "./utils";
 
 /** Keep DOM footprint compact on large channels while preserving responsive grid density. */
 const POST_PAGE_SIZE = 24;
@@ -42,7 +49,23 @@ function cleanCreatorHandle(raw?: string | null): string | null {
 }
 
 function mainSourceFor(post: PostWithScan, item?: DiscoveredMediaItem) {
-  const url = post.source_url || item?.source_url || post.post_url || item?.original_url || "";
+  let url = post.source_url || item?.source_url || post.post_url || item?.original_url || "";
+  const extra = (item?.metadata_extra || post.media_items[0]?.metadata_extra || {}) as Record<
+    string,
+    unknown
+  >;
+  const profileSlug = typeof extra.profile_slug === "string" ? extra.profile_slug.trim() : "";
+  if (url && profileSlug && /(?:facebook|fb)\.(?:com|watch)/i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      const firstSeg = parsed.pathname.split("/").filter(Boolean)[0]?.toLowerCase() || "";
+      if (!firstSeg || ["watch", "reel", "reels", "share", "photo", "story.php"].includes(firstSeg)) {
+        url = `https://www.facebook.com/${profileSlug}`;
+      }
+    } catch {
+      // keep original url
+    }
+  }
   let author = cleanCreatorHandle(item?.author) || cleanCreatorHandle(post.author);
   if (!author && url) {
     try {
@@ -59,7 +82,9 @@ function mainSourceFor(post: PostWithScan, item?: DiscoveredMediaItem) {
 }
 
 function avatarThumbFor(item: DiscoveredMediaItem): string | null {
-  return item.thumbnail_url || item.original_url || null;
+  const extra = (item.metadata_extra || {}) as Record<string, unknown>;
+  const authorAvatar = typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
+  return authorAvatar || item.thumbnail_url || item.original_url || null;
 }
 
 interface PostBrowserProps {
@@ -93,6 +118,7 @@ interface PostBrowserProps {
   onSelectAllVisible: () => void;
   onSelectOnlyNew: () => void;
   onSelectByType: (type: "image" | "video") => void;
+  onSelectIds?: (ids: Iterable<string>) => void;
   onInvertSelection: () => void;
   onClearSelection: () => void;
   onDownload: () => void;
@@ -148,6 +174,7 @@ export function PostBrowser({
   onSelectAllVisible,
   onSelectOnlyNew,
   onSelectByType,
+  onSelectIds,
   onInvertSelection,
   onClearSelection,
   onDownload,
@@ -304,23 +331,17 @@ export function PostBrowser({
     );
   }, [filteredPosts, filter, itemMatchesView]);
 
-  // Image posts keep their own album grouping so a carousel stays together.
-  const allImageGroups = useMemo(() => {
-    if (filter === "video") return [];
-    return filteredPosts
-      .map((post) => ({
-        post,
-        items: post.media_items.filter(
-          (item) => item.media_type === "image" && itemMatchesView(item)
-        ),
-      }))
-      .filter((group) => group.items.length > 0);
-  }, [filteredPosts, filter, itemMatchesView]);
-  const imageGroups = useMemo(
-    () => allImageGroups.slice(0, renderLimit),
-    [allImageGroups, renderLimit]
+  // Standalone photos across all platforms live in one shared grid; multi-image
+  // albums/carousels stay grouped in their own blocks below.
+  const { standalonePhotos, albumGroups: allAlbumGroups } = useMemo(
+    () => partitionImagePosts(filteredPosts, filter, itemMatchesView),
+    [filteredPosts, filter, itemMatchesView]
   );
-  const remainingCount = Math.max(0, allImageGroups.length - imageGroups.length);
+  const albumGroups = useMemo(
+    () => allAlbumGroups.slice(0, renderLimit),
+    [allAlbumGroups, renderLimit]
+  );
+  const remainingCount = Math.max(0, allAlbumGroups.length - albumGroups.length);
 
   useEffect(() => {
     if (remainingCount <= 0) return;
@@ -329,14 +350,14 @@ export function PostBrowser({
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          setRenderLimit((limit) => Math.min(allImageGroups.length, limit + POST_PAGE_SIZE));
+          setRenderLimit((limit) => Math.min(allAlbumGroups.length, limit + POST_PAGE_SIZE));
         }
       },
       { rootMargin: "400px" }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [remainingCount, allImageGroups.length]);
+  }, [remainingCount, allAlbumGroups.length]);
 
   // Visual left-to-right, top-to-bottom order of rendered media cards for Shift+Click ranges.
   const visualOrderIds = useMemo(() => {
@@ -344,7 +365,10 @@ export function PostBrowser({
     for (const entry of allVideoEntries) {
       ids.push(entry.item.id);
     }
-    for (const group of imageGroups) {
+    for (const entry of standalonePhotos) {
+      ids.push(entry.item.id);
+    }
+    for (const group of albumGroups) {
       const shown = expandedPostIds.has(group.post.id)
         ? group.items
         : group.items.slice(0, GROUP_MEDIA_PAGE_SIZE);
@@ -353,7 +377,7 @@ export function PostBrowser({
       }
     }
     return ids;
-  }, [allVideoEntries, imageGroups, expandedPostIds]);
+  }, [allVideoEntries, standalonePhotos, albumGroups, expandedPostIds]);
 
   const handleToggleMedia = useCallback(
     (itemId: string, shiftKey = false) => {
@@ -362,7 +386,8 @@ export function PostBrowser({
     [onToggleMedia, visualOrderIds]
   );
 
-  const hasResults = allVideoEntries.length > 0 || imageGroups.length > 0;
+  const hasResults =
+    allVideoEntries.length > 0 || standalonePhotos.length > 0 || albumGroups.length > 0;
 
   return (
     <div className="space-y-4">
@@ -667,7 +692,30 @@ export function PostBrowser({
             />
           )}
 
-          {imageGroups.map(({ post, items }) => (
+          {standalonePhotos.length > 0 && (
+            <PhotoShelf
+              entries={standalonePhotos}
+              totalCount={standalonePhotos.length}
+              selected={selected}
+              downloaded={downloaded}
+              skipped={skipped}
+              savedLinks={savedLinks}
+              savedAvatars={savedAvatars}
+              preferredResolution={preferredResolution}
+              downloading={downloading}
+              onToggleMedia={handleToggleMedia}
+              onSaveLink={onSaveLink}
+              onSelectPhotos={() =>
+                onSelectIds
+                  ? onSelectIds(standalonePhotos.map((entry) => entry.item.id))
+                  : onSelectByType("image")
+              }
+              onDownloadAll={() => onDownloadItems(standalonePhotos.map((entry) => entry.item))}
+              onPreviewItem={onPreviewItem}
+            />
+          )}
+
+          {albumGroups.map(({ post, items }) => (
             <PostGroup
               key={post.id}
               post={post}
@@ -837,6 +885,140 @@ const VideoShelf = memo(function VideoShelf({
   );
 });
 
+const PHOTO_PAGE_SIZE = 120;
+
+const PhotoShelf = memo(function PhotoShelf({
+  entries,
+  totalCount,
+  selected,
+  downloaded,
+  skipped,
+  savedLinks,
+  savedAvatars,
+  preferredResolution,
+  downloading,
+  onToggleMedia,
+  onSaveLink,
+  onSelectPhotos,
+  onDownloadAll,
+  onPreviewItem,
+}: {
+  entries: ImageEntry[];
+  totalCount: number;
+  selected: Set<string>;
+  downloaded: Set<string>;
+  skipped: Set<string>;
+  savedLinks: Set<string>;
+  savedAvatars?: Map<string, string>;
+  preferredResolution?: string;
+  downloading: boolean;
+  onToggleMedia: (itemId: string, shiftKey?: boolean) => void;
+  onSaveLink: (
+    url: string,
+    title: string,
+    extra?: { author?: string | null; thumbnail_url?: string | null }
+  ) => void;
+  onSelectPhotos: () => void;
+  onDownloadAll: () => void;
+  onPreviewItem?: (item: DiscoveredMediaItem) => void;
+}) {
+  const [photoLimit, setPhotoLimit] = useState(PHOTO_PAGE_SIZE);
+  const shownPhotos = useMemo(
+    () => (entries.length > photoLimit ? entries.slice(0, photoLimit) : entries),
+    [entries, photoLimit]
+  );
+  const remainingPhotos = Math.max(0, entries.length - shownPhotos.length);
+
+  return (
+    <section
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 240px" }}
+      className="overflow-hidden rounded-xl border border-hairline bg-surface"
+    >
+      <header className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-2">
+        <ImageIcon className="h-4 w-4 text-accent" />
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-semibold text-ink">Photos</p>
+          <p className="font-mono text-[10px] text-muted">
+            {totalCount} standalone photo{totalCount === 1 ? "" : "s"} in one grid
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onSelectPhotos}
+          className="rounded border border-hairline px-2 py-1 font-mono text-[10px] text-muted transition-colors hover:bg-raised hover:text-ink"
+        >
+          Select all photos
+        </button>
+        <button
+          type="button"
+          onClick={onDownloadAll}
+          disabled={downloading}
+          className="rounded border border-hairline px-2 py-1 font-mono text-[10px] text-ink transition-colors hover:bg-raised disabled:opacity-50"
+        >
+          Download ({totalCount})
+        </button>
+      </header>
+      <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        {shownPhotos.map(({ item, post }, index) => {
+          const chosen = chooseFormat(item, preferredResolution);
+          const source = mainSourceFor(post, item);
+          const thumb = avatarThumbFor(item);
+          const isAvatarMatch = Boolean(
+            source.url &&
+              thumb &&
+              savedLinks.has(source.url) &&
+              savedAvatars?.get(source.url) === thumb
+          );
+          return (
+            <MediaCard
+              key={item.id}
+              item={item}
+              index={index}
+              variant="image"
+              caption={item.title || source.author || post.author || post.title}
+              isSelected={selected.has(item.id)}
+              wasDownloaded={isItemDownloaded(item, downloaded)}
+              isSkipped={isItemSkipped(item, skipped)}
+              chosenFormat={chosen}
+              isLinkSaved={isAvatarMatch}
+              sourceUrl={source.url || undefined}
+              sourceTitle={source.title}
+              sourceAuthor={source.author}
+              avatarThumb={thumb}
+              onToggleItem={onToggleMedia}
+              onPreviewItem={onPreviewItem}
+              onSaveLink={onSaveLink}
+            />
+          );
+        })}
+      </div>
+      {remainingPhotos > 0 && (
+        <div className="flex flex-wrap items-center justify-center gap-3 border-t border-hairline px-3 py-2">
+          <button
+            type="button"
+            onClick={() => setPhotoLimit((limit) => limit + PHOTO_PAGE_SIZE)}
+            className="font-mono text-[10px] text-muted transition-colors hover:text-accent"
+          >
+            Show {Math.min(PHOTO_PAGE_SIZE, remainingPhotos)} more photos ({remainingPhotos} remaining)
+          </button>
+          <button
+            type="button"
+            onClick={() => setPhotoLimit(entries.length)}
+            className="font-mono text-[10px] text-accent/80 transition-colors hover:text-accent"
+          >
+            Show all
+          </button>
+        </div>
+      )}
+      {downloading && (
+        <div className="border-t border-hairline px-3 py-1.5 text-center font-mono text-[10px] text-muted">
+          Queueing downloads…
+        </div>
+      )}
+    </section>
+  );
+});
+
 const PostGroup = memo(function PostGroup({
   post,
   visibleItems,
@@ -895,6 +1077,12 @@ const PostGroup = memo(function PostGroup({
   const source = mainSourceFor(post);
   const linkSaved = Boolean(source.url && savedLinks.has(source.url));
   const groupThumb =
+    items
+      .map((item) => {
+        const extra = (item.metadata_extra || {}) as Record<string, unknown>;
+        return typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
+      })
+      .find(Boolean) ||
     items.find((item) => item.thumbnail_url)?.thumbnail_url ||
     items.find((item) => item.media_type === "image")?.original_url ||
     items[0]?.original_url ||

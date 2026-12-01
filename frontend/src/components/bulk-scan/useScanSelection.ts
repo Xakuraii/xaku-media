@@ -264,6 +264,28 @@ export function useScanSelection(
     [visibleEntries, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]
   );
 
+  const selectIds = useCallback(
+    (ids: Iterable<string>) => {
+      const idSet = new Set(ids);
+      const entries = visibleEntries
+        .filter(
+          (entry) =>
+            idSet.has(entry.item.id) &&
+            (allowSkippedSelection || !isItemSkipped(entry.item, skipped))
+        )
+        .map((entry) => ({ id: entry.item.id, jobId: entry.jobId }));
+      updateSelectionState((prev) =>
+        applyBatchSelectionReplace({
+          selectedById: prev.selectedById,
+          anchorByScope: prev.anchorByScope,
+          focusedJobId,
+          entries,
+        })
+      );
+    },
+    [visibleEntries, allowSkippedSelection, skipped, focusedJobId, updateSelectionState]
+  );
+
   const selectAlbums = useCallback(() => {
     const entries = visiblePosts
       .filter((post) => post.media_items.length > 1)
@@ -329,6 +351,7 @@ export function useScanSelection(
     selectOnlyNew,
     clearSelection,
     selectByType,
+    selectIds,
     selectAlbums,
     invertSelection,
     pruneJobSelection,

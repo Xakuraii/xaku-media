@@ -667,6 +667,17 @@ class RpcDispatcher:
                 timestamp_sec=float(params.get("timestamp_sec", 1.0)),
             )
 
+        def prepare_playable_preview_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from pathlib import Path
+
+            from ..processor.ffmpeg import prepare_playable_preview
+
+            file_path = params.get("file_path")
+            if not file_path:
+                raise TypeError("Parameter 'file_path' is required.")
+            playable = prepare_playable_preview(Path(str(file_path)))
+            return {"playable_path": str(playable)}
+
         def query_saved_media_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
 
@@ -944,7 +955,7 @@ class RpcDispatcher:
                 if not s.cached_avatar_path:
                     s.cached_avatar_path = get_cached_avatar_path(s.url)
                 repaired.append(s)
-            prefetch_missing_avatars_async(repaired, max_count=12)
+            prefetch_missing_avatars_async(repaired, max_count=80, repository=repo)
             return {"sources": [s.model_dump() for s in repaired], "count": len(repaired)}
 
         def get_source_handler(params: dict[str, Any]) -> dict[str, Any]:
@@ -1136,6 +1147,7 @@ class RpcDispatcher:
         self.register("merge_streams", merge_streams_handler)
         self.register("convert_format", convert_format_handler)
         self.register("generate_thumbnail", generate_thumbnail_handler)
+        self.register("prepare_playable_preview", prepare_playable_preview_handler)
         self.register("get_preferences", get_preferences_handler)
         self.register("update_preferences", update_preferences_handler)
         self.register("reset_preferences", reset_preferences_handler)

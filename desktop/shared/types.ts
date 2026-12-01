@@ -1183,6 +1183,18 @@ export interface DesktopApi {
    * Refresh and locally cache a saved source's avatar thumbnail.
    */
   refreshSourceAvatar?: (sourceId: string) => Promise<{ source: SavedSourceRecord | null }>;
+
+  /**
+   * Prepare a Chromium-compatible cached H.264/AAC preview for local HEVC/unsupported videos.
+   */
+  preparePlayablePreview?: (
+    sourcePath: string
+  ) => Promise<{ preview_path: string | null; transcoded: boolean }>;
+
+  /**
+   * Open an existing verified local media file in the system default media player.
+   */
+  openMediaExternally?: (targetPath: string) => Promise<boolean>;
 }
 
 export interface AppPreferences {
