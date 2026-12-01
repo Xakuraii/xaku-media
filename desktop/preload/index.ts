@@ -568,6 +568,14 @@ const api: DesktopApi = {
   ): Promise<string | null> => {
     return ipcRenderer.invoke("app:registerPreviewStream", url, headers, sourceUrl);
   },
+  preparePlayablePreview: async (
+    sourcePath: string
+  ): Promise<{ preview_path: string | null; transcoded: boolean }> => {
+    return ipcRenderer.invoke("app:preparePlayablePreview", sourcePath);
+  },
+  openMediaExternally: async (targetPath: string): Promise<boolean> => {
+    return ipcRenderer.invoke("app:openMediaExternally", targetPath);
+  },
 };
 
 contextBridge.exposeInMainWorld("api", api);

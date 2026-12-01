@@ -156,6 +156,10 @@ export const App: React.FC = () => {
     localPath?: string | null;
     streamUrl: string | null;
     previewError: string | null;
+    fallbackCandidates?: Array<{ url: string; headers?: Record<string, string> }>;
+    candidateIndex?: number;
+    preparingFallback?: boolean;
+    fallbackTriedLocal?: boolean;
     isSkipped?: boolean;
     skipBusy?: boolean;
     onToggleSkip?: () => Promise<boolean>;
@@ -168,10 +172,15 @@ export const App: React.FC = () => {
     localPath: null,
     streamUrl: null,
     previewError: null,
+    fallbackCandidates: [],
+    candidateIndex: 0,
+    preparingFallback: false,
+    fallbackTriedLocal: false,
     mode: "lightbox",
     zoom: 1,
     rotation: 0,
   });
+  const previewRequestSeqRef = useRef<number>(0);
   const mediaPlayerRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const fetchTasksInFlightRef = useRef<boolean>(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
@@ -262,14 +271,29 @@ export const App: React.FC = () => {
     return `${mins}m ${secs}s`;
   };
 
-  const pickPlayableRemoteStream = (
+  const pickPlayableRemoteCandidates = (
     item: DiscoveredMediaItem
-  ): { url: string; headers?: Record<string, string> } => {
+  ): Array<{ url: string; headers?: Record<string, string> }> => {
     const formats = item.available_formats || [];
+    const defaultHeaders = formats.find((f) => f.http_headers)?.http_headers;
+    const dedupe = (list: Array<{ url: string; headers?: Record<string, string> }>) => {
+      const seen = new Set<string>();
+      const out: Array<{ url: string; headers?: Record<string, string> }> = [];
+      for (const entry of list) {
+        const clean = (entry.url || "").trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push({ url: clean, headers: entry.headers || defaultHeaders });
+      }
+      return out;
+    };
+
     if (item.media_type === "image") {
-      const url = item.original_url || formats.find((f) => f.url)?.url || item.thumbnail_url || "";
-      const headers = formats.find((f) => f.http_headers)?.http_headers;
-      return { url, headers };
+      return dedupe([
+        { url: item.original_url || "", headers: defaultHeaders },
+        ...formats.filter((f) => f.url).map((f) => ({ url: f.url!, headers: f.http_headers })),
+        ...(item.thumbnail_url ? [{ url: item.thumbnail_url, headers: defaultHeaders }] : []),
+      ]);
     }
 
     const withUrls = formats.filter((f) => Boolean(f.url));
@@ -312,17 +336,38 @@ export const App: React.FC = () => {
       };
 
       const ranked = [...pool].sort((a, b) => scoreFormat(b) - scoreFormat(a));
-      const best = ranked[0];
-      return {
-        url: best.url || item.original_url || "",
-        headers: best.http_headers || formats.find((f) => f.http_headers)?.http_headers,
-      };
+      return dedupe([
+        ...ranked.map((f) => ({
+          url: f.url || "",
+          headers: f.http_headers || defaultHeaders,
+        })),
+        ...(item.original_url ? [{ url: item.original_url, headers: defaultHeaders }] : []),
+      ]);
     }
 
-    return {
-      url: chosen?.url || item.original_url || "",
-      headers: chosen?.http_headers || formats.find((f) => f.http_headers)?.http_headers,
-    };
+    return dedupe([
+      ...(chosen?.url ? [{ url: chosen.url, headers: chosen.http_headers || defaultHeaders }] : []),
+      ...(item.original_url ? [{ url: item.original_url, headers: defaultHeaders }] : []),
+    ]);
+  };
+
+  const resolveProxiedRemoteUrl = async (
+    candidate: { url: string; headers?: Record<string, string> },
+    sourceUrl?: string | null
+  ): Promise<string> => {
+    if (candidate.url && /^https?:\/\//i.test(candidate.url) && window.api?.registerPreviewStream) {
+      try {
+        const proxied = await window.api.registerPreviewStream(
+          candidate.url,
+          candidate.headers,
+          sourceUrl
+        );
+        if (proxied) return proxied;
+      } catch {
+        // Fall back to direct URL if proxy registration fails
+      }
+    }
+    return candidate.url;
   };
 
   const handleOpenPreview = async (
@@ -333,6 +378,7 @@ export const App: React.FC = () => {
       onToggleSkip?: () => Promise<boolean>;
     }
   ) => {
+    const seq = ++previewRequestSeqRef.current;
     // If no localPath passed, check completed download tasks
     const matchingTask = downloadTasks.find(
       (t) => (t.media_item.id === item.id || t.id === item.id) && t.destination_path
@@ -341,24 +387,17 @@ export const App: React.FC = () => {
     const isImage = item.media_type === "image";
 
     let streamUrl: string | null = null;
+    let fallbackCandidates: Array<{ url: string; headers?: Record<string, string> }> = [];
     if (resolvedPath && window.api?.toMediaLoaderUrl) {
       streamUrl = window.api.toMediaLoaderUrl(resolvedPath);
     } else {
-      const picked = pickPlayableRemoteStream(item);
-      streamUrl = picked.url || null;
-      if (streamUrl && /^https?:\/\//i.test(streamUrl) && window.api?.registerPreviewStream) {
-        try {
-          const proxied = await window.api.registerPreviewStream(
-            streamUrl,
-            picked.headers,
-            item.source_url
-          );
-          if (proxied) streamUrl = proxied;
-        } catch {
-          // Fall back to direct URL if proxy registration fails
-        }
+      fallbackCandidates = pickPlayableRemoteCandidates(item);
+      const firstCandidate = fallbackCandidates[0];
+      if (firstCandidate?.url) {
+        streamUrl = await resolveProxiedRemoteUrl(firstCandidate, item.source_url);
       }
     }
+    if (previewRequestSeqRef.current !== seq) return;
 
     setPreviewModal({
       isOpen: true,
@@ -366,6 +405,10 @@ export const App: React.FC = () => {
       localPath: resolvedPath,
       streamUrl,
       previewError: null,
+      fallbackCandidates,
+      candidateIndex: 0,
+      preparingFallback: false,
+      fallbackTriedLocal: false,
       isSkipped: options?.isSkipped ?? item.library_status === "skipped",
       skipBusy: false,
       onToggleSkip: options?.onToggleSkip,
@@ -374,6 +417,78 @@ export const App: React.FC = () => {
       rotation: 0,
     });
     setPlaybackSpeed(1.0);
+  };
+
+  const handleVideoPlaybackError = async () => {
+    const seq = previewRequestSeqRef.current;
+    const current = previewModal;
+    if (!current.isOpen || !current.mediaItem) return;
+
+    if (current.localPath) {
+      if (current.preparingFallback || current.fallbackTriedLocal || !window.api?.preparePlayablePreview) {
+        setPreviewModal((prev) => ({
+          ...prev,
+          preparingFallback: false,
+          previewError:
+            "This video uses a codec (such as HEVC/H.265) that the built-in preview player cannot decode. Click 'Open in Player' below to watch it externally.",
+        }));
+        return;
+      }
+
+      setPreviewModal((prev) => ({
+        ...prev,
+        preparingFallback: true,
+        fallbackTriedLocal: true,
+        previewError: null,
+      }));
+      try {
+        const res = await window.api.preparePlayablePreview(current.localPath);
+        if (previewRequestSeqRef.current !== seq) return;
+        const toLoader = window.api?.toMediaLoaderUrl;
+        if (res?.preview_path && toLoader) {
+          setPreviewModal((prev) => ({
+            ...prev,
+            preparingFallback: false,
+            streamUrl: toLoader(res.preview_path!),
+            previewError: null,
+          }));
+          return;
+        }
+      } catch {
+        // Fall through to helpful external player error
+      }
+      if (previewRequestSeqRef.current !== seq) return;
+      setPreviewModal((prev) => ({
+        ...prev,
+        preparingFallback: false,
+        previewError:
+          "This video uses a codec (such as HEVC/H.265) or format that the built-in preview player cannot decode. Click 'Open in Player' below to watch it externally.",
+      }));
+      return;
+    }
+
+    const candidates = current.fallbackCandidates || [];
+    const nextIdx = (current.candidateIndex ?? 0) + 1;
+    if (nextIdx < candidates.length) {
+      const nextUrl = await resolveProxiedRemoteUrl(
+        candidates[nextIdx],
+        current.mediaItem.source_url
+      );
+      if (previewRequestSeqRef.current !== seq) return;
+      setPreviewModal((prev) => ({
+        ...prev,
+        candidateIndex: nextIdx,
+        streamUrl: nextUrl,
+        previewError: null,
+      }));
+      return;
+    }
+
+    setPreviewModal((prev) => ({
+      ...prev,
+      previewError:
+        "Direct stream preview could not play in the player (site CDN or codec restriction). You can still download or skip it.",
+    }));
   };
 
   const handleToggleSkipInPreview = async () => {
@@ -3127,7 +3242,10 @@ export const App: React.FC = () => {
             /* Video / Audio In-App Media Player Modal */
             <div
               className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-6 select-none animate-in fade-in duration-200"
-              onClick={() => setPreviewModal((prev) => ({ ...prev, isOpen: false }))}
+              onClick={() => {
+                previewRequestSeqRef.current++;
+                setPreviewModal((prev) => ({ ...prev, isOpen: false, preparingFallback: false }));
+              }}
             >
               <div
                 className="bg-page border border-hairline rounded-2xl w-full max-w-4xl p-6 shadow-2xl space-y-4"
@@ -3158,7 +3276,14 @@ export const App: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => setPreviewModal((prev) => ({ ...prev, isOpen: false }))}
+                    onClick={() => {
+                      previewRequestSeqRef.current++;
+                      setPreviewModal((prev) => ({
+                        ...prev,
+                        isOpen: false,
+                        preparingFallback: false,
+                      }));
+                    }}
                     className="p-1.5 text-muted hover:text-ink rounded-lg hover:bg-raised transition-colors"
                     title="Close Player (Escape)"
                   >
@@ -3196,6 +3321,13 @@ export const App: React.FC = () => {
                         className="w-full"
                       />
                     </div>
+                  ) : previewModal.preparingFallback ? (
+                    <div className="py-12 px-6 max-w-md text-center space-y-3">
+                      <Loader2 className="h-8 w-8 animate-spin text-accent mx-auto" />
+                      <p className="text-xs font-mono text-ink">
+                        Preparing compatible H.264 preview copy (original file untouched)...
+                      </p>
+                    </div>
                   ) : previewModal.previewError ? (
                     <div className="py-12 px-6 max-w-md text-center space-y-3">
                       {previewModal.mediaItem.thumbnail_url && (
@@ -3209,6 +3341,16 @@ export const App: React.FC = () => {
                       <p className="text-xs font-mono text-amber-300">
                         {previewModal.previewError}
                       </p>
+                      {previewModal.localPath && window.api?.openMediaExternally && (
+                        <button
+                          type="button"
+                          onClick={() => void window.api?.openMediaExternally?.(previewModal.localPath!)}
+                          className="mx-auto px-3 py-1.5 bg-accent hover:bg-accent-vivid text-on-accent rounded-md inline-flex items-center space-x-1.5 text-xs font-mono transition-colors"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>Open in Player</span>
+                        </button>
+                      )}
                     </div>
                   ) : (
                     /* Video Player Layout */
@@ -3225,13 +3367,7 @@ export const App: React.FC = () => {
                           : previewModal.mediaItem.available_formats?.find((f) => f.url)?.url ||
                             previewModal.mediaItem.original_url)
                       }
-                      onError={() =>
-                        setPreviewModal((prev) => ({
-                          ...prev,
-                          previewError:
-                            "Direct stream preview could not play in the player (site CDN or codec restriction). You can still download or skip it.",
-                        }))
-                      }
+                      onError={() => void handleVideoPlaybackError()}
                       className="w-full max-h-[62vh] rounded-xl bg-black object-contain shadow-2xl"
                     />
                   )}
@@ -3274,14 +3410,28 @@ export const App: React.FC = () => {
                       </button>
                     )}
                     {previewModal.localPath ? (
-                      <button
-                        type="button"
-                        onClick={() => handleOpenFileOrFolder(previewModal.localPath)}
-                        className="px-3 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline rounded-md text-ink flex items-center space-x-1.5 transition-colors"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        <span>Show File</span>
-                      </button>
+                      <>
+                        {window.api?.openMediaExternally && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void window.api?.openMediaExternally?.(previewModal.localPath!)
+                            }
+                            className="px-3 py-1.5 bg-accent hover:bg-accent-vivid text-on-accent rounded-md flex items-center space-x-1.5 transition-colors"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>Open in Player</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenFileOrFolder(previewModal.localPath)}
+                          className="px-3 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline rounded-md text-ink flex items-center space-x-1.5 transition-colors"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          <span>Show File</span>
+                        </button>
+                      </>
                     ) : (
                       <button
                         type="button"
