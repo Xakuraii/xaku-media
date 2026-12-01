@@ -419,16 +419,23 @@ class YtDlpProvider(BaseProvider):
         if local is None:
             local = threading.local()
             self._cookie_override_local = local
-        prev = getattr(local, "path", None)
+        prev_path = getattr(local, "path", None)
+        prev_active = getattr(local, "active", False)
         local.path = cookie_path
+        local.active = True
         try:
             yield
         finally:
-            local.path = prev
+            local.path = prev_path
+            local.active = prev_active
 
     def _current_cookie_override(self) -> str | None:
         local = getattr(self, "_cookie_override_local", None)
         return getattr(local, "path", None) if local is not None else None
+
+    def _has_cookie_override(self) -> bool:
+        local = getattr(self, "_cookie_override_local", None)
+        return bool(getattr(local, "active", False)) if local is not None else False
 
     def _apply_auth(
         self,
@@ -439,11 +446,19 @@ class YtDlpProvider(BaseProvider):
         try:
             from ..db import default_repository
 
-            effective_override = cookie_file_override or self._current_cookie_override()
-            if effective_override:
-                cookie_path = Path(effective_override)
-                if cookie_path.exists() and cookie_path.is_file():
-                    opts["cookiefile"] = str(cookie_path)
+            override_active = cookie_file_override is not None or self._has_cookie_override()
+            effective_override = (
+                cookie_file_override
+                if cookie_file_override is not None
+                else self._current_cookie_override()
+            )
+            if override_active:
+                if effective_override:
+                    cookie_path = Path(effective_override)
+                    if cookie_path.exists() and cookie_path.is_file():
+                        opts["cookiefile"] = str(cookie_path)
+                else:
+                    opts.pop("cookiefile", None)
             else:
                 profile = lookup_cookie_profile(self._cookie_candidate_urls(url))
                 if profile and profile.cookie_file_path:
@@ -499,7 +514,11 @@ class YtDlpProvider(BaseProvider):
         if not entries:
             return
 
-        workers = min(HYDRATE_WORKERS, max(2, len(entries)))
+        workers = (
+            2
+            if (is_tiktok(source_url) and hydrate_opts.get("cookiefile"))
+            else min(HYDRATE_WORKERS, max(2, len(entries)))
+        )
         hydrator = self._build_hydrator(hydrate_opts)
         hydrator._cancel_event = cancel_event
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="xaku-hydrate")
@@ -1493,6 +1512,10 @@ class YtDlpProvider(BaseProvider):
             return
 
         cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
+        if is_tiktok(safe_url) and None not in cookie_paths:
+            # Public TikTok creator pages do not require login cookies; keep
+            # cookieless SlardarWAF as a final fallback if all saved cookies fail.
+            cookie_paths.append(None)
         last_exc: Exception | None = None
         last_attempt_warnings: CookieAttemptWarnings | None = None
         for idx, cpath in enumerate(cookie_paths):
@@ -1658,7 +1681,7 @@ class YtDlpProvider(BaseProvider):
                             return None, exc
                     return None, exc
 
-            if len(tab_urls) > 1 and not is_tiktok(safe_url):
+            if len(tab_urls) > 1 and not is_tiktok(safe_url) and not enum_opts.get("cookiefile"):
                 with ThreadPoolExecutor(
                     max_workers=min(3, len(tab_urls)),
                     thread_name_prefix="xaku-tabs",

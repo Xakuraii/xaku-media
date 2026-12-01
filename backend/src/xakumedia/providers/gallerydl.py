@@ -344,6 +344,7 @@ class GalleryDlProvider(BaseProvider):
                         len(cookie_paths),
                         safe_url,
                     )
+                    cancel_event.wait(0.25)
             except UnsupportedSourceError:
                 raise
             except (
@@ -367,6 +368,7 @@ class GalleryDlProvider(BaseProvider):
                         safe_url,
                         exc,
                     )
+                    cancel_event.wait(0.25)
                     continue
                 attempt_warnings.flush()
                 raise
@@ -994,13 +996,20 @@ class GalleryDlProvider(BaseProvider):
                 }
                 if published_ts is not None:
                     item_meta["published_timestamp"] = published_ts
+                raw_fname = meta.get("filename")
+                if (
+                    isinstance(raw_fname, str)
+                    and raw_fname.startswith("AQ")
+                    and len(raw_fname) >= 22
+                ):
+                    raw_fname = None
                 item = make_media_item(
                     provider=self.name,
                     source_url=safe_url,
                     media_url=media_url,
                     media_type=media_type,
                     post_id="",
-                    title=meta.get("title") or meta.get("filename"),
+                    title=meta.get("title") or raw_fname,
                     author=(
                         _author_label(meta)
                         if meta.get("author")

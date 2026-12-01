@@ -58,7 +58,11 @@ def _open_media_stream(
     with client.stream(
         "GET", url, headers=headers, cookies=cookies, timeout=timeout
     ) as response:
-        alternate = alternate_user_agent(headers.get("User-Agent"))
+        alternate = alternate_user_agent(
+            headers.get("User-Agent"),
+            url=url,
+            has_cookies=bool(cookies),
+        )
         if response.status_code != 403 or alternate is None:
             yield response
             return

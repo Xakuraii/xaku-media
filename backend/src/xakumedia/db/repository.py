@@ -1467,7 +1467,9 @@ class MediaRepository:
                 return list(self._cookie_profiles_cache)
 
         with get_db_read_session(self.db_path) as conn:
-            cursor = conn.execute("SELECT * FROM cookie_profiles ORDER BY updated_at DESC")
+            cursor = conn.execute(
+                "SELECT * FROM cookie_profiles ORDER BY updated_at DESC, rowid DESC"
+            )
             records: list[CookieProfileRecord] = []
             for row in cursor.fetchall():
                 records.append(

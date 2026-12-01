@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import html as html_lib
 import json
+import random
 import re
 import threading
 import time
@@ -15,9 +16,17 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from gallery_dl import config as gdl_config
+from gallery_dl.exception import (
+    AuthenticationError,
+    AuthorizationError,
+    HttpError,
+    NoExtractorError,
+    NotFoundError,
+)
 
 from ...core.logging import get_logger
-from ...exceptions.base import XakuMediaError
+from ...exceptions.base import ExtractionError, UnsupportedSourceError, XakuMediaError
 from ...models.media import MediaFormatInfo, MediaItem, MediaType
 from ...models.post import Post, ProviderCapabilities, ScanOptions
 from ...models.url import ClassifiedUrl, UrlCategory
@@ -954,6 +963,55 @@ class FacebookProvider(GalleryDlProvider):
             )
         return super().classify(target.canonical_gallery_url)
 
+    def _prepare_extractor(self, safe_url: str, cookie_file_override: str | None = None):
+        # Do not set global sleep-request here: gallery-dl applies it to every single
+        # image/API fetch (adding minutes per profile). Keep polite jitter between pages instead.
+        gdl_config.set(("extractor", FACEBOOK_CATEGORY), "sleep-request", 0)
+        return super()._prepare_extractor(safe_url, cookie_file_override=cookie_file_override)
+
+    @staticmethod
+    def _polite_pause(
+        extractor: Any,
+        cancel_event: threading.Event,
+        min_s: float = 0.08,
+        max_s: float = 0.18,
+    ) -> None:
+        """Brief single-session jitter between pagination pages without stalling scans."""
+        if cancel_event.is_set():
+            return
+        mod = getattr(type(extractor), "__module__", "") or ""
+        if mod.startswith("gallery_dl."):
+            cancel_event.wait(random.uniform(min_s, max_s))
+
+    @staticmethod
+    def _canonical_profile_author(
+        profile_base: str | None,
+        display_name: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Return ``(canonical_author, profile_slug)`` without mixing handle and display name."""
+        slug = (
+            profile_base.rstrip("/").rsplit("/", 1)[-1].strip()
+            if profile_base
+            else ""
+        )
+        valid_slug = bool(
+            slug
+            and slug.lower() not in _RE_NON_PROFILE_SEGMENTS
+            and not slug.isdigit()
+        )
+        clean_display = (
+            display_name.strip()
+            if isinstance(display_name, str)
+            and display_name.strip()
+            and display_name.strip().lower() != "facebook"
+            else None
+        )
+        if valid_slug:
+            return slug, slug
+        if clean_display:
+            return clean_display, (slug or None)
+        return (slug or "facebook"), (slug or None)
+
     def _warm_facebook_session(
         self,
         profile_base: str,
@@ -971,11 +1029,16 @@ class FacebookProvider(GalleryDlProvider):
         )
         had_c_user = bool(initial_c_user)
         warm_html = ""
+        photos_by_url = f"{profile_base}/photos_by"
         try:
-            resp = extractor.request(f"{profile_base}/photos_by", fatal=False)
-            warm_html = getattr(resp, "text", "") or ""
+            resp = extractor.request(photos_by_url, fatal=False)
+            if getattr(resp, "status_code", 200) < 400:
+                warm_html = getattr(resp, "text", "") or ""
         except Exception:
             pass
+        if warm_html:
+            setattr(extractor, "_xaku_warm_photos_url", photos_by_url)
+            setattr(extractor, "_xaku_warm_photos_html", warm_html)
         current_c_user = next(
             (
                 str(getattr(c, "value", "") or "")
@@ -1006,19 +1069,56 @@ class FacebookProvider(GalleryDlProvider):
         )
         is_locked = any(marker in warm_lower for marker in locked_markers)
         has_photo_edges = '"pageItems":{"edges":[{' in clean_warm
+        is_friend = (
+            '"is_viewer_friend":true' in clean_warm
+            or '"friendship_status":"ARE_FRIENDS"' in clean_warm
+            or '"friendship_status":"SELF"' in clean_warm
+        )
+        is_non_friend = (
+            not is_friend
+            and (
+                '"is_viewer_friend":false' in clean_warm
+                or '"friendship_status":"CAN_REQUEST"' in clean_warm
+                or '"friendship_status":"OUTGOING_REQUEST"' in clean_warm
+            )
+        )
         if not is_logged_out and not is_locked and not has_photo_edges and cookie_file_override:
             # A locked or friends-only account often returns an empty /photos_by stub;
             # probe the profile root to distinguish a locked profile from an empty one.
             try:
                 root_resp = extractor.request(profile_base, fatal=False)
-                root_lower = (getattr(root_resp, "text", "") or "").replace("\\/", "/").lower()
+                root_text = (
+                    getattr(root_resp, "text", "") or ""
+                    if getattr(root_resp, "status_code", 200) < 400
+                    else ""
+                )
+                if root_text:
+                    setattr(extractor, "_xaku_warm_root_url", profile_base)
+                    setattr(extractor, "_xaku_warm_root_html", root_text)
+                root_clean = root_text.replace("\\/", "/")
+                root_lower = root_clean.lower()
                 if any(marker in root_lower for marker in locked_markers):
                     is_locked = True
+                if not is_friend and (
+                    '"is_viewer_friend":true' in root_clean
+                    or '"friendship_status":"ARE_FRIENDS"' in root_clean
+                    or '"friendship_status":"SELF"' in root_clean
+                ):
+                    is_friend = True
+                    is_non_friend = False
+                elif not is_friend and (
+                    '"is_viewer_friend":false' in root_clean
+                    or '"friendship_status":"CAN_REQUEST"' in root_clean
+                    or '"friendship_status":"OUTGOING_REQUEST"' in root_clean
+                ):
+                    is_non_friend = True
             except Exception:
                 pass
 
         setattr(extractor, "_xaku_profile_locked", bool(is_locked))
         setattr(extractor, "_xaku_has_photo_edges", bool(has_photo_edges))
+        setattr(extractor, "_xaku_is_friend", bool(is_friend))
+        setattr(extractor, "_xaku_non_friend", bool(is_non_friend))
         return extractor
 
     def _build_video_post_from_formats(
@@ -1267,6 +1367,261 @@ class FacebookProvider(GalleryDlProvider):
 
         return formats, duration
 
+    @staticmethod
+    def _clean_fb_video_title(candidate: str | None, video_id: str | None = None) -> str | None:
+        if isinstance(candidate, str):
+            stripped = candidate.strip()
+            if (
+                stripped
+                and stripped.lower() not in ("facebook", "facebook watch", "watch", "reels")
+                and not re.match(r"^AQ[A-Za-z0-9_-]{20,}$", stripped)
+            ):
+                return stripped
+        return f"Facebook Video {video_id}" if video_id else None
+
+    def _extract_target_video_ast(
+        self, html_text: str, video_id: str | None
+    ) -> dict[str, Any]:
+        """Extract stream formats and metadata scoped strictly to ``video_id``."""
+        result: dict[str, Any] = {
+            "formats": [],
+            "duration": None,
+            "thumbnail_url": None,
+            "title": None,
+            "published_ts": None,
+            "author": None,
+            "matched": False,
+        }
+        if not html_text or "<script" not in html_text:
+            return result
+
+        formats: list[MediaFormatInfo] = []
+        existing_urls: set[str] = set()
+        existing_ids: set[str] = set()
+        duration: float | None = None
+        thumbnail_url: str | None = None
+        title: str | None = None
+        published_ts: float | None = None
+        author: str | None = None
+        matched = False
+
+        def _append_prog(url_val: Any, fmt_id: str, height: int, note: str) -> None:
+            if not isinstance(url_val, str):
+                return
+            cleaned = url_val.strip()
+            if not cleaned.startswith("http") or cleaned in existing_urls:
+                return
+            uid = fmt_id if fmt_id not in existing_ids else f"{fmt_id}-{len(existing_ids)}"
+            existing_urls.add(cleaned)
+            existing_ids.add(uid)
+            formats.append(
+                MediaFormatInfo(
+                    format_id=uid,
+                    container="mp4",
+                    resolution=f"{height}p",
+                    video_codec="h264",
+                    audio_codec="aac",
+                    height=height,
+                    is_direct_stream=True,
+                    url=cleaned,
+                    requires_merge=False,
+                    format_note=note,
+                )
+            )
+
+        def _consume_delivery(node: dict[str, Any]) -> None:
+            nonlocal duration
+            for xml_cand in (
+                node.get("dash_manifest_xml_string"),
+                (node.get("videoDeliveryLegacyFields") or {}).get("dash_manifest_xml_string")
+                if isinstance(node.get("videoDeliveryLegacyFields"), dict)
+                else None,
+            ):
+                if isinstance(xml_cand, str) and "<MPD" in xml_cand:
+                    parsed_fmts, parsed_dur = parse_facebook_dash_mpd(xml_cand)
+                    for f in parsed_fmts:
+                        if f.url and f.url not in existing_urls:
+                            existing_urls.add(f.url)
+                            existing_ids.add(f.format_id)
+                            formats.append(f)
+                    if duration is None and parsed_dur is not None:
+                        duration = parsed_dur
+
+            vdr = node.get("videoDeliveryResponseFragment")
+            if isinstance(vdr, dict):
+                res = vdr.get("videoDeliveryResponseResult")
+                if isinstance(res, dict):
+                    for dm in res.get("dash_manifests") or ():
+                        if not isinstance(dm, dict):
+                            continue
+                        mxml = dm.get("manifest_xml")
+                        if isinstance(mxml, str) and "<MPD" in mxml:
+                            parsed_fmts, parsed_dur = parse_facebook_dash_mpd(mxml)
+                            for f in parsed_fmts:
+                                if f.url and f.url not in existing_urls:
+                                    existing_urls.add(f.url)
+                                    existing_ids.add(f.format_id)
+                                    formats.append(f)
+                            if duration is None and parsed_dur is not None:
+                                duration = parsed_dur
+
+                    prog_entries: list[tuple[int, str, str]] = []
+                    for entry in res.get("progressive_urls") or ():
+                        if not isinstance(entry, dict):
+                            continue
+                        purl = entry.get("progressive_url")
+                        if not isinstance(purl, str) or not purl.startswith("http"):
+                            continue
+                        raw_meta = entry.get("metadata")
+                        meta = raw_meta if isinstance(raw_meta, dict) else {}
+                        q = str(meta.get("quality") or "").upper()
+                        h = 720 if "HD" in q else 360
+                        prog_entries.append((h, q.lower() or ("hd" if h >= 720 else "sd"), purl))
+                    prog_entries.sort(key=lambda item: item[0], reverse=True)
+                    for h, qlabel, purl in prog_entries:
+                        _append_prog(purl, f"progressive-{qlabel}", h, f"progressive {qlabel}")
+
+            for key, label, h in (
+                ("browser_native_hd_url", "hd", 720),
+                ("playable_url_quality_hd", "hd", 720),
+                ("browser_native_sd_url", "sd", 360),
+                ("playable_url", "sd", 360),
+            ):
+                _append_prog(node.get(key), label, h, f"progressive {label}")
+
+        def _walk(obj: Any, ancestors: list[dict[str, Any]]) -> None:
+            nonlocal matched, duration, thumbnail_url, title, published_ts, author
+            if isinstance(obj, list):
+                for item in obj:
+                    _walk(item, ancestors)
+                return
+            if not isinstance(obj, dict):
+                return
+
+            node_id = str(obj.get("id") or obj.get("video_id") or "")
+            is_target = (
+                bool(video_id and node_id == video_id)
+                if video_id
+                else any(
+                    k in obj
+                    for k in (
+                        "videoDeliveryResponseFragment",
+                        "dash_manifest_xml_string",
+                        "browser_native_hd_url",
+                        "playable_url",
+                    )
+                )
+            )
+            if is_target:
+                matched = True
+                _consume_delivery(obj)
+                if duration is None:
+                    raw_dur = obj.get("length_in_second")
+                    if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                        duration = float(raw_dur)
+                    else:
+                        dur_ms = obj.get("playable_duration_in_ms")
+                        if isinstance(dur_ms, (int, float)) and dur_ms > 0:
+                            duration = float(dur_ms) / 1000.0
+                if not thumbnail_url:
+                    pref = obj.get("preferred_thumbnail")
+                    pref_uri = (
+                        (pref.get("image") or {}).get("uri")
+                        if isinstance(pref, dict) and isinstance(pref.get("image"), dict)
+                        else None
+                    )
+                    thumb_img = obj.get("thumbnailImage")
+                    thumb_uri = thumb_img.get("uri") if isinstance(thumb_img, dict) else None
+                    for cand_thumb in (
+                        pref_uri,
+                        obj.get("first_frame_thumbnail"),
+                        thumb_uri,
+                    ):
+                        if isinstance(cand_thumb, str) and cand_thumb.startswith("http"):
+                            thumbnail_url = cand_thumb
+                            break
+
+                scope_dicts = [obj, *reversed(ancestors)]
+                if published_ts is None:
+                    for sd in scope_dicts:
+                        for ts_key in ("publish_time", "created_time", "creation_time"):
+                            tv = sd.get(ts_key)
+                            if isinstance(tv, (int, float)) and tv > 0:
+                                published_ts = float(tv)
+                                break
+                        cs = sd.get("creation_story")
+                        if published_ts is None and isinstance(cs, dict):
+                            tv = cs.get("creation_time") or cs.get("publish_time")
+                            if isinstance(tv, (int, float)) and tv > 0:
+                                published_ts = float(tv)
+                        if published_ts is not None:
+                            break
+                if not title:
+                    for sd in scope_dicts:
+                        msg = sd.get("message")
+                        if isinstance(msg, dict) and isinstance(msg.get("text"), str):
+                            cleaned_t = self._clean_fb_video_title(msg["text"], None)
+                            if cleaned_t:
+                                title = cleaned_t
+                                break
+                        cs = sd.get("creation_story")
+                        if isinstance(cs, dict) and isinstance(cs.get("message"), dict):
+                            cleaned_t = self._clean_fb_video_title(
+                                cs["message"].get("text"), None
+                            )
+                            if cleaned_t:
+                                title = cleaned_t
+                                break
+                        for tkey in ("name", "title"):
+                            if isinstance(sd.get(tkey), str):
+                                cleaned_t = self._clean_fb_video_title(sd[tkey], None)
+                                if cleaned_t:
+                                    title = cleaned_t
+                                    break
+                        if title:
+                            break
+                if not author:
+                    for sd in scope_dicts:
+                        for okey in ("owner", "video_owner"):
+                            owner_obj = sd.get(okey)
+                            if isinstance(owner_obj, dict) and isinstance(
+                                owner_obj.get("name"), str
+                            ):
+                                cand_a = owner_obj["name"].strip()
+                                if cand_a and cand_a.lower() != "facebook":
+                                    author = cand_a
+                                    break
+                        if author:
+                            break
+
+            next_ancestors = [*ancestors, obj]
+            for val in obj.values():
+                if isinstance(val, (dict, list)):
+                    _walk(val, next_ancestors)
+
+        for script_body in re.findall(
+            r'<script[^>]+type="application/json"[^>]*>(.*?)</script>',
+            html_text,
+            re.DOTALL,
+        ):
+            if video_id and f'"{video_id}"' not in script_body:
+                continue
+            try:
+                parsed = json.loads(script_body)
+            except Exception:
+                continue
+            _walk(parsed, [])
+
+        formats.sort(key=lambda f: f.height or 0, reverse=True)
+        result["formats"] = formats
+        result["duration"] = duration
+        result["thumbnail_url"] = thumbnail_url
+        result["title"] = title
+        result["published_ts"] = published_ts
+        result["author"] = author
+        result["matched"] = matched
+        return result
+
     def _extract_single_facebook_video(
         self,
         video_url: str,
@@ -1275,6 +1630,7 @@ class FacebookProvider(GalleryDlProvider):
         fallback_author: str = "facebook",
         warn: WarningCallback | None = None,
         attempted_urls: set[str] | None = None,
+        allow_ytdlp_fallback: bool = True,
     ) -> list[Post]:
         """Extract all streams/resolutions for one Facebook reel/video URL."""
         if attempted_urls is not None:
@@ -1307,19 +1663,40 @@ class FacebookProvider(GalleryDlProvider):
                 if m_vid:
                     video_id = m_vid.group(1)
 
-            # Prefer structured dash_manifest_xml_string when present
-            for m_mpd in re.finditer(r'"dash_manifest_xml_string":"(<\?xml[^"]+)"', html_text):
-                try:
-                    xml_str = json.loads(f'"{m_mpd.group(1)}"')
-                except Exception:
-                    continue
-                parsed_fmts, parsed_dur = parse_facebook_dash_mpd(xml_str)
-                if parsed_fmts:
-                    formats = parsed_fmts
-                    duration = parsed_dur
-                    break
+            ast_data = self._extract_target_video_ast(html_text, video_id)
+            if ast_data["formats"]:
+                formats = ast_data["formats"]
+                duration = ast_data["duration"]
+                thumbnail_url = ast_data["thumbnail_url"]
+                title = ast_data["title"]
+                published_ts = ast_data["published_ts"]
+                if ast_data["author"]:
+                    author = ast_data["author"]
+            else:
+                if ast_data["thumbnail_url"]:
+                    thumbnail_url = ast_data["thumbnail_url"]
+                if ast_data["title"]:
+                    title = ast_data["title"]
+                if ast_data["published_ts"] is not None:
+                    published_ts = ast_data["published_ts"]
+                if ast_data["author"]:
+                    author = ast_data["author"]
 
-            # Fallback: raw <MPD>...</MPD> embedded anywhere in JS/HTML payload
+            # Regex fallback only when JSON AST yielded no formats (synthetic or legacy HTML)
+            if not formats:
+                for m_mpd in re.finditer(
+                    r'"dash_manifest_xml_string":"(<\?xml[^"]+)"', html_text
+                ):
+                    try:
+                        xml_str = json.loads(f'"{m_mpd.group(1)}"')
+                    except Exception:
+                        continue
+                    parsed_fmts, parsed_dur = parse_facebook_dash_mpd(xml_str)
+                    if parsed_fmts:
+                        formats = parsed_fmts
+                        duration = parsed_dur
+                        break
+
             if not formats:
                 for m_raw_mpd in re.finditer(r"(<MPD[\s\S]{50,25000}?</MPD>)", html_text):
                     raw_block = m_raw_mpd.group(1)
@@ -1355,60 +1732,79 @@ class FacebookProvider(GalleryDlProvider):
                     except Exception:
                         pass
 
-            # Add progressive browser_native_hd_url / sd_url fallbacks
-            existing_urls = {f.url for f in formats}
-            existing_ids = {f.format_id for f in formats}
-            for key, label, h in (
-                ("browser_native_hd_url", "hd", 720),
-                ("playable_url_quality_hd", "hd", 720),
-                ("browser_native_sd_url", "sd", 360),
-                ("playable_url", "sd", 360),
-            ):
-                m_prog = re.search(rf'"{key}":"([^"]+)"', html_text)
-                if m_prog:
-                    p_url = _decode_js_escaped_url(m_prog.group(1))
-                    if p_url.startswith("http") and p_url not in existing_urls:
-                        fmt_id = label if label not in existing_ids else f"progressive-{label}"
-                        existing_urls.add(p_url)
-                        existing_ids.add(fmt_id)
-                        formats.append(
-                            MediaFormatInfo(
-                                format_id=fmt_id,
-                                container="mp4",
-                                resolution=f"{h}p",
-                                video_codec="h264",
-                                audio_codec="aac",
-                                height=h,
-                                is_direct_stream=True,
-                                url=p_url,
-                                requires_merge=False,
-                                format_note=f"progressive {label}",
+            # Only scan unscoped progressive/metadata regexes when AST did not handle this video
+            if not ast_data["matched"]:
+                existing_urls = {f.url for f in formats}
+                existing_ids = {f.format_id for f in formats}
+                for key, label, h in (
+                    ("browser_native_hd_url", "hd", 720),
+                    ("playable_url_quality_hd", "hd", 720),
+                    ("browser_native_sd_url", "sd", 360),
+                    ("playable_url", "sd", 360),
+                ):
+                    m_prog = re.search(rf'"{key}":"([^"]+)"', html_text)
+                    if m_prog:
+                        p_url = _decode_js_escaped_url(m_prog.group(1))
+                        if p_url.startswith("http") and p_url not in existing_urls:
+                            fmt_id = (
+                                label if label not in existing_ids else f"progressive-{label}"
                             )
-                        )
+                            existing_urls.add(p_url)
+                            existing_ids.add(fmt_id)
+                            formats.append(
+                                MediaFormatInfo(
+                                    format_id=fmt_id,
+                                    container="mp4",
+                                    resolution=f"{h}p",
+                                    video_codec="h264",
+                                    audio_codec="aac",
+                                    height=h,
+                                    is_direct_stream=True,
+                                    url=p_url,
+                                    requires_merge=False,
+                                    format_note=f"progressive {label}",
+                                )
+                            )
 
-            m_ts = re.search(r'"publish_time":(\d+)|"created_time":(\d+)', clean)
-            if m_ts:
-                published_ts = float(m_ts.group(1) or m_ts.group(2))
+            if published_ts is None:
+                m_ts = re.search(r'"publish_time":(\d+)|"created_time":(\d+)', clean)
+                if m_ts:
+                    published_ts = float(m_ts.group(1) or m_ts.group(2))
 
-            m_thumb = re.search(
-                r'"(?:first_frame_thumbnail|thumbnailImage)":(?:\{"uri":)?\s*"(https://[^"]+)"',
-                clean,
-            ) or re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html_text)
-            if m_thumb:
-                thumbnail_url = html_lib.unescape(m_thumb.group(1))
+            if not thumbnail_url:
+                m_og_img = re.search(
+                    r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html_text
+                )
+                if m_og_img:
+                    thumbnail_url = html_lib.unescape(m_og_img.group(1))
+                elif not ast_data["matched"]:
+                    m_thumb = re.search(
+                        r'"(?:first_frame_thumbnail|thumbnailImage)":(?:\{"uri":)?\s*"(https://[^"]+)"',
+                        clean,
+                    )
+                    if m_thumb:
+                        thumbnail_url = html_lib.unescape(m_thumb.group(1))
 
-            m_title = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', html_text)
-            if m_title:
-                title = html_lib.unescape(m_title.group(1)).strip() or None
+            if not title:
+                m_title = re.search(
+                    r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', html_text
+                )
+                if m_title:
+                    title = self._clean_fb_video_title(
+                        html_lib.unescape(m_title.group(1)), None
+                    )
+                if not title and video_id:
+                    title = f"Facebook Video {video_id}"
 
-            m_owner = re.search(
-                r'"video_owner":\{"__typename":"(?:User|Page)","name":"([^"]+)"', clean
-            )
-            if m_owner:
-                try:
-                    author = json.loads(f'"{m_owner.group(1)}"')
-                except Exception:
-                    author = m_owner.group(1)
+            if author == fallback_author and not ast_data["matched"]:
+                m_owner = re.search(
+                    r'"video_owner":\{"__typename":"(?:User|Page)","name":"([^"]+)"', clean
+                )
+                if m_owner:
+                    try:
+                        author = json.loads(f'"{m_owner.group(1)}"')
+                    except Exception:
+                        author = m_owner.group(1)
 
         if video_id and formats:
             post = self._build_video_post_from_formats(
@@ -1428,33 +1824,40 @@ class FacebookProvider(GalleryDlProvider):
                 return [post]
 
         # Fallback to yt-dlp for watch/?v=, share links, or unusual embed pages
-        try:
-            from ..ytdlp import YtDlpProvider
+        if allow_ytdlp_fallback:
+            try:
+                from ..ytdlp import YtDlpProvider
 
-            yt_posts = list(
-                YtDlpProvider().iter_posts(
-                    video_url,
-                    ScanOptions(include_videos=True, include_images=False, max_posts=5),
-                    threading.Event(),
+                yt_prov = YtDlpProvider()
+                cur_cookie = self._current_cookie_override()
+                if cur_cookie:
+                    yt_prov._candidate_cookie_paths = lambda _u, c=cur_cookie: [c]  # type: ignore[method-assign]
+                yt_posts = list(
+                    yt_prov.iter_posts(
+                        video_url,
+                        ScanOptions(include_videos=True, include_images=False, max_posts=5),
+                        threading.Event(),
+                    )
                 )
-            )
-            if yt_posts:
-                for p_obj in yt_posts:
-                    p_obj.provider = self.name
-                    for it in p_obj.media_items:
-                        it.provider = self.name
-                        it.metadata_extra["extractor"] = FACEBOOK_CATEGORY
-                return yt_posts
-        except Exception as exc:
-            if warn:
-                logger.debug("yt-dlp Facebook fallback skipped for %s: %s", video_url, exc)
+                if yt_posts:
+                    for p_obj in yt_posts:
+                        p_obj.provider = self.name
+                        for it in p_obj.media_items:
+                            it.provider = self.name
+                            it.metadata_extra["extractor"] = FACEBOOK_CATEGORY
+                            if thumbnail_url and not it.thumbnail_url:
+                                it.thumbnail_url = thumbnail_url
+                    return yt_posts
+            except Exception as exc:
+                if warn:
+                    logger.debug("yt-dlp Facebook fallback skipped for %s: %s", video_url, exc)
 
-        # Last-resort gallery-dl single-video extractor
+        # Last-resort gallery-dl single-video extractor (strictly scoped to video_id)
         try:
             state = _DiscoveryState(
                 options=ScanOptions(include_videos=True, include_images=False, max_posts=5)
             )
-            return list(
+            discovered = list(
                 super()._discover(
                     video_url,
                     threading.Event(),
@@ -1464,6 +1867,27 @@ class FacebookProvider(GalleryDlProvider):
                     depth=1,
                 )
             )
+            filtered: list[Post] = []
+            for post in discovered:
+                kept_items = []
+                for it in post.media_items:
+                    mid = str(it.provider_media_id or "")
+                    if video_id and mid.isdigit() and mid != video_id:
+                        continue
+                    cleaned_t = self._clean_fb_video_title(it.title, video_id)
+                    if cleaned_t:
+                        it.title = cleaned_t
+                    if thumbnail_url and not it.thumbnail_url:
+                        it.thumbnail_url = thumbnail_url
+                    kept_items.append(it)
+                if not kept_items:
+                    continue
+                post.media_items = kept_items
+                cleaned_pt = self._clean_fb_video_title(post.title, video_id)
+                if cleaned_pt:
+                    post.title = cleaned_pt
+                filtered.append(post)
+            return filtered
         except Exception:
             return []
 
@@ -1643,6 +2067,7 @@ class FacebookProvider(GalleryDlProvider):
             cursor = next_cursor
             if resume_state is not None:
                 resume_state["cursor"] = cursor
+            self._polite_pause(extractor, cancel_event)
 
     def _fetch_top_app_section_connection(
         self,
@@ -1877,6 +2302,7 @@ class FacebookProvider(GalleryDlProvider):
                 fallback_author=author_fallback,
                 warn=local_warns.append,
                 attempted_urls=tried,
+                allow_ytdlp_fallback=False,
             )
             reel_url = f"https://www.facebook.com/reel/{vid}"
             if not posts and reel_url.rstrip("/") not in tried:
@@ -1886,104 +2312,41 @@ class FacebookProvider(GalleryDlProvider):
                     fallback_author=author_fallback,
                     warn=local_warns.append,
                     attempted_urls=tried,
+                    allow_ytdlp_fallback=True,
+                )
+            elif not posts:
+                posts = self._extract_single_facebook_video(
+                    f"https://www.facebook.com/watch/?v={vid}",
+                    ex,
+                    fallback_author=author_fallback,
+                    warn=local_warns.append,
+                    attempted_urls=tried,
+                    allow_ytdlp_fallback=True,
                 )
             return posts, local_warns
 
-        use_parallel = (
-            len(pending) >= 2
-            and getattr(extractor, "session", None) is not None
-            and getattr(extractor, "cookies", None) is not None
-        )
-        if not use_parallel:
-            for idx, vid in enumerate(pending, 1):
-                if cancel_event.is_set() or state.limit_reached():
-                    return
-                posts, local_warns = _fetch_one(vid, extractor)
-                if state.progress_tracker is not None and (posts or idx == len(pending)):
-                    state.progress_tracker.advance(
-                        "videos",
-                        idx / max(1, len(pending)),
-                        activate=bool(posts or state.posts_emitted),
-                    )
-                for w_msg in local_warns:
-                    warn(w_msg)
-                for post in posts:
-                    state.posts_emitted += 1
-                    state.media_count += len(post.media_items)
-                    if state.progress_tracker is not None:
-                        state.progress_tracker.note_emitted(state.posts_emitted, state.media_count)
-                    yield post
-            return
-
-        import requests as _requests
-
-        thread_local = threading.local()
-        base_cookies = getattr(extractor, "cookies", None)
-        base_headers = dict(getattr(getattr(extractor, "session", None), "headers", {}) or {})
-
-        class _VideoWorkerExtractor:
-            def __init__(self) -> None:
-                self.cookies = base_cookies
-
-            def _session(self) -> _requests.Session:
-                sess = getattr(thread_local, "session", None)
-                if sess is None:
-                    sess = _requests.Session()
-                    if base_headers:
-                        sess.headers.update(base_headers)
-                    if base_cookies is not None:
-                        sess.cookies.update(base_cookies)
-                    thread_local.session = sess
-                return sess
-
-            def request(
-                self,
-                url: str,
-                *,
-                method: str = "GET",
-                headers: dict[str, str] | None = None,
-                data: dict[str, Any] | None = None,
-                fatal: bool = False,
-            ) -> Any:
-                _ = fatal
-                return self._session().request(
-                    method, url, headers=headers, data=data, timeout=15.0
+        for idx, vid in enumerate(pending, 1):
+            if cancel_event.is_set() or state.limit_reached():
+                return
+            posts, local_warns = _fetch_one(vid, extractor)
+            if state.progress_tracker is not None and (posts or idx == len(pending)):
+                state.progress_tracker.advance(
+                    "videos",
+                    idx / max(1, len(pending)),
+                    activate=bool(posts or state.posts_emitted),
                 )
-
-        worker_ex = _VideoWorkerExtractor()
-        batch_size = 4
-        with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
-            for start in range(0, len(pending), batch_size):
+            for w_msg in local_warns:
+                warn(w_msg)
+            for post in posts:
                 if cancel_event.is_set() or state.limit_reached():
                     return
-                batch = pending[start : start + batch_size]
-                futures = [pool.submit(_fetch_one, vid, worker_ex) for vid in batch]
-                for offset, fut in enumerate(futures, 1):
-                    if cancel_event.is_set() or state.limit_reached():
-                        return
-                    try:
-                        posts, local_warns = fut.result()
-                    except Exception:
-                        continue
-                    done_count = start + offset
-                    if state.progress_tracker is not None and (posts or done_count == len(pending)):
-                        state.progress_tracker.advance(
-                            "videos",
-                            done_count / max(1, len(pending)),
-                            activate=bool(posts or state.posts_emitted),
-                        )
-                    for w_msg in local_warns:
-                        warn(w_msg)
-                    for post in posts:
-                        if cancel_event.is_set() or state.limit_reached():
-                            return
-                        state.posts_emitted += 1
-                        state.media_count += len(post.media_items)
-                        if state.progress_tracker is not None:
-                            state.progress_tracker.note_emitted(
-                                state.posts_emitted, state.media_count
-                            )
-                        yield post
+                state.posts_emitted += 1
+                state.media_count += len(post.media_items)
+                if state.progress_tracker is not None:
+                    state.progress_tracker.note_emitted(state.posts_emitted, state.media_count)
+                yield post
+            if idx < len(pending):
+                self._polite_pause(extractor, cancel_event)
 
     def _iter_paginated_videos(
         self,
@@ -2433,14 +2796,24 @@ class FacebookProvider(GalleryDlProvider):
         seen_video_ids: set[str],
     ) -> Iterator[Post]:
         """Discover Facebook profile Featured Highlights and active Story buckets."""
-        try:
-            resp = extractor.request(profile_base, fatal=False)
-        except Exception:
-            return
-        if getattr(resp, "status_code", 200) >= 400:
-            return
-
-        html_text = getattr(resp, "text", "") or ""
+        cached_root = getattr(extractor, "_xaku_warm_root_html", None)
+        if (
+            isinstance(cached_root, str)
+            and cached_root
+            and getattr(extractor, "_xaku_warm_root_url", None) == profile_base
+        ):
+            html_text = cached_root
+        else:
+            try:
+                resp = extractor.request(profile_base, fatal=False)
+            except Exception:
+                return
+            if getattr(resp, "status_code", 200) >= 400:
+                return
+            html_text = getattr(resp, "text", "") or ""
+            if html_text:
+                setattr(extractor, "_xaku_warm_root_url", profile_base)
+                setattr(extractor, "_xaku_warm_root_html", html_text)
         clean = html_text.replace("\\/", "/")
         dtsg, lsd, _ = _extract_tokens_and_preload_vars(clean)
 
@@ -2691,146 +3064,28 @@ class FacebookProvider(GalleryDlProvider):
             return
 
         seen_story_photo_ids: set[str] = set()
-        use_parallel = (
-            len(bucket_ids) >= 2
-            and getattr(extractor, "session", None) is not None
-            and getattr(extractor, "cookies", None) is not None
-        )
-        if not use_parallel:
-            for idx, bucket_id in enumerate(bucket_ids, 1):
-                if cancel_event.is_set() or state.limit_reached():
-                    return
-                if on_page is not None:
-                    on_page(idx, len(bucket_ids))
-                    state.page_reported = True
-                if state.progress_tracker is not None:
-                    state.progress_tracker.advance("highlights", idx / len(bucket_ids))
-                yield from self._iter_story_bucket_posts(
-                    bucket_id,
-                    extractor,
-                    source_url=profile_base,
-                    fallback_author=author_fallback,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    state=state,
-                    seen_video_ids=seen_video_ids,
-                    seen_story_photo_ids=seen_story_photo_ids,
-                )
-            return
-
-        import requests as _requests
-
-        thread_local = threading.local()
-        base_cookies = getattr(extractor, "cookies", None)
-        base_headers = dict(getattr(getattr(extractor, "session", None), "headers", {}) or {})
-
-        class _WorkerExtractor:
-            def __init__(self) -> None:
-                self.cookies = base_cookies
-
-            def _session(self) -> _requests.Session:
-                sess = getattr(thread_local, "session", None)
-                if sess is None:
-                    sess = _requests.Session()
-                    if base_headers:
-                        sess.headers.update(base_headers)
-                    if base_cookies is not None:
-                        sess.cookies.update(base_cookies)
-                    thread_local.session = sess
-                return sess
-
-            def request(
-                self,
-                url: str,
-                *,
-                method: str = "GET",
-                headers: dict[str, str] | None = None,
-                data: dict[str, Any] | None = None,
-                fatal: bool = False,
-            ) -> Any:
-                _ = fatal
-                return self._session().request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=data,
-                    timeout=15.0,
-                )
-
-        worker_extractor = _WorkerExtractor()
-
-        def _fetch_bucket(bid: str) -> tuple[list[Post], list[str]]:
-            local_warns: list[str] = []
-            local_state = _DiscoveryState(options=options)
-            local_vids: set[str] = set()
-            local_pids: set[str] = set()
-            if cancel_event.is_set():
-                return [], local_warns
-            collected = list(
-                self._iter_story_bucket_posts(
-                    bid,
-                    worker_extractor,
-                    source_url=profile_base,
-                    fallback_author=author_fallback,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=local_warns.append,
-                    state=local_state,
-                    seen_video_ids=local_vids,
-                    seen_story_photo_ids=local_pids,
-                )
+        for idx, bucket_id in enumerate(bucket_ids, 1):
+            if cancel_event.is_set() or state.limit_reached():
+                return
+            if on_page is not None:
+                on_page(idx, len(bucket_ids))
+                state.page_reported = True
+            if state.progress_tracker is not None:
+                state.progress_tracker.advance("highlights", idx / len(bucket_ids))
+            yield from self._iter_story_bucket_posts(
+                bucket_id,
+                extractor,
+                source_url=profile_base,
+                fallback_author=author_fallback,
+                options=options,
+                cancel_event=cancel_event,
+                warn=warn,
+                state=state,
+                seen_video_ids=seen_video_ids,
+                seen_story_photo_ids=seen_story_photo_ids,
             )
-            return collected, local_warns
-
-        batch_size = 4
-        with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
-            for batch_start in range(0, len(bucket_ids), batch_size):
-                if cancel_event.is_set() or state.limit_reached():
-                    return
-                batch = bucket_ids[batch_start : batch_start + batch_size]
-                futures = [pool.submit(_fetch_bucket, bid) for bid in batch]
-                for offset, fut in enumerate(futures, 1):
-                    idx = batch_start + offset
-                    if cancel_event.is_set() or state.limit_reached():
-                        return
-                    if on_page is not None:
-                        on_page(idx, len(bucket_ids))
-                        state.page_reported = True
-                    if state.progress_tracker is not None:
-                        state.progress_tracker.advance("highlights", idx / len(bucket_ids))
-                    try:
-                        bucket_posts, bucket_warns = fut.result()
-                    except Exception as exc:
-                        warn(f"Facebook highlight bucket fetch failed: {exc}")
-                        continue
-                    for w_msg in bucket_warns:
-                        warn(w_msg)
-                    for post in bucket_posts:
-                        if cancel_event.is_set() or state.limit_reached():
-                            return
-                        deduped_items = []
-                        for item in post.media_items:
-                            raw_id = str(item.provider_media_id or "")
-                            if item.media_type == MediaType.VIDEO:
-                                if raw_id and raw_id in seen_video_ids:
-                                    continue
-                                if raw_id:
-                                    seen_video_ids.add(raw_id)
-                            else:
-                                if raw_id and raw_id in seen_story_photo_ids:
-                                    continue
-                                if raw_id:
-                                    seen_story_photo_ids.add(raw_id)
-                            deduped_items.append(item)
-                        if not deduped_items:
-                            continue
-                        if len(deduped_items) != len(post.media_items):
-                            post.media_items = deduped_items
-                            post.post_type = Post.infer_type(deduped_items)
-                        state.posts_emitted += 1
-                        state.media_count += len(post.media_items)
-                        yield post
+            if idx < len(bucket_ids):
+                self._polite_pause(extractor, cancel_event)
 
     def _dedupe_photo_post(
         self,
@@ -3131,9 +3386,19 @@ class FacebookProvider(GalleryDlProvider):
                         warn(msg)
 
                 try:
-                    resp = extractor.request(photos_url, fatal=False)
-                    if getattr(resp, "status_code", 200) < 400:
+                    cached_photos = getattr(extractor, "_xaku_warm_photos_html", None)
+                    if (
+                        isinstance(cached_photos, str)
+                        and cached_photos
+                        and getattr(extractor, "_xaku_warm_photos_url", None) == photos_url
+                    ):
+                        html_text = cached_photos
+                        resp_ok = True
+                    else:
+                        resp = extractor.request(photos_url, fatal=False)
+                        resp_ok = getattr(resp, "status_code", 200) < 400
                         html_text = getattr(resp, "text", "") or ""
+                    if resp_ok:
                         clean = html_text.replace("\\/", "/")
                         dtsg, lsd, preload_vars = _extract_tokens_and_preload_vars(clean)
                         conn, col_id = _extract_connection_info(clean, "pageItems")
@@ -3416,14 +3681,21 @@ class FacebookProvider(GalleryDlProvider):
         seen_photo_keys: set[str],
     ) -> Iterator[Post]:
         """Discover own timeline photos, albums, videos, and reels missed by tabs."""
-        try:
-            resp = extractor.request(profile_base, fatal=False)
-        except Exception:
-            return
-        if getattr(resp, "status_code", 200) >= 400:
-            return
-
-        html_text = getattr(resp, "text", "") or ""
+        cached_root = getattr(extractor, "_xaku_warm_root_html", None)
+        if (
+            isinstance(cached_root, str)
+            and cached_root
+            and getattr(extractor, "_xaku_warm_root_url", None) == profile_base
+        ):
+            html_text = cached_root
+        else:
+            try:
+                resp = extractor.request(profile_base, fatal=False)
+            except Exception:
+                return
+            if getattr(resp, "status_code", 200) >= 400:
+                return
+            html_text = getattr(resp, "text", "") or ""
         clean = html_text.replace("\\/", "/")
         dtsg, lsd, _ = _extract_tokens_and_preload_vars(clean)
         if not lsd:
@@ -3713,6 +3985,7 @@ class FacebookProvider(GalleryDlProvider):
                 variables=next_vars,
                 referer=profile_base,
             )
+            self._polite_pause(extractor, cancel_event)
             current_chunks = _parse_ndjson_chunks(next_raw) if next_raw else []
 
     def hydrate_media_timestamp(self, media_item: MediaItem) -> float | None:
@@ -3741,6 +4014,152 @@ class FacebookProvider(GalleryDlProvider):
             return None
         return None
 
+    def _iter_prioritized_facebook_cookies(
+        self,
+        safe_url: str,
+        warm_url: str,
+        cookie_paths: list[str | None],
+        *,
+        state: _DiscoveryState,
+        cancel_event: threading.Event,
+        warn: WarningCallback,
+        runner: Any,
+    ) -> Iterator[Post]:
+        """Run ``runner`` sequentially across cookies, deferring locked/non-friend profiles."""
+        last_attempt_warnings: CookieAttemptWarnings | None = None
+        last_exc: Exception | None = None
+        seen_account_states: set[tuple[str, int, int, int, int]] = set()
+        active_tried_paths: set[str | None] = set()
+        deferred_candidates: list[tuple[tuple[int, int, int, int], str | None, Any]] = []
+        fallback_unauth: list[tuple[str | None, Any]] = []
+        active_count = 0
+        expired_count = 0
+
+        def _execute_candidate(cpath: str | None, ex: Any) -> Iterator[Post]:
+            nonlocal last_attempt_warnings, last_exc
+            state.cookie_file_path = cpath
+            state.visited.clear()
+            attempt_warnings = CookieAttemptWarnings(warn)
+            emitted_before = state.posts_emitted
+            try:
+                with self._using_cookie_override(cpath):
+                    for post in runner(cpath, ex, attempt_warnings):
+                        attempt_warnings.activate_live()
+                        yield post
+                if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
+                else:
+                    last_attempt_warnings = attempt_warnings
+            except UnsupportedSourceError:
+                raise
+            except (
+                AuthenticationError,
+                AuthorizationError,
+                NotFoundError,
+                HttpError,
+                NoExtractorError,
+                ExtractionError,
+            ) as exc:
+                if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
+                    raise
+                last_exc = exc
+                last_attempt_warnings = attempt_warnings
+
+        for idx, cpath in enumerate(cookie_paths):
+            if cancel_event.is_set():
+                return
+            with self._using_cookie_override(cpath):
+                ex = (
+                    self._warm_facebook_session(warm_url, cookie_file_override=cpath)
+                    if (cpath and len(cookie_paths) > 1)
+                    else self._warm_facebook_session(warm_url)
+                )
+            is_unauth = bool(
+                getattr(ex, "_xaku_session_expired", False)
+                or getattr(ex, "_xaku_session_logged_out", False)
+            )
+            unauth_rank = 1 if is_unauth else 0
+            locked_rank = 1 if getattr(ex, "_xaku_profile_locked", False) else 0
+            photo_rank = 0 if getattr(ex, "_xaku_has_photo_edges", False) else 1
+            is_friend = bool(getattr(ex, "_xaku_is_friend", False))
+            is_non_friend = bool(getattr(ex, "_xaku_non_friend", False))
+            friend_rank = 0 if is_friend else (2 if is_non_friend else 1)
+            c_user_id = str(getattr(ex, "_xaku_c_user_id", "") or "")
+
+            if is_unauth:
+                expired_count += 1
+                if not fallback_unauth:
+                    fallback_unauth.append((cpath, ex))
+                continue
+
+            if c_user_id:
+                acct_sig = (c_user_id, unauth_rank, locked_rank, photo_rank, friend_rank)
+                if acct_sig in seen_account_states:
+                    continue
+                seen_account_states.add(acct_sig)
+
+            active_count += 1
+            if (
+                locked_rank == 1 or photo_rank == 1 or is_non_friend
+            ) and idx + 1 < len(cookie_paths):
+                deferred_candidates.append(
+                    ((locked_rank, friend_rank, photo_rank, idx), cpath, ex)
+                )
+                self._polite_pause(ex, cancel_event, 0.15, 0.30)
+                continue
+
+            active_tried_paths.add(cpath)
+            yield from _execute_candidate(cpath, ex)
+            if state.posts_emitted > 0:
+                return
+            if idx + 1 < len(cookie_paths):
+                logger.info(
+                    "Facebook cookie %d/%d yielded no media for %s; trying next profile.",
+                    idx + 1,
+                    len(cookie_paths),
+                    warm_url or safe_url,
+                )
+                self._polite_pause(ex, cancel_event, 0.20, 0.35)
+
+        deferred_candidates.sort(key=lambda item: item[0])
+        for idx, (_rank, cpath, ex) in enumerate(deferred_candidates):
+            if cancel_event.is_set():
+                return
+            if cpath in active_tried_paths:
+                continue
+            active_tried_paths.add(cpath)
+            yield from _execute_candidate(cpath, ex)
+            if state.posts_emitted > 0:
+                return
+            if idx + 1 < len(deferred_candidates):
+                self._polite_pause(ex, cancel_event, 0.20, 0.35)
+
+        if active_count == 0 and fallback_unauth and not cancel_event.is_set():
+            cpath, ex = fallback_unauth[0]
+            yield from _execute_candidate(cpath, ex)
+            if state.posts_emitted > 0:
+                return
+
+        if state.posts_emitted == 0:
+            if active_count == 0 and expired_count > 0:
+                warn(
+                    "Imported Facebook session cookies expired or were logged out by "
+                    "Facebook; re-import fresh cookies in Settings → Cookies & Sessions to "
+                    "restore full Reels, Videos, and Story Highlights."
+                )
+            elif active_count > 0 and expired_count > 0:
+                warn(
+                    f"Checked {active_count} active Facebook cookie profile(s) "
+                    f"({expired_count} other saved profile(s) expired or logged out), "
+                    "but Facebook returned no accessible media for this URL."
+                )
+            elif last_attempt_warnings is not None:
+                last_attempt_warnings.flush()
+            if last_exc is not None:
+                raise last_exc
+            raise self._no_media_error(safe_url)
+
     def iter_posts(
         self,
         url: str,
@@ -3756,6 +4175,27 @@ class FacebookProvider(GalleryDlProvider):
         state = _DiscoveryState(options=options)
         seen_video_ids: set[str] = set()
         cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
+
+        def _normalize_fb_post_author(post: Post, profile_base: str | None) -> Post:
+            if not profile_base:
+                return post
+            canonical, slug = self._canonical_profile_author(profile_base, post.author)
+            raw_author = (post.author or "").strip()
+            for item in post.media_items:
+                meta = getattr(item, "metadata_extra", None)
+                if isinstance(meta, dict):
+                    if slug and not meta.get("profile_slug"):
+                        meta["profile_slug"] = slug
+                    if (
+                        raw_author
+                        and raw_author.lower() != canonical.lower()
+                        and not meta.get("author_display_name")
+                    ):
+                        meta["author_display_name"] = raw_author
+                if hasattr(item, "author"):
+                    item.author = canonical
+            post.author = canonical
+            return post
 
         def _prep_reel_extractor(cpath: str | None):
             with self._using_cookie_override(cpath):
@@ -3847,64 +4287,9 @@ class FacebookProvider(GalleryDlProvider):
             tracker = StageProgressTracker(stages, on_total, options=options)
             state.progress_tracker = tracker
 
-            if len(cookie_paths) > 1:
-                warmed_candidates: list[tuple[tuple[int, int, int, int], str | None, Any]] = []
-                seen_account_states: set[tuple[str, int, int, int]] = set()
-                expired_count = 0
-                for idx, cpath in enumerate(cookie_paths):
-                    if cancel_event.is_set():
-                        return
-                    with self._using_cookie_override(cpath):
-                        ex = (
-                            self._warm_facebook_session(
-                                target.profile_base, cookie_file_override=cpath
-                            )
-                            if cpath
-                            else self._warm_facebook_session(target.profile_base)
-                        )
-                        is_unauth = bool(
-                            getattr(ex, "_xaku_session_expired", False)
-                            or getattr(ex, "_xaku_session_logged_out", False)
-                        )
-                        unauth_rank = 1 if is_unauth else 0
-                        if is_unauth:
-                            expired_count += 1
-                        locked_rank = 1 if getattr(ex, "_xaku_profile_locked", False) else 0
-                        photo_rank = 0 if getattr(ex, "_xaku_has_photo_edges", False) else 1
-                        c_user_id = str(getattr(ex, "_xaku_c_user_id", "") or "")
-                        if c_user_id:
-                            acct_sig = (c_user_id, unauth_rank, locked_rank, photo_rank)
-                            if acct_sig in seen_account_states:
-                                continue
-                            seen_account_states.add(acct_sig)
-                        warmed_candidates.append(
-                            ((unauth_rank, locked_rank, photo_rank, idx), cpath, ex)
-                        )
-                warmed_candidates.sort(key=lambda item: item[0])
-                valid_candidates = [c for c in warmed_candidates if c[0][0] == 0]
-                run_candidates = valid_candidates if valid_candidates else warmed_candidates[:1]
-            else:
-                only_path = cookie_paths[0]
-                with self._using_cookie_override(only_path):
-                    ex = self._warm_facebook_session(target.profile_base)
-                is_unauth = bool(
-                    getattr(ex, "_xaku_session_expired", False)
-                    or getattr(ex, "_xaku_session_logged_out", False)
-                )
-                expired_count = 1 if is_unauth else 0
-                warmed_candidates = [((1 if is_unauth else 0, 0, 0, 0), only_path, ex)]
-                valid_candidates = [] if is_unauth else list(warmed_candidates)
-                run_candidates = warmed_candidates
-
-            last_attempt_warnings = None
-            for idx, (_rank, cpath, extractor) in enumerate(run_candidates):
-                if cancel_event.is_set():
-                    return
-                state.cookie_file_path = cpath
-                state.visited.clear()
-                attempt_warnings = CookieAttemptWarnings(warn)
-                emitted_before = state.posts_emitted
-
+            def _run_candidate_with_extractor(
+                _cpath: str | None, extractor: Any, attempt_warnings: WarningCallback
+            ) -> Iterator[Post]:
                 def _iter_candidate_posts() -> Iterator[Post]:
                     if options.include_videos:
                         if target.scope in ("reels", "profile"):
@@ -4013,39 +4398,18 @@ class FacebookProvider(GalleryDlProvider):
                                 exc,
                             )
 
-                with self._using_cookie_override(cpath):
-                    for post in _iter_candidate_posts():
-                        attempt_warnings.activate_live()
-                        yield post
+                for post in _iter_candidate_posts():
+                    yield _normalize_fb_post_author(post, target.profile_base)
 
-                if state.posts_emitted > emitted_before:
-                    attempt_warnings.activate_live()
-                    return
-                last_attempt_warnings = attempt_warnings
-                if idx + 1 < len(run_candidates):
-                    logger.info(
-                        "Facebook cookie %d/%d yielded no media for %s; trying next profile.",
-                        idx + 1,
-                        len(run_candidates),
-                        target.profile_base,
-                    )
-
-            if state.posts_emitted == 0:
-                if not valid_candidates and expired_count > 0:
-                    warn(
-                        "Imported Facebook session cookies expired or were logged out by "
-                        "Facebook; re-import fresh cookies in Settings → Cookies & Sessions to "
-                        "restore full Reels, Videos, and Story Highlights."
-                    )
-                elif valid_candidates and expired_count > 0:
-                    warn(
-                        f"Checked {len(valid_candidates)} active Facebook cookie profile(s) "
-                        f"({expired_count} other saved profile(s) expired or logged out), "
-                        "but Facebook returned no accessible media for this URL."
-                    )
-                elif last_attempt_warnings is not None:
-                    last_attempt_warnings.flush()
-                raise self._no_media_error(safe_url)
+            yield from self._iter_prioritized_facebook_cookies(
+                safe_url,
+                target.profile_base,
+                cookie_paths,
+                state=state,
+                cancel_event=cancel_event,
+                warn=warn,
+                runner=_run_candidate_with_extractor,
+            )
             return
 
         if target.scope == "photos" and target.profile_base and options.include_images:
@@ -4053,15 +4417,10 @@ class FacebookProvider(GalleryDlProvider):
             tracker = StageProgressTracker([("photos", 100.0)], on_total, options=options)
             state.progress_tracker = tracker
 
-            def _run_photos(cpath: str | None, attempt_warn: WarningCallback) -> Iterator[Post]:
-                ex = (
-                    self._warm_facebook_session(
-                        target.profile_base or "", cookie_file_override=cpath
-                    )
-                    if cpath and len(cookie_paths) > 1
-                    else None
-                )
-                yield from tracker.track(
+            def _run_photos(
+                _cpath: str | None, ex: Any, attempt_warn: WarningCallback
+            ) -> Iterator[Post]:
+                for post in tracker.track(
                     "photos",
                     self._iter_profile_photos_and_albums(
                         target.profile_base or "",
@@ -4075,13 +4434,18 @@ class FacebookProvider(GalleryDlProvider):
                         extractor=ex,
                     ),
                     state,
-                )
+                ):
+                    yield _normalize_fb_post_author(post, target.profile_base)
 
-            yield from self._run_with_cookie_failover(
-                safe_url, state, cancel_event, _run_photos, on_warning=warn
+            yield from self._iter_prioritized_facebook_cookies(
+                safe_url,
+                target.profile_base,
+                cookie_paths,
+                state=state,
+                cancel_event=cancel_event,
+                warn=warn,
+                runner=_run_photos,
             )
-            if state.posts_emitted == 0:
-                raise self._no_media_error(safe_url)
             return
 
         # "gallery" (album/set/photo/post/group)

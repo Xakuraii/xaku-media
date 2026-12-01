@@ -919,6 +919,17 @@ class InstagramProvider(GalleryDlProvider):
                     extractor = _prep(f"{target.canonical_url}posts/")
                     # Warm user resolution cleanly before iterating tabs.
                     user_info = extractor.api.user(target.username)
+                    if isinstance(user_info, dict) and user_info.get("is_private"):
+                        friendship = user_info.get("friendship_status")
+                        not_following = (
+                            (isinstance(friendship, dict) and friendship.get("following") is False)
+                            or user_info.get("followed_by_viewer") is False
+                        )
+                        if not_following:
+                            raise AuthorizationError(
+                                f"Private Instagram @{target.username} "
+                                "is not followed by this session."
+                            )
                     ig_media_count = (
                         user_info.get("media_count")
                         if isinstance(user_info, dict)

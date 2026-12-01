@@ -121,6 +121,7 @@ def test_ytdlp_parallel_tab_enumeration_preserves_order() -> None:
             )
 
     with (
+        patch.object(YtDlpProvider, "_candidate_cookie_paths", return_value=[]),
         patch.object(YtDlpProvider, "_enumerate_tab", fake_enum),
         patch.object(YtDlpProvider, "_hydrate_entries", fake_hydrate),
     ):

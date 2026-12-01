@@ -2,6 +2,7 @@
 
 import json
 import threading
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -1517,3 +1518,326 @@ def test_facebook_multi_cookie_skips_dead_duplicates_and_scopes_override(tmp_pat
     assert [p.provider_post_id for p in ok_posts] == ["fb_post_acc2"]
     assert c_acc2 in discover_overrides
     assert warnings2 == []
+
+
+def test_lazy_cookie_failover_does_not_probe_unused_cookies(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    c_acc1 = str(tmp_path / "fb_acc1.txt")
+    c_acc2 = str(tmp_path / "fb_acc2.txt")
+    Path(c_acc1).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_acc2).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = FacebookProvider()
+    warmed: list[str | None] = []
+    profile_base = "https://www.facebook.com/samplecreator"
+
+    ex1 = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_c_user_id="1001",
+    )
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None):
+        _ = pb
+        warmed.append(cookie_file_override or provider._current_cookie_override())
+        return ex1
+
+    def fake_discover(self_obj, tab_url, cancel_ev, w_cb, on_page_cb, state_obj, depth=0):
+        _ = (self_obj, cancel_ev, w_cb, on_page_cb, depth)
+        state_obj.posts_emitted += 1
+        return iter(
+            [
+                make_post(
+                    provider="gallerydl",
+                    source_url=tab_url,
+                    post_url=f"{profile_base}/photos/1",
+                    post_key="fb_post_1",
+                    provider_post_id="fb_post_1",
+                    author="Sample Creator",
+                    title="Photo 1",
+                    media_items=[
+                        make_media_item(
+                            provider="gallerydl",
+                            source_url=tab_url,
+                            media_url="https://scontent.example.com/1.jpg",
+                            media_type=MediaType.IMAGE,
+                            post_id="fb_post_1",
+                            provider_media_id="m1",
+                            author="Sample Creator",
+                        )
+                    ],
+                )
+            ]
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_acc1, c_acc2]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_photo_collections", return_value=iter(())),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+        patch.object(GalleryDlProvider, "_discover", new=fake_discover),
+    ):
+        posts = list(
+            provider.iter_posts(
+                profile_base,
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert warmed == [c_acc1]
+    assert len(posts) == 1
+    assert posts[0].author == "samplecreator"
+    assert posts[0].media_items[0].author == "samplecreator"
+    assert posts[0].media_items[0].metadata_extra["profile_slug"] == "samplecreator"
+    assert posts[0].media_items[0].metadata_extra["author_display_name"] == "Sample Creator"
+
+
+def test_partial_cookie_without_photo_edges_defers_to_friend_cookie(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    c_partial = str(tmp_path / "fb_partial.txt")
+    c_friend = str(tmp_path / "fb_friend.txt")
+    Path(c_partial).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_friend).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/semiprivate"
+    ex_partial = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=False,
+        _xaku_c_user_id="1001",
+    )
+    ex_friend = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_c_user_id="2002",
+    )
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None):
+        _ = pb
+        return ex_friend if cookie_file_override == c_friend else ex_partial
+
+    ran_cookies: list[str | None] = []
+
+    def fake_discover(self_obj, tab_url, cancel_ev, w_cb, on_page_cb, state_obj, depth=0):
+        _ = (self_obj, cancel_ev, w_cb, on_page_cb, depth)
+        cur = provider._current_cookie_override()
+        ran_cookies.append(cur)
+        state_obj.posts_emitted += 1
+        pid = "friend_full" if cur == c_friend else "partial_only"
+        return iter(
+            [
+                make_post(
+                    provider="gallerydl",
+                    source_url=tab_url,
+                    post_url=f"{profile_base}/photos/{pid}",
+                    post_key=pid,
+                    provider_post_id=pid,
+                    author="Semi Private",
+                    title=pid,
+                    media_items=[
+                        make_media_item(
+                            provider="gallerydl",
+                            source_url=tab_url,
+                            media_url=f"https://scontent.example.com/{pid}.jpg",
+                            media_type=MediaType.IMAGE,
+                            post_id=pid,
+                            provider_media_id=pid,
+                        )
+                    ],
+                )
+            ]
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_partial, c_friend]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_photo_collections", return_value=iter(())),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+        patch.object(GalleryDlProvider, "_discover", new=fake_discover),
+    ):
+        posts = list(
+            provider.iter_posts(
+                profile_base,
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert ran_cookies and all(c == c_friend for c in ran_cookies)
+    assert [p.provider_post_id for p in posts] == ["friend_full"]
+
+
+def test_non_friend_cookie_defers_to_friend_cookie_even_with_public_photos(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    c_non_friend = str(tmp_path / "fb_public.txt")
+    c_friend = str(tmp_path / "fb_friend.txt")
+    Path(c_non_friend).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_friend).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/slkemneakag66"
+    ex_public = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_is_friend=False,
+        _xaku_non_friend=True,
+        _xaku_c_user_id="1001",
+    )
+    ex_friend = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_is_friend=True,
+        _xaku_non_friend=False,
+        _xaku_c_user_id="2002",
+    )
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None):
+        _ = pb
+        return ex_friend if cookie_file_override == c_friend else ex_public
+
+    ran_cookies: list[str | None] = []
+
+    def fake_discover(self_obj, tab_url, cancel_ev, w_cb, on_page_cb, state_obj, depth=0):
+        _ = (self_obj, cancel_ev, w_cb, on_page_cb, depth)
+        cur = provider._current_cookie_override()
+        ran_cookies.append(cur)
+        state_obj.posts_emitted += 1
+        pid = "friend_383" if cur == c_friend else "public_79"
+        return iter(
+            [
+                make_post(
+                    provider="gallerydl",
+                    source_url=tab_url,
+                    post_url=f"{profile_base}/photos/{pid}",
+                    post_key=pid,
+                    provider_post_id=pid,
+                    author="slkemneakag66",
+                    title=pid,
+                    media_items=[
+                        make_media_item(
+                            provider="gallerydl",
+                            source_url=tab_url,
+                            media_url=f"https://scontent.example.com/{pid}.jpg",
+                            media_type=MediaType.IMAGE,
+                            post_id=pid,
+                            provider_media_id=pid,
+                        )
+                    ],
+                )
+            ]
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_non_friend, c_friend]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_photo_collections", return_value=iter(())),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+        patch.object(GalleryDlProvider, "_discover", new=fake_discover),
+    ):
+        posts = list(
+            provider.iter_posts(
+                profile_base,
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert ran_cookies and all(c == c_friend for c in ran_cookies)
+    assert [p.provider_post_id for p in posts] == ["friend_383"]
+
+
+def test_photos_scope_defers_non_friend_cookie_to_friend_cookie(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    c_non_friend = str(tmp_path / "fb_public.txt")
+    c_friend = str(tmp_path / "fb_friend.txt")
+    Path(c_non_friend).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_friend).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/slkemneakag66"
+    ex_public = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_is_friend=False,
+        _xaku_non_friend=True,
+        _xaku_c_user_id="1001",
+    )
+    ex_friend = SimpleNamespace(
+        _xaku_profile_locked=False,
+        _xaku_has_photo_edges=True,
+        _xaku_is_friend=True,
+        _xaku_non_friend=False,
+        _xaku_c_user_id="2002",
+    )
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None):
+        _ = pb
+        return ex_friend if cookie_file_override == c_friend else ex_public
+
+    ran_extractors: list[Any] = []
+
+    def fake_photos_and_albums(
+        pb: str,
+        *,
+        extractor: Any = None,
+        state: _DiscoveryState | None = None,
+        **kwargs: Any,
+    ):
+        _ = (pb, kwargs)
+        ran_extractors.append(extractor)
+        assert state is not None
+        pid = "friend_photo" if extractor is ex_friend else "public_photo"
+        state.posts_emitted += 1
+        yield make_post(
+            provider="gallerydl",
+            source_url=f"{profile_base}/photos",
+            post_url=f"{profile_base}/photos/{pid}",
+            post_key=pid,
+            provider_post_id=pid,
+            author="slkemneakag66",
+            title=pid,
+            media_items=[
+                make_media_item(
+                    provider="gallerydl",
+                    source_url=f"{profile_base}/photos",
+                    media_url=f"https://scontent.example.com/{pid}.jpg",
+                    media_type=MediaType.IMAGE,
+                    post_id=pid,
+                    provider_media_id=pid,
+                )
+            ],
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_non_friend, c_friend]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+        patch.object(
+            provider,
+            "_iter_profile_photos_and_albums",
+            side_effect=fake_photos_and_albums,
+        ),
+    ):
+        posts = list(
+            provider.iter_posts(
+                f"{profile_base}/photos",
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert ran_extractors == [ex_friend]
+    assert [p.provider_post_id for p in posts] == ["friend_photo"]

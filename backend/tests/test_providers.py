@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from gallery_dl.exception import NotFoundError
@@ -20,7 +22,7 @@ from xakumedia.models.url import ClassifiedUrl, UrlCategory
 from xakumedia.providers import direct as direct_module
 from xakumedia.providers import gallerydl as gallery_module
 from xakumedia.providers import ytdlp as ytdlp_module
-from xakumedia.providers.base import media_identity
+from xakumedia.providers.base import make_media_item, make_post, media_identity
 from xakumedia.providers.direct import DirectProvider
 from xakumedia.providers.gallerydl import GalleryDlProvider
 from xakumedia.providers.registry import provider_capabilities, resolve_provider
@@ -2290,6 +2292,395 @@ def test_iter_tiktok_stories_uses_zero_cursor_secuid_and_has_more_after(monkeypa
     assert captured_queries[0]["secUid"] == "MS4wTESTSEC"
     assert captured_queries[0]["referer"] == "https://www.tiktok.com/@creator"
     assert captured_queries[1]["cursor"] == "1796058390000"
+
+
+def test_facebook_video_ast_ignores_recommended_stranger_video() -> None:
+    import json
+    from types import SimpleNamespace
+
+    from xakumedia.providers.platforms.facebook import FacebookProvider
+
+    target_id = "744005067049573"
+    stranger_id = "1799793478028146"
+    target_payload = {
+        "id": target_id,
+        "length_in_second": 4.74,
+        "first_frame_thumbnail": "https://scontent.example.com/target_first.jpg",
+        "preferred_thumbnail": {"image": {"uri": "https://scontent.example.com/target_pref.jpg"}},
+        "videoDeliveryResponseFragment": {
+            "videoDeliveryResponseResult": {
+                "dash_manifests": [{"manifest_xml": None}],
+                "progressive_urls": [
+                    {
+                        "progressive_url": "https://scontent.example.com/target_sd.mp4",
+                        "metadata": {"quality": "SD"},
+                    },
+                    {
+                        "progressive_url": "https://scontent.example.com/target_hd.mp4",
+                        "metadata": {"quality": "HD"},
+                    },
+                ],
+            }
+        },
+    }
+    stranger_payload = {
+        "id": stranger_id,
+        "preferred_thumbnail": {"image": {"uri": "https://scontent.example.com/stranger.jpg"}},
+        "videoDeliveryResponseFragment": {
+            "videoDeliveryResponseResult": {
+                "dash_manifests": [
+                    {
+                        "manifest_xml": (
+                            '<?xml version="1.0"?><MPD><Period>'
+                            '<AdaptationSet contentType="video">'
+                            '<Representation mimeType="video/mp4" codecs="avc1" width="720" '
+                            'height="1280"><BaseURL>https://scontent.example.com/stranger.mp4'
+                            "</BaseURL></Representation></AdaptationSet></Period></MPD>"
+                        )
+                    }
+                ],
+                "progressive_urls": [
+                    {
+                        "progressive_url": "https://scontent.example.com/stranger_prog.mp4",
+                        "metadata": {"quality": "HD"},
+                    }
+                ],
+            }
+        },
+    }
+    html_page = (
+        "<html><body>"
+        f'<script type="application/json">{json.dumps(stranger_payload)}</script>'
+        f'<script type="application/json">{json.dumps(target_payload)}</script>'
+        "</body></html>"
+    )
+    fake_ex = SimpleNamespace(
+        request=lambda url, fatal=False: SimpleNamespace(
+            text=html_page,
+            url=f"https://www.facebook.com/reel/{target_id}/",
+            status_code=200,
+        )
+    )
+    posts = FacebookProvider()._extract_single_facebook_video(
+        f"https://www.facebook.com/watch/?v={target_id}",
+        fake_ex,
+        fallback_author="slkemneakag66",
+    )
+    assert len(posts) == 1
+    item = posts[0].media_items[0]
+    assert item.thumbnail_url == "https://scontent.example.com/target_pref.jpg"
+    assert item.original_url == "https://scontent.example.com/target_hd.mp4"
+    assert [f.url for f in item.available_formats] == [
+        "https://scontent.example.com/target_hd.mp4",
+        "https://scontent.example.com/target_sd.mp4",
+    ]
+    assert item.title == f"Facebook Video {target_id}"
+
+
+def test_instagram_private_non_following_cookie_fails_over_early(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from xakumedia.providers.platforms.instagram import InstagramProvider
+
+    c_non_follow = str(tmp_path / "ig_1.txt")
+    c_follow = str(tmp_path / "ig_2.txt")
+    Path(c_non_follow).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_follow).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = InstagramProvider()
+    api_calls: list[tuple[str | None, str]] = []
+
+    class FakeIGApi:
+        def __init__(self, cpath: str | None) -> None:
+            self.cpath = cpath
+
+        def user(self, username: str) -> dict[str, Any]:
+            api_calls.append((self.cpath, "user"))
+            return {
+                "username": username,
+                "is_private": True,
+                "friendship_status": {"following": self.cpath == c_follow},
+            }
+
+        def user_feed(self, username: str) -> list[dict[str, Any]]:
+            api_calls.append((self.cpath, "user_feed"))
+            if self.cpath != c_follow:
+                return []
+            return [
+                {
+                    "code": "IG_PRIV_1",
+                    "media_type": 1,
+                    "original_width": 1080,
+                    "original_height": 1080,
+                    "image_versions2": {
+                        "candidates": [
+                            {
+                                "url": "https://cdn.example.com/ig1.jpg",
+                                "width": 1080,
+                                "height": 1080,
+                            }
+                        ]
+                    },
+                    "user": {"username": username},
+                }
+            ]
+
+        def user_reels(self, _user_id: Any) -> list[Any]:
+            api_calls.append((self.cpath, "user_reels"))
+            return []
+
+        def user_stories(self, _user_id: Any) -> list[Any]:
+            api_calls.append((self.cpath, "user_stories"))
+            return []
+
+        def highlights_tray(self, _user_id: Any) -> list[Any]:
+            api_calls.append((self.cpath, "highlights_tray"))
+            return []
+
+    def fake_prep(url: str) -> Any:
+        _ = url
+        cur = provider._current_cookie_override()
+        return SimpleNamespace(api=FakeIGApi(cur))
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_non_follow, c_follow]),
+        patch.object(provider, "_prepare_extractor", side_effect=fake_prep),
+        patch.object(provider, "_hydrate_ig_media_by_code", return_value=[]),
+    ):
+        posts = list(
+            provider.iter_posts(
+                "https://www.instagram.com/privatecreator/",
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert [p.provider_post_id for p in posts] == ["IG_PRIV_1"]
+    assert (c_non_follow, "user") in api_calls
+    assert (c_non_follow, "user_feed") not in api_calls
+    assert (c_non_follow, "user_reels") not in api_calls
+
+
+def test_x_protected_non_following_cookie_fails_over_early(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from xakumedia.providers.platforms.x import XProvider
+
+    c_non_follow = str(tmp_path / "x_1.txt")
+    c_follow = str(tmp_path / "x_2.txt")
+    Path(c_non_follow).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    Path(c_follow).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = XProvider()
+    api_calls: list[tuple[str | None, str]] = []
+
+    class FakeXApi:
+        def __init__(self, cpath: str | None) -> None:
+            self.cpath = cpath
+
+        def user_by_screen_name(self, username: str) -> dict[str, Any]:
+            api_calls.append((self.cpath, "user_by_screen_name"))
+            return {
+                "rest_id": "999",
+                "legacy": {
+                    "screen_name": username,
+                    "protected": True,
+                    "following": self.cpath == c_follow,
+                },
+            }
+
+        def user_media(self, username: str) -> list[dict[str, Any]]:
+            api_calls.append((self.cpath, "user_media"))
+            if self.cpath != c_follow:
+                return []
+            return [
+                {
+                    "rest_id": "88888",
+                    "legacy": {
+                        "id_str": "88888",
+                        "full_text": "Protected tweet",
+                        "extended_entities": {
+                            "media": [
+                                {
+                                    "id_str": "77777",
+                                    "type": "photo",
+                                    "media_url_https": "https://pbs.twimg.com/media/X1.jpg",
+                                    "original_info": {"width": 1200, "height": 900},
+                                }
+                            ]
+                        },
+                    },
+                    "core": {"user_results": {"result": {"legacy": {"screen_name": username}}}},
+                }
+            ]
+
+        def user_original_timeline(self, username: str) -> list[dict[str, Any]]:
+            _ = username
+            api_calls.append((self.cpath, "user_original_timeline"))
+            return []
+
+    def fake_prep(url: str) -> Any:
+        _ = url
+        cur = provider._current_cookie_override()
+        return SimpleNamespace(api=FakeXApi(cur))
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_non_follow, c_follow]),
+        patch.object(provider, "_prepare_extractor", side_effect=fake_prep),
+    ):
+        posts = list(
+            provider.iter_posts(
+                "https://x.com/lockeduser",
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+            )
+        )
+
+    assert [p.provider_post_id for p in posts] == ["88888"]
+    assert (c_non_follow, "user_by_screen_name") in api_calls
+    assert (c_non_follow, "user_media") not in api_calls
+
+
+def test_tiktok_expired_cookie_falls_back_to_cookieless_slardar(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from xakumedia.providers.ytdlp import YtDlpProvider
+
+    c_stale = str(tmp_path / "tiktok_stale.txt")
+    Path(c_stale).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = YtDlpProvider()
+    tried_cookies: list[str | None] = []
+
+    def fake_iter_with_cookie(
+        safe_url: str,
+        raw_url: str,
+        options: ScanOptions,
+        cancel_event: threading.Event,
+        on_page: Any = None,
+        warn: Any = None,
+        on_total: Any = None,
+        *,
+        cookie_file_override: str | None = None,
+    ):
+        _ = (raw_url, options, cancel_event, on_page, warn, on_total)
+        tried_cookies.append(cookie_file_override)
+        if cookie_file_override is not None:
+            return iter(())
+        return iter(
+            [
+                make_post(
+                    provider="ytdlp",
+                    source_url=safe_url,
+                    post_url="https://www.tiktok.com/@creator/video/12345",
+                    post_key="12345",
+                    provider_post_id="12345",
+                    author="creator",
+                    title="TikTok clip",
+                    media_items=[
+                        make_media_item(
+                            provider="ytdlp",
+                            source_url=safe_url,
+                            media_url="https://v16.tiktokcdn.com/clip.mp4",
+                            media_type=MediaType.VIDEO,
+                            post_id="12345",
+                            provider_media_id="12345",
+                        )
+                    ],
+                )
+            ]
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_stale]),
+        patch.object(provider, "_iter_posts_with_cookie", side_effect=fake_iter_with_cookie),
+    ):
+        posts = list(
+            provider.iter_posts(
+                "https://www.tiktok.com/@creator",
+                ScanOptions(include_images=False, include_videos=True),
+                threading.Event(),
+            )
+        )
+
+    assert tried_cookies == [c_stale, None]
+    assert [p.provider_post_id for p in posts] == ["12345"]
+
+
+def test_youtube_channel_tabs_stay_sequential_when_cookiefile_present(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    from xakumedia.providers.ytdlp import YtDlpProvider
+
+    cookie_path = str(tmp_path / "yt_cookies.txt")
+    Path(cookie_path).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    provider = YtDlpProvider()
+
+    def fake_enum(_opts: dict[str, Any], url: str) -> dict[str, Any]:
+        return {
+            "entries": [
+                {
+                    "id": f"yt_{url.rsplit('/', 1)[-1]}",
+                    "url": f"https://www.youtube.com/watch?v=yt_{url.rsplit('/', 1)[-1]}",
+                    "title": "YT item",
+                }
+            ]
+        }
+
+    def fake_hydrate(entries: Any, *_args: Any, **_kwargs: Any):
+        first = entries[0]
+        return iter(
+            [
+                make_post(
+                    provider="ytdlp",
+                    source_url="https://www.youtube.com/@creator",
+                    post_key=first["id"],
+                    provider_post_id=first["id"],
+                    author="creator",
+                    title=first["title"],
+                    media_items=[
+                        make_media_item(
+                            provider="ytdlp",
+                            source_url="https://www.youtube.com/@creator",
+                            media_url=first["url"],
+                            media_type=MediaType.VIDEO,
+                            post_id=first["id"],
+                            provider_media_id=first["id"],
+                        )
+                    ],
+                )
+            ]
+        )
+
+    class FailIfPoolUsed:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("ThreadPoolExecutor must not run when cookiefile is present")
+
+    with (
+        patch.object(provider, "_enumerate_tab", side_effect=fake_enum),
+        patch.object(provider, "_hydrate_entries", side_effect=fake_hydrate),
+        patch("xakumedia.providers.ytdlp.ThreadPoolExecutor", side_effect=FailIfPoolUsed),
+    ):
+        posts = list(
+            provider._iter_posts_with_cookie(
+                "https://www.youtube.com/@creator",
+                "https://www.youtube.com/@creator",
+                ScanOptions(include_images=False, include_videos=True),
+                threading.Event(),
+                None,
+                lambda _msg: None,
+                None,
+                cookie_file_override=cookie_path,
+            )
+        )
+
+    assert len(posts) == 1
+
 
 
 

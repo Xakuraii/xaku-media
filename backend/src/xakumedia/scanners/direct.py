@@ -83,7 +83,7 @@ def probe_direct_url(
     """
     safe_url = validate_url_security(url)
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
-    alternate = alternate_user_agent(DEFAULT_USER_AGENT)
+    alternate = alternate_user_agent(DEFAULT_USER_AGENT, url=safe_url, has_cookies=False)
 
     should_close = False
     if client is None:

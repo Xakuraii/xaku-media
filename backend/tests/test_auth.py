@@ -776,3 +776,36 @@ def test_all_five_platforms_and_stream_support_multi_cookie_failover(
     )
     assert result_path.read_bytes() == b"hello-img"
     assert len(seen_sids) >= 2
+
+
+def test_alternate_user_agent_blocked_for_cookies_and_social_hosts() -> None:
+    from xakumedia.auth.headers import (
+        DEFAULT_USER_AGENT,
+        alternate_user_agent,
+        is_sensitive_platform_url,
+    )
+
+    for url in (
+        "https://www.facebook.com/slkemneakag66",
+        "https://scontent.fphn5-1.fna.fbcdn.net/v/t39.30808-6/img.jpg",
+        "https://www.tiktok.com/@dorybbi",
+        "https://www.instagram.com/sample/",
+        "https://x.com/sample",
+        "https://www.youtube.com/@sample",
+    ):
+        assert is_sensitive_platform_url(url) is True
+        assert alternate_user_agent(DEFAULT_USER_AGENT, url=url, has_cookies=False) is None
+        assert alternate_user_agent(DEFAULT_USER_AGENT, url=url, has_cookies=True) is None
+
+    assert (
+        alternate_user_agent(
+            DEFAULT_USER_AGENT,
+            url="https://example.org/pic.jpg",
+            has_cookies=True,
+        )
+        is None
+    )
+    fallback = alternate_user_agent(
+        DEFAULT_USER_AGENT, url="https://example.org/pic.jpg", has_cookies=False
+    )
+    assert fallback is not None and "XakuMedia/" in fallback
