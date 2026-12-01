@@ -186,6 +186,57 @@ export function visibleMedia(post: PostWithScan, filter: MediaFilter): Discovere
   return post.media_items;
 }
 
+export interface ImageEntry {
+  item: DiscoveredMediaItem;
+  post: PostWithScan;
+}
+
+export interface AlbumImageGroup {
+  post: PostWithScan;
+  items: DiscoveredMediaItem[];
+}
+
+export function isAlbumImagePost(post: PostWithScan): boolean {
+  const totalImages = post.media_items.filter((item) => item.media_type === "image").length;
+  if (totalImages > 1) return true;
+  if (/\/media\/set\//i.test(post.post_url || "")) return true;
+  return false;
+}
+
+/**
+ * Separate single-photo posts (across all platforms) into one flat list for a
+ * compact grid shelf while keeping multi-image albums / carousels grouped by post.
+ */
+export function partitionImagePosts(
+  posts: PostWithScan[],
+  filter: MediaFilter,
+  itemMatchesView: (item: DiscoveredMediaItem) => boolean = () => true
+): { standalonePhotos: ImageEntry[]; albumGroups: AlbumImageGroup[] } {
+  if (filter === "video") {
+    return { standalonePhotos: [], albumGroups: [] };
+  }
+
+  const standalonePhotos: ImageEntry[] = [];
+  const albumGroups: AlbumImageGroup[] = [];
+
+  for (const post of posts) {
+    const items = post.media_items.filter(
+      (item) => item.media_type === "image" && itemMatchesView(item)
+    );
+    if (items.length === 0) continue;
+
+    if (isAlbumImagePost(post)) {
+      albumGroups.push({ post, items });
+    } else {
+      for (const item of items) {
+        standalonePhotos.push({ item, post });
+      }
+    }
+  }
+
+  return { standalonePhotos, albumGroups };
+}
+
 export function filterPosts(
   posts: PostWithScan[],
   filter: MediaFilter,

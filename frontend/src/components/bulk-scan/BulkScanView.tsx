@@ -416,6 +416,7 @@ export function BulkScanView({
     selectOnlyNew,
     clearSelection,
     selectByType,
+    selectIds,
     invertSelection,
     pruneJobSelection,
   } = useScanSelection(
@@ -478,15 +479,30 @@ export function BulkScanView({
     })();
 
     let thumbnailUrl: string | undefined;
-    // 1. Prefer image thumbnail_url
+    // 0. Prefer explicit creator profile avatar emitted by extractor metadata
     for (const post of posts) {
       for (const item of post.media_items) {
-        if (isUsableAvatarCandidate(item.thumbnail_url)) {
-          thumbnailUrl = item.thumbnail_url;
+        const extra = (item.metadata_extra || {}) as Record<string, unknown>;
+        const authorAvatar =
+          typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
+        if (isUsableAvatarCandidate(authorAvatar)) {
+          thumbnailUrl = authorAvatar;
           break;
         }
       }
       if (thumbnailUrl) break;
+    }
+    // 1. Prefer image thumbnail_url
+    if (!thumbnailUrl) {
+      for (const post of posts) {
+        for (const item of post.media_items) {
+          if (isUsableAvatarCandidate(item.thumbnail_url)) {
+            thumbnailUrl = item.thumbnail_url;
+            break;
+          }
+        }
+        if (thumbnailUrl) break;
+      }
     }
     // 2. Fallback to image original_url (gallery-dl albums often omit thumbnail_url)
     if (!thumbnailUrl) {
@@ -943,6 +959,7 @@ export function BulkScanView({
           onSelectAllVisible={selectAllVisible}
           onSelectOnlyNew={selectOnlyNew}
           onSelectByType={selectByType}
+          onSelectIds={selectIds}
           onInvertSelection={invertSelection}
           onClearSelection={clearSelection}
           onDownload={() => void downloadSelected()}
