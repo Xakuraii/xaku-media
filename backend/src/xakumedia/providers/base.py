@@ -159,6 +159,40 @@ def lookup_cookie_profile(candidate_urls: tuple[str, ...] | list[str]) -> Any | 
     return None
 
 
+class CookieAttemptWarnings:
+    """Buffer warnings for one cookie attempt until it emits media or all attempts fail."""
+
+    def __init__(self, target: WarningCallback) -> None:
+        self._target = target
+        self._buffer: list[str] = []
+        self._live = False
+
+    def __call__(self, message: str) -> None:
+        if self._live:
+            self._target(message)
+        elif message and message not in self._buffer:
+            self._buffer.append(message)
+
+    def activate_live(self) -> None:
+        """Flush buffered warnings from this attempt and stream subsequent ones live."""
+        if self._live:
+            return
+        self._live = True
+        for msg in self._buffer:
+            self._target(msg)
+        self._buffer.clear()
+
+    def flush(self) -> None:
+        """Emit buffered warnings once without switching to live mode."""
+        for msg in self._buffer:
+            self._target(msg)
+        self._buffer.clear()
+
+    @property
+    def buffered(self) -> list[str]:
+        return list(self._buffer)
+
+
 def media_identity(provider: str, provider_media_id: str | None, url: str) -> str:
     """Deterministic media row id from a provider identity or URL fingerprint."""
     return stable_id("media", provider, provider_media_id or url_fingerprint(url))

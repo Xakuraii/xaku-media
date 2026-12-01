@@ -1345,3 +1345,175 @@ def test_facebook_multi_cookie_prioritizes_friend_profile_and_fails_over(tmp_pat
 
     assert warm_order == [c1, c2]
     assert [p.provider_post_id for p in posts] == ["pfp_friend_view"]
+
+
+def test_facebook_multi_cookie_skips_dead_duplicates_and_scopes_override(tmp_path) -> None:
+    """Multi-cookie skips duplicate/logged-out accounts and isolates warnings + cookie override."""
+    from xakumedia.exceptions.base import MediaUnavailableError
+
+    provider = FacebookProvider()
+    profile_base = "https://www.facebook.com/private_target"
+    c_exp = str(tmp_path / "fb_expired.txt")
+    c_anon = str(tmp_path / "fb_anon.txt")
+    c_valid = str(tmp_path / "fb_valid.txt")
+    c_dup = str(tmp_path / "fb_valid_dup.txt")
+
+    def _make_ex(html_text: str, cookies: list[Any] | None = None) -> FakeExtractor:
+        ex = FakeExtractor({f"{profile_base}/photos_by": FakeResponse(html_text)})
+        ex.cookies = cookies or []  # type: ignore[attr-defined]
+        return ex
+
+    class CookieObj:
+        def __init__(self, name: str, value: str) -> None:
+            self.name = name
+            self.value = value
+
+    # 1. Verify _warm_facebook_session flags logged-out cookie even without c_user
+    anon_ex = _make_ex('<html><script>"ACCOUNT_ID":"0"</script></html>', [])
+    with patch.object(provider, "_prepare_extractor", return_value=anon_ex):
+        warmed_anon = provider._warm_facebook_session(profile_base, cookie_file_override=c_anon)
+    assert getattr(warmed_anon, "_xaku_session_logged_out", False) is True
+    assert getattr(warmed_anon, "_xaku_session_expired", False) is False
+
+    # 2. Verify active cookie + duplicate + expired skips duplicate & dead sessions accurately
+    exp_ex = _make_ex("", [CookieObj("c_user", "222")])
+    setattr(exp_ex, "_xaku_session_expired", True)
+    setattr(exp_ex, "_xaku_session_logged_out", True)
+    setattr(exp_ex, "_xaku_profile_locked", True)
+    setattr(exp_ex, "_xaku_c_user_id", "222")
+
+    anon_warm = _make_ex('<html>"ACCOUNT_ID":"0"</html>', [])
+    setattr(anon_warm, "_xaku_session_logged_out", True)
+    setattr(anon_warm, "_xaku_profile_locked", True)
+    setattr(anon_warm, "_xaku_c_user_id", "")
+
+    valid_ex = _make_ex("", [CookieObj("c_user", "111")])
+    setattr(valid_ex, "_xaku_profile_locked", True)
+    setattr(valid_ex, "_xaku_has_photo_edges", False)
+    setattr(valid_ex, "_xaku_c_user_id", "111")
+
+    dup_ex = _make_ex("", [CookieObj("c_user", "111")])
+    setattr(dup_ex, "_xaku_profile_locked", True)
+    setattr(dup_ex, "_xaku_has_photo_edges", False)
+    setattr(dup_ex, "_xaku_c_user_id", "111")
+
+    mapping = {c_exp: exp_ex, c_anon: anon_warm, c_valid: valid_ex, c_dup: dup_ex}
+    tried_cookies: list[str | None] = []
+    warnings: list[str] = []
+
+    def fake_photos_and_albums(*args, **kwargs):
+        _ = args
+        tried_cookies.append(provider._current_cookie_override())
+        kwargs["warn"]("temporary tab error")
+        return iter(())
+
+    with (
+        patch.object(
+            provider, "_candidate_cookie_paths", return_value=[c_exp, c_anon, c_valid, c_dup]
+        ),
+        patch.object(
+            provider,
+            "_warm_facebook_session",
+            side_effect=lambda pb, cookie_file_override=None: mapping[cookie_file_override],
+        ),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(
+            provider, "_iter_profile_photos_and_albums", side_effect=fake_photos_and_albums
+        ),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+    ):
+        try:
+            list(
+                provider.iter_posts(
+                    profile_base,
+                    ScanOptions(include_images=True, include_videos=False),
+                    threading.Event(),
+                    on_warning=warnings.append,
+                )
+            )
+            raise AssertionError("Expected MediaUnavailableError")
+        except MediaUnavailableError:
+            pass
+
+    # Only the 1 active unique account ran; duplicate c_dup and dead c_exp/c_anon were skipped.
+    assert tried_cookies == [c_valid]
+    assert len(warnings) == 1
+    assert "1 active Facebook cookie profile(s)" in warnings[0]
+    assert "2 other saved profile(s) expired or logged out" in warnings[0]
+
+    # 3. Verify winning second cookie suppresses prior warnings & keeps _current_cookie_override
+    c_acc1 = str(tmp_path / "fb_acc1.txt")
+    c_acc2 = str(tmp_path / "fb_acc2.txt")
+    ex1 = _make_ex("", [CookieObj("c_user", "111")])
+    setattr(ex1, "_xaku_profile_locked", False)
+    setattr(ex1, "_xaku_has_photo_edges", False)
+    setattr(ex1, "_xaku_c_user_id", "111")
+    ex2 = _make_ex("", [CookieObj("c_user", "333")])
+    setattr(ex2, "_xaku_profile_locked", False)
+    setattr(ex2, "_xaku_has_photo_edges", False)
+    setattr(ex2, "_xaku_c_user_id", "333")
+    map2 = {c_acc1: ex1, c_acc2: ex2}
+    discover_overrides: list[str | None] = []
+    warnings2: list[str] = []
+
+    def fake_discover(self_obj, tab_url, cancel_ev, w_cb, on_page_cb, state_obj, depth=0):
+        _ = (cancel_ev, on_page_cb, depth)
+        discover_overrides.append(provider._current_cookie_override())
+        if provider._current_cookie_override() == c_acc1:
+            w_cb("cookie1 failed warning")
+            return iter(())
+        from xakumedia.models.media import MediaType
+        from xakumedia.providers.base import make_media_item, make_post
+
+        state_obj.posts_emitted += 1
+        return iter(
+            [
+                make_post(
+                    provider="facebook",
+                    source_url=tab_url,
+                    post_key="fb_post_acc2",
+                    provider_post_id="fb_post_acc2",
+                    author="friend",
+                    title="ok",
+                    media_items=[
+                        make_media_item(
+                            provider="facebook",
+                            source_url=tab_url,
+                            media_url="https://cdn.example.com/ok.jpg",
+                            media_type=MediaType.IMAGE,
+                            post_id="fb_post_acc2",
+                            provider_media_id="fb_post_acc2",
+                        )
+                    ],
+                )
+            ]
+        )
+
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c_acc1, c_acc2]),
+        patch.object(
+            provider,
+            "_warm_facebook_session",
+            side_effect=lambda pb, cookie_file_override=None: map2[cookie_file_override],
+        ),
+        patch.object(provider, "_iter_paginated_reels", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_videos", return_value=iter(())),
+        patch.object(provider, "_iter_profile_highlights", return_value=iter(())),
+        patch.object(provider, "_iter_paginated_photo_collections", return_value=iter(())),
+        patch.object(provider, "_iter_profile_timeline_media", return_value=iter(())),
+        patch.object(GalleryDlProvider, "_discover", new=fake_discover),
+    ):
+        ok_posts = list(
+            provider.iter_posts(
+                profile_base,
+                ScanOptions(include_images=True, include_videos=False),
+                threading.Event(),
+                on_warning=warnings2.append,
+            )
+        )
+
+    assert [p.provider_post_id for p in ok_posts] == ["fb_post_acc2"]
+    assert c_acc2 in discover_overrides
+    assert warnings2 == []

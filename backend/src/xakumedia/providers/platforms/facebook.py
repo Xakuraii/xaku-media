@@ -23,6 +23,7 @@ from ...models.post import Post, ProviderCapabilities, ScanOptions
 from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
 from ..base import (
+    CookieAttemptWarnings,
     PageCallback,
     StageProgressTracker,
     TotalCallback,
@@ -960,24 +961,38 @@ class FacebookProvider(GalleryDlProvider):
     ):
         with self._using_cookie_override(cookie_file_override):
             extractor = self._prepare_extractor(f"{profile_base}/photos")
-        had_c_user = any(
-            getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
-            for c in (getattr(extractor, "cookies", None) or ())
+        initial_c_user = next(
+            (
+                str(getattr(c, "value", "") or "")
+                for c in (getattr(extractor, "cookies", None) or ())
+                if getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
+            ),
+            "",
         )
+        had_c_user = bool(initial_c_user)
         warm_html = ""
         try:
             resp = extractor.request(f"{profile_base}/photos_by", fatal=False)
             warm_html = getattr(resp, "text", "") or ""
         except Exception:
             pass
-        has_c_user = any(
-            getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
-            for c in (getattr(extractor, "cookies", None) or ())
+        current_c_user = next(
+            (
+                str(getattr(c, "value", "") or "")
+                for c in (getattr(extractor, "cookies", None) or ())
+                if getattr(c, "name", "") == "c_user" and getattr(c, "value", "")
+            ),
+            "",
         )
+        has_c_user = bool(current_c_user)
         logged_out_html = '"ACCOUNT_ID":"0"' in warm_html or '"USER_ID":"0"' in warm_html
         is_expired = bool(had_c_user and (not has_c_user or logged_out_html))
+        is_logged_out = bool(is_expired or logged_out_html)
         if is_expired:
             setattr(extractor, "_xaku_session_expired", True)
+        if is_logged_out:
+            setattr(extractor, "_xaku_session_logged_out", True)
+        setattr(extractor, "_xaku_c_user_id", current_c_user or initial_c_user)
 
         clean_warm = warm_html.replace("\\/", "/")
         warm_lower = clean_warm.lower()
@@ -991,7 +1006,7 @@ class FacebookProvider(GalleryDlProvider):
         )
         is_locked = any(marker in warm_lower for marker in locked_markers)
         has_photo_edges = '"pageItems":{"edges":[{' in clean_warm
-        if not is_expired and not is_locked and not has_photo_edges and cookie_file_override:
+        if not is_logged_out and not is_locked and not has_photo_edges and cookie_file_override:
             # A locked or friends-only account often returns an empty /photos_by stub;
             # probe the profile root to distinguish a locked profile from an empty one.
             try:
@@ -3751,17 +3766,24 @@ class FacebookProvider(GalleryDlProvider):
                 return
             if on_total is not None:
                 on_total(1, None)
+            last_attempt_warnings: CookieAttemptWarnings | None = None
             for idx, cpath in enumerate(cookie_paths):
                 if cancel_event.is_set():
                     return
                 state.cookie_file_path = cpath
-                extractor = _prep_reel_extractor(cpath)
-                posts = self._extract_single_facebook_video(safe_url, extractor, warn=warn)
+                attempt_warnings = CookieAttemptWarnings(warn)
+                with self._using_cookie_override(cpath):
+                    extractor = _prep_reel_extractor(cpath)
+                    posts = self._extract_single_facebook_video(
+                        safe_url, extractor, warn=attempt_warnings
+                    )
                 if posts:
+                    attempt_warnings.activate_live()
                     for post in posts:
                         state.posts_emitted += 1
                         yield post
                     return
+                last_attempt_warnings = attempt_warnings
                 if idx + 1 < len(cookie_paths):
                     logger.info(
                         "Facebook cookie %d/%d found no video for %s; trying next.",
@@ -3769,29 +3791,41 @@ class FacebookProvider(GalleryDlProvider):
                         len(cookie_paths),
                         safe_url,
                     )
+            if last_attempt_warnings is not None:
+                last_attempt_warnings.flush()
             raise self._no_media_error(safe_url)
 
         if target.scope == "stories" and target.video_id:
             seen_story_photo_ids: set[str] = set()
+            last_attempt_warnings = None
             for idx, cpath in enumerate(cookie_paths):
                 if cancel_event.is_set():
                     return
                 state.cookie_file_path = cpath
-                extractor = _prep_reel_extractor(cpath)
-                yield from self._iter_story_bucket_posts(
-                    target.video_id,
-                    extractor,
-                    source_url=safe_url,
-                    fallback_author="facebook",
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    state=state,
-                    seen_video_ids=seen_video_ids,
-                    seen_story_photo_ids=seen_story_photo_ids,
-                )
-                if state.posts_emitted > 0:
+                emitted_before = state.posts_emitted
+                attempt_warnings = CookieAttemptWarnings(warn)
+                with self._using_cookie_override(cpath):
+                    extractor = _prep_reel_extractor(cpath)
+                    for post in self._iter_story_bucket_posts(
+                        target.video_id,
+                        extractor,
+                        source_url=safe_url,
+                        fallback_author="facebook",
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=attempt_warnings,
+                        state=state,
+                        seen_video_ids=seen_video_ids,
+                        seen_story_photo_ids=seen_story_photo_ids,
+                    ):
+                        attempt_warnings.activate_live()
+                        yield post
+                if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
                     return
+                last_attempt_warnings = attempt_warnings
+            if last_attempt_warnings is not None and state.posts_emitted == 0:
+                last_attempt_warnings.flush()
             if state.posts_emitted == 0:
                 raise self._no_media_error(safe_url)
             return
@@ -3815,6 +3849,8 @@ class FacebookProvider(GalleryDlProvider):
 
             if len(cookie_paths) > 1:
                 warmed_candidates: list[tuple[tuple[int, int, int, int], str | None, Any]] = []
+                seen_account_states: set[tuple[str, int, int, int]] = set()
+                expired_count = 0
                 for idx, cpath in enumerate(cookie_paths):
                     if cancel_event.is_set():
                         return
@@ -3826,165 +3862,189 @@ class FacebookProvider(GalleryDlProvider):
                             if cpath
                             else self._warm_facebook_session(target.profile_base)
                         )
-                        expired_rank = 1 if getattr(ex, "_xaku_session_expired", False) else 0
+                        is_unauth = bool(
+                            getattr(ex, "_xaku_session_expired", False)
+                            or getattr(ex, "_xaku_session_logged_out", False)
+                        )
+                        unauth_rank = 1 if is_unauth else 0
+                        if is_unauth:
+                            expired_count += 1
                         locked_rank = 1 if getattr(ex, "_xaku_profile_locked", False) else 0
                         photo_rank = 0 if getattr(ex, "_xaku_has_photo_edges", False) else 1
+                        c_user_id = str(getattr(ex, "_xaku_c_user_id", "") or "")
+                        if c_user_id:
+                            acct_sig = (c_user_id, unauth_rank, locked_rank, photo_rank)
+                            if acct_sig in seen_account_states:
+                                continue
+                            seen_account_states.add(acct_sig)
                         warmed_candidates.append(
-                            ((expired_rank, locked_rank, photo_rank, idx), cpath, ex)
+                            ((unauth_rank, locked_rank, photo_rank, idx), cpath, ex)
                         )
                 warmed_candidates.sort(key=lambda item: item[0])
+                valid_candidates = [c for c in warmed_candidates if c[0][0] == 0]
+                run_candidates = valid_candidates if valid_candidates else warmed_candidates[:1]
             else:
                 only_path = cookie_paths[0]
-                ex = (
-                    self._warm_facebook_session(
-                        target.profile_base, cookie_file_override=only_path
-                    )
-                    if only_path and len(cookie_paths) > 1
-                    else self._warm_facebook_session(target.profile_base)
+                with self._using_cookie_override(only_path):
+                    ex = self._warm_facebook_session(target.profile_base)
+                is_unauth = bool(
+                    getattr(ex, "_xaku_session_expired", False)
+                    or getattr(ex, "_xaku_session_logged_out", False)
                 )
-                warmed_candidates = [((0, 0, 0, 0), only_path, ex)]
+                expired_count = 1 if is_unauth else 0
+                warmed_candidates = [((1 if is_unauth else 0, 0, 0, 0), only_path, ex)]
+                valid_candidates = [] if is_unauth else list(warmed_candidates)
+                run_candidates = warmed_candidates
 
-            any_expired_warn = False
-            for idx, (_rank, cpath, extractor) in enumerate(warmed_candidates):
+            last_attempt_warnings = None
+            for idx, (_rank, cpath, extractor) in enumerate(run_candidates):
                 if cancel_event.is_set():
                     return
                 state.cookie_file_path = cpath
                 state.visited.clear()
-                if getattr(extractor, "_xaku_session_expired", False):
-                    any_expired_warn = True
-                    # If non-expired candidates also exist, try those first cleanly.
-                    if idx + 1 < len(warmed_candidates) and any(
-                        not getattr(cand_ex, "_xaku_session_expired", False)
-                        for _, _, cand_ex in warmed_candidates[idx + 1 :]
+                attempt_warnings = CookieAttemptWarnings(warn)
+                emitted_before = state.posts_emitted
+
+                def _iter_candidate_posts() -> Iterator[Post]:
+                    if options.include_videos:
+                        if target.scope in ("reels", "profile"):
+                            yield from tracker.track(
+                                "reels",
+                                self._iter_paginated_reels(
+                                    target.profile_base,
+                                    extractor,
+                                    cancel_event,
+                                    attempt_warnings,
+                                    on_page,
+                                    state,
+                                    seen_video_ids,
+                                ),
+                                state,
+                            )
+                        if target.scope in ("videos", "profile") and not state.limit_reached():
+                            yield from tracker.track(
+                                "videos",
+                                self._iter_paginated_videos(
+                                    target.profile_base,
+                                    extractor,
+                                    cancel_event,
+                                    attempt_warnings,
+                                    on_page,
+                                    state,
+                                    seen_video_ids,
+                                ),
+                                state,
+                            )
+
+                    if (
+                        target.scope == "profile"
+                        and not cancel_event.is_set()
+                        and not state.limit_reached()
                     ):
-                        continue
+                        try:
+                            yield from tracker.track(
+                                "highlights",
+                                self._iter_profile_highlights(
+                                    target.profile_base,
+                                    extractor,
+                                    options=options,
+                                    cancel_event=cancel_event,
+                                    warn=attempt_warnings,
+                                    on_page=on_page,
+                                    state=state,
+                                    seen_video_ids=seen_video_ids,
+                                ),
+                                state,
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Facebook highlights skipped for %s: %s",
+                                target.profile_base,
+                                exc,
+                            )
+
+                    if (
+                        target.scope == "profile"
+                        and options.include_images
+                        and not state.limit_reached()
+                    ):
+                        yield from tracker.track(
+                            "photos",
+                            self._iter_profile_photos_and_albums(
+                                target.profile_base,
+                                include_photos_tab=True,
+                                include_albums_tab=True,
+                                include_avatar=True,
+                                cancel_event=cancel_event,
+                                warn=attempt_warnings,
+                                on_page=on_page,
+                                state=state,
+                                extractor=extractor,
+                                seen_photo_keys=seen_photo_keys,
+                            ),
+                            state,
+                        )
+
+                    if (
+                        target.scope == "profile"
+                        and not cancel_event.is_set()
+                        and not state.limit_reached()
+                    ):
+                        try:
+                            yield from tracker.track(
+                                "timeline",
+                                self._iter_profile_timeline_media(
+                                    target.profile_base,
+                                    extractor,
+                                    options=options,
+                                    cancel_event=cancel_event,
+                                    warn=attempt_warnings,
+                                    on_page=on_page,
+                                    state=state,
+                                    seen_video_ids=seen_video_ids,
+                                    seen_photo_keys=seen_photo_keys,
+                                ),
+                                state,
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Facebook timeline sweep skipped for %s: %s",
+                                target.profile_base,
+                                exc,
+                            )
+
+                with self._using_cookie_override(cpath):
+                    for post in _iter_candidate_posts():
+                        attempt_warnings.activate_live()
+                        yield post
+
+                if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
+                    return
+                last_attempt_warnings = attempt_warnings
+                if idx + 1 < len(run_candidates):
+                    logger.info(
+                        "Facebook cookie %d/%d yielded no media for %s; trying next profile.",
+                        idx + 1,
+                        len(run_candidates),
+                        target.profile_base,
+                    )
+
+            if state.posts_emitted == 0:
+                if not valid_candidates and expired_count > 0:
                     warn(
                         "Imported Facebook session cookies expired or were logged out by "
                         "Facebook; re-import fresh cookies in Settings → Cookies & Sessions to "
                         "restore full Reels, Videos, and Story Highlights."
                     )
-
-                emitted_before = state.posts_emitted
-                if options.include_videos:
-                    if target.scope in ("reels", "profile"):
-                        yield from tracker.track(
-                            "reels",
-                            self._iter_paginated_reels(
-                                target.profile_base,
-                                extractor,
-                                cancel_event,
-                                warn,
-                                on_page,
-                                state,
-                                seen_video_ids,
-                            ),
-                            state,
-                        )
-                    if target.scope in ("videos", "profile") and not state.limit_reached():
-                        yield from tracker.track(
-                            "videos",
-                            self._iter_paginated_videos(
-                                target.profile_base,
-                                extractor,
-                                cancel_event,
-                                warn,
-                                on_page,
-                                state,
-                                seen_video_ids,
-                            ),
-                            state,
-                        )
-
-                if (
-                    target.scope == "profile"
-                    and not cancel_event.is_set()
-                    and not state.limit_reached()
-                ):
-                    try:
-                        yield from tracker.track(
-                            "highlights",
-                            self._iter_profile_highlights(
-                                target.profile_base,
-                                extractor,
-                                options=options,
-                                cancel_event=cancel_event,
-                                warn=warn,
-                                on_page=on_page,
-                                state=state,
-                                seen_video_ids=seen_video_ids,
-                            ),
-                            state,
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "Facebook highlights skipped for %s: %s", target.profile_base, exc
-                        )
-
-                if (
-                    target.scope == "profile"
-                    and options.include_images
-                    and not state.limit_reached()
-                ):
-                    yield from tracker.track(
-                        "photos",
-                        self._iter_profile_photos_and_albums(
-                            target.profile_base,
-                            include_photos_tab=True,
-                            include_albums_tab=True,
-                            include_avatar=True,
-                            cancel_event=cancel_event,
-                            warn=warn,
-                            on_page=on_page,
-                            state=state,
-                            extractor=extractor,
-                            seen_photo_keys=seen_photo_keys,
-                        ),
-                        state,
+                elif valid_candidates and expired_count > 0:
+                    warn(
+                        f"Checked {len(valid_candidates)} active Facebook cookie profile(s) "
+                        f"({expired_count} other saved profile(s) expired or logged out), "
+                        "but Facebook returned no accessible media for this URL."
                     )
-
-                if (
-                    target.scope == "profile"
-                    and not cancel_event.is_set()
-                    and not state.limit_reached()
-                ):
-                    try:
-                        yield from tracker.track(
-                            "timeline",
-                            self._iter_profile_timeline_media(
-                                target.profile_base,
-                                extractor,
-                                options=options,
-                                cancel_event=cancel_event,
-                                warn=warn,
-                                on_page=on_page,
-                                state=state,
-                                seen_video_ids=seen_video_ids,
-                                seen_photo_keys=seen_photo_keys,
-                            ),
-                            state,
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "Facebook timeline sweep skipped for %s: %s",
-                            target.profile_base,
-                            exc,
-                        )
-
-                if state.posts_emitted > emitted_before:
-                    return
-                if idx + 1 < len(warmed_candidates):
-                    logger.info(
-                        "Facebook cookie %d/%d yielded no media for %s; trying next profile.",
-                        idx + 1,
-                        len(warmed_candidates),
-                        target.profile_base,
-                    )
-
-            if state.posts_emitted == 0:
-                if any_expired_warn:
-                    logger.debug(
-                        "All saved Facebook cookie profiles failed/expired for %s", safe_url
-                    )
+                elif last_attempt_warnings is not None:
+                    last_attempt_warnings.flush()
                 raise self._no_media_error(safe_url)
             return
 
@@ -3993,7 +4053,7 @@ class FacebookProvider(GalleryDlProvider):
             tracker = StageProgressTracker([("photos", 100.0)], on_total, options=options)
             state.progress_tracker = tracker
 
-            def _run_photos(cpath: str | None) -> Iterator[Post]:
+            def _run_photos(cpath: str | None, attempt_warn: WarningCallback) -> Iterator[Post]:
                 ex = (
                     self._warm_facebook_session(
                         target.profile_base or "", cookie_file_override=cpath
@@ -4009,7 +4069,7 @@ class FacebookProvider(GalleryDlProvider):
                         include_albums_tab=True,
                         include_avatar=False,
                         cancel_event=cancel_event,
-                        warn=warn,
+                        warn=attempt_warn,
                         on_page=on_page,
                         state=state,
                         extractor=ex,
@@ -4017,13 +4077,15 @@ class FacebookProvider(GalleryDlProvider):
                     state,
                 )
 
-            yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_photos)
+            yield from self._run_with_cookie_failover(
+                safe_url, state, cancel_event, _run_photos, on_warning=warn
+            )
             if state.posts_emitted == 0:
                 raise self._no_media_error(safe_url)
             return
 
         # "gallery" (album/set/photo/post/group)
-        def _run_gallery(cpath: str | None) -> Iterator[Post]:
+        def _run_gallery(cpath: str | None, attempt_warn: WarningCallback) -> Iterator[Post]:
             if (
                 options.include_images
                 and "/media/set/" in target.canonical_gallery_url
@@ -4047,7 +4109,7 @@ class FacebookProvider(GalleryDlProvider):
                         extractor=extractor,
                         author_fallback="facebook",
                         cancel_event=cancel_event,
-                        warn=warn,
+                        warn=attempt_warn,
                         on_page=on_page,
                         state=state,
                         seen_photo_keys=seen_album_photos,
@@ -4063,7 +4125,7 @@ class FacebookProvider(GalleryDlProvider):
                 yield from super(FacebookProvider, self)._discover(
                     target.canonical_gallery_url,
                     cancel_event,
-                    warn,
+                    attempt_warn,
                     on_page,
                     state,
                     depth=0,
@@ -4076,7 +4138,9 @@ class FacebookProvider(GalleryDlProvider):
                     and state.posts_emitted == 0
                 ):
                     extractor = _prep_reel_extractor(cpath)
-                    posts = self._extract_single_facebook_video(safe_url, extractor, warn=warn)
+                    posts = self._extract_single_facebook_video(
+                        safe_url, extractor, warn=attempt_warn
+                    )
                     if posts:
                         for post in posts:
                             state.posts_emitted += 1
@@ -4086,12 +4150,16 @@ class FacebookProvider(GalleryDlProvider):
 
             if state.posts_emitted == 0 and target.scope == "gallery" and options.include_videos:
                 extractor = _prep_reel_extractor(cpath)
-                posts = self._extract_single_facebook_video(safe_url, extractor, warn=warn)
+                posts = self._extract_single_facebook_video(
+                    safe_url, extractor, warn=attempt_warn
+                )
                 for post in posts:
                     state.posts_emitted += 1
                     yield post
 
-        yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_gallery)
+        yield from self._run_with_cookie_failover(
+            safe_url, state, cancel_event, _run_gallery, on_warning=warn
+        )
 
         if state.posts_emitted == 0:
             raise self._no_media_error(safe_url)

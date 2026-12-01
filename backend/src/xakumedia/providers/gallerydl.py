@@ -50,6 +50,7 @@ from ..utils.security import validate_url_security
 from ..utils.stable_ids import url_fingerprint
 from .base import (
     BaseProvider,
+    CookieAttemptWarnings,
     PageCallback,
     TotalCallback,
     WarningCallback,
@@ -62,6 +63,7 @@ from .base import (
 )
 
 logger = get_logger("providers.gallerydl")
+_GDL_CONFIG_LOCK = threading.Lock()
 
 PROFILE_SUBCATEGORIES = {"user", "channel", "profile", "artist", "board", "subreddit", "creator"}
 AUTH_HEAVY_CATEGORIES = {"instagram", "twitter", "tiktok", "facebook", "threads", "patreon"}
@@ -308,21 +310,33 @@ class GalleryDlProvider(BaseProvider):
         state: _DiscoveryState,
         cancel_event: threading.Event,
         runner: Any,
+        on_warning: WarningCallback | None = None,
     ) -> Iterator[Post]:
-        """Run ``runner(cookie_path)`` across all matching cookie profiles until one succeeds."""
+        """Run ``runner`` across all matching cookie profiles until one succeeds."""
         cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
         last_exc: Exception | None = None
+        last_attempt_warnings: CookieAttemptWarnings | None = None
         for idx, cpath in enumerate(cookie_paths):
             if cancel_event.is_set():
                 return
             state.cookie_file_path = cpath
             state.visited.clear()
             emitted_before = state.posts_emitted
+            attempt_warnings = CookieAttemptWarnings(on_warning or (lambda _msg: None))
             try:
                 with self._using_cookie_override(cpath):
-                    yield from runner(cpath)
+                    stream = (
+                        runner(cpath, attempt_warnings)
+                        if on_warning is not None
+                        else runner(cpath)
+                    )
+                    for post in stream:
+                        attempt_warnings.activate_live()
+                        yield post
                 if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
                     return
+                last_attempt_warnings = attempt_warnings
                 if idx + 1 < len(cookie_paths):
                     logger.info(
                         "Cookie profile %d/%d yielded no media for %s; trying next profile.",
@@ -330,6 +344,8 @@ class GalleryDlProvider(BaseProvider):
                         len(cookie_paths),
                         safe_url,
                     )
+            except UnsupportedSourceError:
+                raise
             except (
                 AuthenticationError,
                 AuthorizationError,
@@ -339,8 +355,10 @@ class GalleryDlProvider(BaseProvider):
                 ExtractionError,
             ) as exc:
                 if state.posts_emitted > emitted_before:
+                    attempt_warnings.activate_live()
                     raise
                 last_exc = exc
+                last_attempt_warnings = attempt_warnings
                 if idx + 1 < len(cookie_paths):
                     logger.info(
                         "Cookie profile %d/%d failed for %s (%s); trying next profile.",
@@ -350,7 +368,10 @@ class GalleryDlProvider(BaseProvider):
                         exc,
                     )
                     continue
+                attempt_warnings.flush()
                 raise
+        if last_attempt_warnings is not None and state.posts_emitted == 0:
+            last_attempt_warnings.flush()
         if last_exc is not None and state.posts_emitted == 0:
             raise last_exc
 
@@ -428,12 +449,9 @@ class GalleryDlProvider(BaseProvider):
                 f"No gallery extractor supports this URL: {safe_url}",
                 details={"url": safe_url},
             )
-        gdl_config.set(("extractor",), "timeout", float(default_config.request_timeout_seconds))
-        gdl_config.set(("extractor",), "retries", int(default_config.max_retries))
+        effective_override = cookie_file_override or self._current_cookie_override()
+        cookie_path: Path | None = None
         try:
-            category = getattr(extractor, "category", None)
-            effective_override = cookie_file_override or self._current_cookie_override()
-            cookie_path: Path | None = None
             if effective_override:
                 candidate = Path(effective_override)
                 if candidate.exists() and candidate.is_file():
@@ -444,28 +462,36 @@ class GalleryDlProvider(BaseProvider):
                     candidate = Path(profile.cookie_file_path)
                     if candidate.exists() and candidate.is_file():
                         cookie_path = candidate
-            if category and cookie_path is not None:
-                # Scope cookies to this site's extractor instead of leaking
-                # one site's session to every gallery-dl request.
-                gdl_config.set(("extractor", category), "cookies", str(cookie_path))
-            elif category:
-                gdl_config.set(("extractor", category), "cookies", None)
-            if category in MERGED_VIDEO_CATEGORIES:
-                gdl_config.set(("extractor", category), "videos", "merged")
-            if category == "twitter":
-                # Twitter/X media metadata contains a poster image for videos.
-                # Request it as a preview entry so the scan can attach it to the
-                # video without an extra network request.
-                gdl_config.set(("extractor", category), "previews", True)
-            if category in AUTH_HEAVY_CATEGORIES:
-                # These sites reject gallery-dl's default non-browser UA on the
-                # media endpoints even with valid cookies. The ``+`` prefix asks
-                # gallery-dl for its built-in Chrome UA string; without it the
-                # literal value "chrome" would be sent as the User-Agent.
-                gdl_config.set(("extractor", category), "user-agent", "+chrome")
         except Exception:
-            pass
-        extractor.initialize()
+            cookie_path = None
+
+        category = getattr(extractor, "category", None)
+        with _GDL_CONFIG_LOCK:
+            gdl_config.set(("extractor",), "timeout", float(default_config.request_timeout_seconds))
+            gdl_config.set(("extractor",), "retries", int(default_config.max_retries))
+            try:
+                if category and cookie_path is not None:
+                    # Scope cookies to this site's extractor instead of leaking
+                    # one site's session to every gallery-dl request.
+                    gdl_config.set(("extractor", category), "cookies", str(cookie_path))
+                elif category:
+                    gdl_config.set(("extractor", category), "cookies", None)
+                if category in MERGED_VIDEO_CATEGORIES:
+                    gdl_config.set(("extractor", category), "videos", "merged")
+                if category == "twitter":
+                    # Twitter/X media metadata contains a poster image for videos.
+                    # Request it as a preview entry so the scan can attach it to the
+                    # video without an extra network request.
+                    gdl_config.set(("extractor", category), "previews", True)
+                if category in AUTH_HEAVY_CATEGORIES:
+                    # These sites reject gallery-dl's default non-browser UA on the
+                    # media endpoints even with valid cookies. The ``+`` prefix asks
+                    # gallery-dl for its built-in Chrome UA string; without it the
+                    # literal value "chrome" would be sent as the User-Agent.
+                    gdl_config.set(("extractor", category), "user-agent", "+chrome")
+            except Exception:
+                pass
+            extractor.initialize()
         log = getattr(extractor, "log", None)
         if log is not None and not hasattr(log, "traceback"):
             # gallery-dl's error paths call log.traceback, which only exists on
@@ -548,12 +574,12 @@ class GalleryDlProvider(BaseProvider):
         facebook_profile = (
             _facebook_profile_base(safe_url) if options.include_videos else None
         )
-        def _run_attempt(_cpath: str | None) -> Iterator[Post]:
+        def _run_attempt(_cpath: str | None, attempt_warn: WarningCallback) -> Iterator[Post]:
             if facebook_profile is not None and not cancel_event.is_set():
                 yield from self._facebook_profile_videos(
                     facebook_profile,
                     cancel_event,
-                    warn,
+                    attempt_warn,
                     on_page,
                     state,
                 )
@@ -561,14 +587,16 @@ class GalleryDlProvider(BaseProvider):
                 yield from self._discover(
                     safe_url,
                     cancel_event,
-                    warn,
+                    attempt_warn,
                     on_page,
                     state,
                     depth=0,
                 )
 
         try:
-            yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_attempt)
+            yield from self._run_with_cookie_failover(
+                safe_url, state, cancel_event, _run_attempt, on_warning=warn
+            )
         except (AuthenticationError, AuthorizationError) as exc:
             raise self._explain(parse_gallery_dl_error(exc, safe_url), safe_url) from exc
         except (NotFoundError, HttpError, NoExtractorError) as exc:

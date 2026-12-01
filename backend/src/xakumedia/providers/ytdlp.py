@@ -28,6 +28,7 @@ from ..exceptions.base import (
     ExtractionError,
     MediaUnavailableError,
     PrivateMediaError,
+    UnsupportedSourceError,
 )
 from ..extractors.video import (
     normalize_formats,
@@ -40,6 +41,7 @@ from ..models.url import ClassifiedUrl, UrlCategory
 from ..utils.security import validate_url_security
 from .base import (
     BaseProvider,
+    CookieAttemptWarnings,
     PageCallback,
     TotalCallback,
     extract_published_timestamp,
@@ -1492,29 +1494,43 @@ class YtDlpProvider(BaseProvider):
 
         cookie_paths: list[str | None] = list(self._candidate_cookie_paths(safe_url)) or [None]
         last_exc: Exception | None = None
+        last_attempt_warnings: CookieAttemptWarnings | None = None
         for idx, cpath in enumerate(cookie_paths):
             if cancel_event.is_set():
                 return
             emitted_any = False
+            attempt_warnings = CookieAttemptWarnings(warn)
             try:
-                for post in self._iter_posts_with_cookie(
-                    safe_url,
-                    url,
-                    options,
-                    cancel_event,
-                    on_page,
-                    warn,
-                    on_total,
-                    cookie_file_override=cpath,
-                ):
-                    emitted_any = True
-                    yield post
-                if emitted_any or idx + 1 >= len(cookie_paths):
+                with self._using_cookie_override(cpath):
+                    for post in self._iter_posts_with_cookie(
+                        safe_url,
+                        url,
+                        options,
+                        cancel_event,
+                        on_page,
+                        attempt_warnings,
+                        on_total,
+                        cookie_file_override=cpath,
+                    ):
+                        if not emitted_any:
+                            emitted_any = True
+                            attempt_warnings.activate_live()
+                        yield post
+                if emitted_any:
+                    attempt_warnings.activate_live()
                     return
+                last_attempt_warnings = attempt_warnings
+                if idx + 1 >= len(cookie_paths):
+                    attempt_warnings.flush()
+                    return
+            except UnsupportedSourceError:
+                raise
             except (ExtractionError, DownloadError, ExtractorError) as exc:
                 if emitted_any:
+                    attempt_warnings.activate_live()
                     raise
                 last_exc = exc
+                last_attempt_warnings = attempt_warnings
                 if idx + 1 < len(cookie_paths):
                     logger.info(
                         "yt-dlp cookie profile %d/%d failed for %s (%s); trying next profile.",
@@ -1524,7 +1540,10 @@ class YtDlpProvider(BaseProvider):
                         exc,
                     )
                     continue
+                attempt_warnings.flush()
                 raise
+        if last_attempt_warnings is not None:
+            last_attempt_warnings.flush()
         if last_exc is not None:
             raise last_exc
 

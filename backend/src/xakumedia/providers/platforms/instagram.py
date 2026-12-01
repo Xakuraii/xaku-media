@@ -887,7 +887,7 @@ class InstagramProvider(GalleryDlProvider):
             on_total(1, None)
 
         try:
-            def _run_attempt(cpath: str | None) -> Iterator[Post]:
+            def _run_attempt(cpath: str | None, warn: WarningCallback) -> Iterator[Post]:
                 seen_pks.clear()
                 seen_codes.clear()
                 state.visited.clear()
@@ -1071,7 +1071,9 @@ class InstagramProvider(GalleryDlProvider):
                         target.canonical_url, cancel_event, warn, on_page, state, depth=0
                     )
 
-            yield from self._run_with_cookie_failover(safe_url, state, cancel_event, _run_attempt)
+            yield from self._run_with_cookie_failover(
+                safe_url, state, cancel_event, _run_attempt, on_warning=warn
+            )
 
         except (AuthenticationError, AuthorizationError) as exc:
             raise self._explain(parse_gallery_dl_error(exc, safe_url), safe_url) from exc
