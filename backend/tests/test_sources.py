@@ -706,3 +706,45 @@ def test_repair_saved_facebook_sources_merges_legacy_suffixes(repo: MediaReposit
     assert set(merged_root.tags) == {"keep", "reels"}
     assert repo.get_source("fb-dup-2") is None
     assert repo.get_source("fb-sub-3").url == "https://www.facebook.com/sampleprofile"
+
+
+def test_tiktok_cover_rejected_and_metadata_avatar_used(repo: MediaRepository) -> None:
+    from xakumedia.sources.avatars import is_likely_video_cover_url
+    from xakumedia.sources.rescan import enrich_source_metadata
+
+    video_cover = "https://p16-sign-sg.tiktokcdn.com/tos-alisg-p-0037/abc~tplv-noop.image"
+    real_avatar = (
+        "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/"
+        "xyz~tplv-tiktokx-cropcenter:1080:1080.jpeg"
+    )
+    assert is_likely_video_cover_url(video_cover) is True
+    assert is_likely_video_cover_url(real_avatar) is False
+
+    item = MediaItem(
+        id="tt-item-1",
+        original_url="https://www.tiktok.com/@dorybbi/video/123",
+        media_type=MediaType.VIDEO,
+        source_url="https://www.tiktok.com/@dorybbi",
+        author="dorybbi",
+        thumbnail_url=video_cover,
+        metadata_extra={"author_avatar": real_avatar},
+    )
+    repo.save_scan_result(
+        ClassifiedUrl(
+            raw_url="https://www.tiktok.com/@dorybbi",
+            normalized_url="https://www.tiktok.com/@dorybbi",
+            category=UrlCategory.CHANNEL,
+        ),
+        [item],
+    )
+
+    saved = SavedSource(
+        id="tt-src-1",
+        url="https://www.tiktok.com/@dorybbi",
+        title="@dorybbi",
+        platform="Tiktok",
+        author="dorybbi",
+        thumbnail_url=video_cover,
+    )
+    enriched = enrich_source_metadata(saved, repo, fetch_remote=False)
+    assert enriched.thumbnail_url == real_avatar

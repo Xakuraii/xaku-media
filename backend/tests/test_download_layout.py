@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from xakumedia.downloader.layout import destination_directory, platform_folder
+from xakumedia.downloader.layout import destination_directory, platform_folder, user_folder
 from xakumedia.models.media import MediaItem, MediaType
 
 
@@ -207,3 +207,28 @@ def test_short_host_aliases_map_to_canonical_platform_folders(tmp_path: Path) ->
 
     assert platform_folder(fb_watch) == "Facebook"
     assert platform_folder(ig_short) == "Instagram"
+
+
+def test_facebook_user_folder_reuses_existing_legacy_display_name_directory(tmp_path: Path) -> None:
+    legacy_dir = tmp_path / "Facebook" / "NI CH" / "Videos"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "NI_CH-vdo-1.mp4").write_bytes(b"video")
+
+    new_item = MediaItem(
+        id="fb-1",
+        original_url="https://scontent.example.com/2.jpg",
+        media_type=MediaType.IMAGE,
+        provider="gallerydl",
+        extractor="facebook",
+        source_url="https://www.facebook.com/slkemneakag66",
+        author="slkemneakag66",
+        metadata_extra={
+            "profile_slug": "slkemneakag66",
+            "author_display_name": "NI CH",
+        },
+    )
+
+    assert user_folder(new_item, base_dir=tmp_path) == "NI CH"
+    assert destination_directory(new_item, tmp_path) == (
+        tmp_path / "Facebook" / "NI CH" / "Images"
+    )

@@ -34,6 +34,7 @@ from .avatars import (
     cache_avatar_image,
     fetch_profile_avatar_url,
     get_cached_avatar_path,
+    is_likely_video_cover_url,
 )
 
 logger = get_logger("sources.rescan")
@@ -155,9 +156,34 @@ def infer_source_identity(url: str) -> tuple[str | None, str | None]:
 
 
 def _lookup_cached_avatar(repo: MediaRepository, url: str, author: str | None) -> str | None:
-    """Return a known thumbnail/avatar URL from local SQLite history when available."""
+    """Return a known profile avatar URL from local SQLite history when available."""
     try:
+        is_tt = "tiktok.com" in (url or "").lower()
         with get_db_session(repo.db_path) as conn:
+            # Prefer explicit creator avatar stored in metadata_extra over random post thumbs
+            for where_clause, param_tuple in (
+                ("(source_url = ? OR post_url = ?)", (url, url)),
+                ("LOWER(author) = LOWER(?)", (author,)) if author else (None, None),
+            ):
+                if not where_clause or param_tuple is None:
+                    continue
+                av_rows = conn.execute(
+                    f"""
+                    SELECT json_extract(metadata_extra_json, '$.author_avatar') AS av
+                    FROM media_items
+                    WHERE {where_clause}
+                      AND metadata_extra_json LIKE '%author_avatar%'
+                    ORDER BY created_at DESC LIMIT 15
+                    """,
+                    param_tuple,
+                ).fetchall()
+                for row in av_rows:
+                    av = row["av"]
+                    if _is_usable_avatar_url(av) and (
+                        not is_tt or not is_likely_video_cover_url(av)
+                    ):
+                        return str(av)
+
             rows = conn.execute(
                 """
                 SELECT thumbnail_url,
@@ -178,7 +204,9 @@ def _lookup_cached_avatar(repo: MediaRepository, url: str, author: str | None) -
             ).fetchall()
             for row in rows:
                 for candidate in (row["thumbnail_url"], row["img_url"]):
-                    if _is_usable_avatar_url(candidate):
+                    if _is_usable_avatar_url(candidate) and (
+                        not is_tt or not is_likely_video_cover_url(candidate)
+                    ):
                         return str(candidate)
             if author:
                 rows = conn.execute(
@@ -201,7 +229,9 @@ def _lookup_cached_avatar(repo: MediaRepository, url: str, author: str | None) -
                 ).fetchall()
                 for row in rows:
                     for candidate in (row["thumbnail_url"], row["img_url"]):
-                        if _is_usable_avatar_url(candidate):
+                        if _is_usable_avatar_url(candidate) and (
+                            not is_tt or not is_likely_video_cover_url(candidate)
+                        ):
                             return str(candidate)
     except Exception:
         pass
@@ -263,7 +293,10 @@ def enrich_source_metadata(
                 f"@{source.author}" if not source.author.startswith("@") else source.author
             )
 
-    if not _is_usable_avatar_url(source.thumbnail_url):
+    is_tt = "tiktok.com" in (source.url or "").lower()
+    if not _is_usable_avatar_url(source.thumbnail_url) or (
+        is_tt and is_likely_video_cover_url(source.thumbnail_url)
+    ):
         source.thumbnail_url = None
 
     if not source.thumbnail_url:
@@ -519,7 +552,10 @@ def incremental_rescan_source(
         ),
         None,
     )
-    fresh_avatar = author_avatar or _fetch_page_avatar(source.url) or first_thumb
+    is_tt_source = "tiktok.com" in (source.url or "").lower()
+    fresh_avatar = author_avatar or _fetch_page_avatar(source.url)
+    if not fresh_avatar and not is_tt_source and not _is_usable_avatar_url(source.thumbnail_url):
+        fresh_avatar = first_thumb
     first_author = next(
         (item.author for item in discovered_items if item.author and item.author != "media"),
         None,

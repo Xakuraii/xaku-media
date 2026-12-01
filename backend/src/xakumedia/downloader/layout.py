@@ -17,7 +17,9 @@ never scatter into one-off directories.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from ..core.config import default_config
@@ -134,9 +136,127 @@ def platform_folder(media_item: MediaItem) -> str:
     return "Others"
 
 
-def user_folder(media_item: MediaItem) -> str:
-    """Return the sanitized author folder name for the media item."""
-    return sanitize_username(media_item.author or "media")
+_FB_RESERVED_PATH_SEGMENTS = frozenset(
+    {
+        "watch",
+        "reel",
+        "reels",
+        "share",
+        "photo",
+        "photos",
+        "video",
+        "videos",
+        "stories",
+        "story",
+        "groups",
+        "events",
+        "marketplace",
+        "gaming",
+        "profile.php",
+        "permalink.php",
+        "story.php",
+        "ajax",
+        "plugins",
+        "sharer",
+        "media",
+    }
+)
+
+
+def _dir_has_entries(path: Path) -> bool:
+    try:
+        if not path.is_dir():
+            return False
+        with os.scandir(path) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
+
+
+def _extract_fb_url_slug(url: str | None) -> str | None:
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if not (
+        host == "facebook.com"
+        or host.endswith(".facebook.com")
+        or host in ("fb.com", "fb.watch")
+    ):
+        return None
+    segs = [seg for seg in (parts.path or "").split("/") if seg]
+    if not segs:
+        return None
+    first = segs[0]
+    if first.lower() in _FB_RESERVED_PATH_SEGMENTS:
+        return None
+    if len(segs) >= 2 and segs[0].lower() == "people":
+        return segs[1]
+    return first
+
+
+def _facebook_folder_candidates(media_item: MediaItem, primary: str) -> list[str]:
+    extra = media_item.metadata_extra or {}
+    candidates: list[str] = [primary]
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in _FB_RESERVED_PATH_SEGMENTS:
+            return
+        safe = sanitize_username(cleaned, fallback="")
+        if safe and safe not in candidates:
+            candidates.append(safe)
+
+    _add(extra.get("profile_slug"))
+    _add(_extract_fb_url_slug(media_item.source_url))
+    _add(_extract_fb_url_slug(media_item.post_url))
+    _add(extra.get("author_display_name"))
+    return candidates
+
+
+def user_folder(media_item: MediaItem, base_dir: Path | str | None = None) -> str:
+    """Return the sanitized author folder name for the media item.
+
+    For Facebook creators whose past downloads used either their vanity slug or
+    display name, reuses an existing non-empty folder under ``<root>/Facebook``
+    so one creator does not split across two directories.
+    """
+    primary = sanitize_username(media_item.author or "media")
+    if platform_key(media_item) != "facebook":
+        return primary
+
+    candidates = _facebook_folder_candidates(media_item, primary)
+    if len(candidates) <= 1:
+        return primary
+
+    root = Path(base_dir) if base_dir else default_config.download_dir
+    plat_dir = root / platform_folder(media_item)
+    if not plat_dir.is_dir():
+        return primary
+
+    if _dir_has_entries(plat_dir / primary):
+        return primary
+
+    try:
+        existing_dirs = {
+            entry.name.lower(): entry
+            for entry in os.scandir(plat_dir)
+            if entry.is_dir()
+        }
+    except OSError:
+        return primary
+
+    for candidate in candidates:
+        matched = existing_dirs.get(candidate.lower())
+        if matched and _dir_has_entries(Path(matched.path)):
+            return matched.name
+
+    return primary
 
 
 def media_kind_folder(media_item: MediaItem) -> str:
@@ -154,7 +274,7 @@ def destination_directory(media_item: MediaItem, base_dir: Path | str | None = N
     return (
         root
         / platform_folder(media_item)
-        / user_folder(media_item)
+        / user_folder(media_item, base_dir=root)
         / media_kind_folder(media_item)
     )
 

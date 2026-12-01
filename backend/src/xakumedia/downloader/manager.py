@@ -540,7 +540,8 @@ class DownloadManager:
             if dest_override:
                 dest = Path(dest_override)
             else:
-                username = user_folder(media_item)
+                resolved_base = Path(target_dir) if target_dir else None
+                username = user_folder(media_item, base_dir=resolved_base)
                 is_image = media_item.media_type == MediaType.IMAGE
 
                 ext = "jpg" if is_image else "mp4"
