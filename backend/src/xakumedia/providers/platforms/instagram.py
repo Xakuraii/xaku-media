@@ -29,6 +29,7 @@ from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
 from ..base import (
     PageCallback,
+    StageProgressTracker,
     TotalCallback,
     WarningCallback,
     extract_published_timestamp,
@@ -908,26 +909,28 @@ class InstagramProvider(GalleryDlProvider):
             elif target.scope == "profile" and target.username:
                 extractor = self._prepare_extractor(f"{target.canonical_url}posts/")
                 # Warm user resolution cleanly before iterating tabs.
-                extractor.api.user(target.username)
-
-                yield from self._iter_profile_posts_tab(
-                    extractor,
-                    target.username,
-                    source_url=target.canonical_url,
-                    options=options,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    on_page=on_page,
-                    state=state,
-                    seen_pks=seen_pks,
-                    seen_codes=seen_codes,
+                user_info = extractor.api.user(target.username)
+                ig_media_count = (
+                    user_info.get("media_count")
+                    if isinstance(user_info, dict) and isinstance(user_info.get("media_count"), int)
+                    else None
                 )
-                if (
-                    options.include_videos
-                    and not cancel_event.is_set()
-                    and not state.limit_reached()
-                ):
-                    yield from self._iter_profile_reels_tab(
+                if on_total is not None and ig_media_count and ig_media_count > 0:
+                    cap = (
+                        min(ig_media_count, options.max_posts)
+                        if options.max_posts
+                        else ig_media_count
+                    )
+                    on_total(cap, None)
+                ig_stages: list[tuple[str, float]] = [("posts", 50.0)]
+                if options.include_videos:
+                    ig_stages.append(("reels", 22.0))
+                ig_stages.extend([("stories", 10.0), ("highlights", 18.0)])
+                tracker = StageProgressTracker(ig_stages, on_total, options=options)
+
+                yield from tracker.track(
+                    "posts",
+                    self._iter_profile_posts_tab(
                         extractor,
                         target.username,
                         source_url=target.canonical_url,
@@ -938,30 +941,61 @@ class InstagramProvider(GalleryDlProvider):
                         state=state,
                         seen_pks=seen_pks,
                         seen_codes=seen_codes,
+                    ),
+                    state,
+                )
+                if (
+                    options.include_videos
+                    and not cancel_event.is_set()
+                    and not state.limit_reached()
+                ):
+                    yield from tracker.track(
+                        "reels",
+                        self._iter_profile_reels_tab(
+                            extractor,
+                            target.username,
+                            source_url=target.canonical_url,
+                            options=options,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            seen_pks=seen_pks,
+                            seen_codes=seen_codes,
+                        ),
+                        state,
                     )
                 if not cancel_event.is_set() and not state.limit_reached():
-                    yield from self._iter_profile_stories(
-                        extractor,
-                        target.username,
-                        source_url=target.canonical_url,
-                        options=options,
-                        cancel_event=cancel_event,
-                        warn=warn,
-                        state=state,
-                        seen_pks=seen_pks,
-                        best_effort=True,
+                    yield from tracker.track(
+                        "stories",
+                        self._iter_profile_stories(
+                            extractor,
+                            target.username,
+                            source_url=target.canonical_url,
+                            options=options,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            state=state,
+                            seen_pks=seen_pks,
+                            best_effort=True,
+                        ),
+                        state,
                     )
                 if not cancel_event.is_set() and not state.limit_reached():
-                    yield from self._iter_profile_highlights(
-                        extractor,
-                        target.username,
-                        source_url=target.canonical_url,
-                        options=options,
-                        cancel_event=cancel_event,
-                        warn=warn,
-                        state=state,
-                        seen_pks=seen_pks,
-                        best_effort=True,
+                    yield from tracker.track(
+                        "highlights",
+                        self._iter_profile_highlights(
+                            extractor,
+                            target.username,
+                            source_url=target.canonical_url,
+                            options=options,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            state=state,
+                            seen_pks=seen_pks,
+                            best_effort=True,
+                        ),
+                        state,
                     )
 
             elif target.scope == "reels" and target.username:

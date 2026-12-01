@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Bookmark, Check, Eye, Loader2, Trash2, X } from "lucide-react";
 import { explainScanFailure } from "./errors";
 import type { JobEntry } from "./types";
-import { hostOf, statusTone } from "./utils";
+import { computeScanProgress, hostOf, statusTone } from "./utils";
 
 function formatElapsed(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
@@ -16,39 +16,7 @@ function formatElapsed(seconds: number): string {
 }
 
 function progressFor(entry: JobEntry, now: number) {
-  const { snapshot } = entry;
-  const running = snapshot.status === "running" || snapshot.status === "queued";
-  const started = snapshot.started_at ? Date.parse(snapshot.started_at) : null;
-  const finished = snapshot.finished_at ? Date.parse(snapshot.finished_at) : null;
-  const elapsed = started ? Math.max(0, ((finished ?? now) - started) / 1000) : 0;
-  const maxMedia = snapshot.options?.max_media ?? null;
-  const maxPosts = snapshot.options?.max_posts ?? null;
-  const totalMedia = snapshot.progress.total_media ?? null;
-  const totalPosts = snapshot.progress.total_posts ?? null;
-  const totalPages = snapshot.progress.total_pages ?? null;
-
-  // Only a provider-reported collection size is a real denominator. A scan
-  // limit is a stopping rule, not a target, so using it would show a bar stuck
-  // at the cap percentage until the scan ends.
-  let percent: number | null = null;
-  if (!running) percent = 100;
-  else if (totalMedia && totalMedia > 0) {
-    percent = Math.min(99, Math.round((snapshot.progress.media_discovered / totalMedia) * 100));
-  } else if (totalPosts && totalPosts > 0) {
-    percent = Math.min(99, Math.round((snapshot.progress.posts_discovered / totalPosts) * 100));
-  }
-
-  const target =
-    totalMedia && totalMedia > 0
-      ? `${totalMedia} media`
-      : totalPosts && totalPosts > 0
-        ? `${totalPosts} posts`
-        : maxMedia && maxMedia > 0
-          ? `limit ${maxMedia} media`
-          : maxPosts && maxPosts > 0
-            ? `limit ${maxPosts} posts`
-            : null;
-  return { running, elapsed, percent, target, totalPages };
+  return computeScanProgress(entry.snapshot, now);
 }
 
 interface JobStatusListProps {
@@ -238,7 +206,7 @@ export function JobStatusList({
                   {progress.running
                     ? progress.percent === null
                       ? `${snapshot.progress.phase === "hydrating" ? "hydrating" : "discovering"}…`
-                      : `${progress.percent}%${progress.target ? ` of ${progress.target}` : ""}`
+                      : `${progress.percent}%${progress.stageLabel ? ` · ${progress.stageLabel}` : ""}${progress.target ? ` of ${progress.target}` : ""}`
                     : `${snapshot.stop_reason || snapshot.status}${progress.target ? ` · ${progress.target}` : ""}`}
                 </span>
                 <span>

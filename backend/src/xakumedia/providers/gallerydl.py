@@ -236,6 +236,7 @@ class _DiscoveryState:
     posts_emitted: int = 0
     page_reported: bool = False
     visited: set[str] = field(default_factory=set)
+    progress_tracker: Any = None
 
     def post_limit_reached(self) -> bool:
         return self.options.max_posts is not None and self.posts_emitted >= self.options.max_posts

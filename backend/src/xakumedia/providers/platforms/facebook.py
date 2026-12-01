@@ -24,6 +24,7 @@ from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
 from ..base import (
     PageCallback,
+    StageProgressTracker,
     TotalCallback,
     WarningCallback,
     host_of,
@@ -1226,8 +1227,11 @@ class FacebookProvider(GalleryDlProvider):
         *,
         fallback_author: str = "facebook",
         warn: WarningCallback | None = None,
+        attempted_urls: set[str] | None = None,
     ) -> list[Post]:
         """Extract all streams/resolutions for one Facebook reel/video URL."""
+        if attempted_urls is not None:
+            attempted_urls.add(video_url.rstrip("/"))
         try:
             resp = extractor.request(video_url, fatal=False)
             html_text = getattr(resp, "text", "") or ""
@@ -1236,6 +1240,8 @@ class FacebookProvider(GalleryDlProvider):
             html_text = ""
             final_url = video_url
             logger.debug("Direct Facebook video fetch failed for %s: %s", video_url, exc)
+        if attempted_urls is not None and final_url:
+            attempted_urls.add(final_url.rstrip("/"))
 
         formats: list[MediaFormatInfo] = []
         duration: float | None = None
@@ -1284,6 +1290,23 @@ class FacebookProvider(GalleryDlProvider):
                         formats = parsed_fmts
                         duration = parsed_dur
                         break
+
+            # Fallback: target-scoped JSON delivery manifest_xml (for newer Watch/Reel pages)
+            if not formats and video_id and '"manifest_xml":"' in html_text:
+                vdr_pat = (
+                    rf'"(?:id|video_id)":"{re.escape(video_id)}"[\s\S]{{0,6000}}?'
+                    r'"manifest_xml":"((?:\\u003C|<)\?xml[\s\S]{50,80000}?)"'
+                )
+                m_vdr = re.search(vdr_pat, html_text)
+                if m_vdr:
+                    try:
+                        xml_str = json.loads(f'"{m_vdr.group(1)}"')
+                        parsed_fmts, parsed_dur = parse_facebook_dash_mpd(xml_str)
+                        if parsed_fmts:
+                            formats = parsed_fmts
+                            duration = parsed_dur
+                    except Exception:
+                        pass
 
             # Add progressive browser_native_hd_url / sd_url fallbacks
             existing_urls = {f.url for f in formats}
@@ -1431,6 +1454,17 @@ class FacebookProvider(GalleryDlProvider):
                 e for e in (initial_conn.get("edges") or []) if isinstance(e, dict)
             ]
             if init_edges:
+                if state.progress_tracker is not None:
+                    stage_key = (
+                        "videos"
+                        if label == "videos_by"
+                        else "photos"
+                        if label == "tagged photos"
+                        else "albums"
+                        if label == "album"
+                        else label
+                    )
+                    state.progress_tracker.advance(stage_key, 0.2)
                 yield init_edges
 
         pinfo_init = (initial_conn or {}).get("page_info") or {}
@@ -1472,6 +1506,17 @@ class FacebookProvider(GalleryDlProvider):
 
         while has_next and not cancel_event.is_set() and not state.limit_reached():
             page_index += 1
+            if state.progress_tracker is not None:
+                stage_key = (
+                    "videos"
+                    if label == "videos_by"
+                    else "photos"
+                    if label == "tagged photos"
+                    else "albums"
+                    if label == "album"
+                    else label
+                )
+                state.progress_tracker.advance(stage_key, page_index / (page_index + 3.0))
             if resume_state is not None:
                 resume_state["cursor"] = cursor
 
@@ -1778,18 +1823,22 @@ class FacebookProvider(GalleryDlProvider):
 
         def _fetch_one(vid: str, ex: Any) -> tuple[list[Post], list[str]]:
             local_warns: list[str] = []
+            tried: set[str] = set()
             posts = self._extract_single_facebook_video(
                 f"https://www.facebook.com/watch/?v={vid}",
                 ex,
                 fallback_author=author_fallback,
                 warn=local_warns.append,
+                attempted_urls=tried,
             )
-            if not posts:
+            reel_url = f"https://www.facebook.com/reel/{vid}"
+            if not posts and reel_url.rstrip("/") not in tried:
                 posts = self._extract_single_facebook_video(
-                    f"https://www.facebook.com/reel/{vid}",
+                    reel_url,
                     ex,
                     fallback_author=author_fallback,
                     warn=local_warns.append,
+                    attempted_urls=tried,
                 )
             return posts, local_warns
 
@@ -1799,15 +1848,23 @@ class FacebookProvider(GalleryDlProvider):
             and getattr(extractor, "cookies", None) is not None
         )
         if not use_parallel:
-            for vid in pending:
+            for idx, vid in enumerate(pending, 1):
                 if cancel_event.is_set() or state.limit_reached():
                     return
                 posts, local_warns = _fetch_one(vid, extractor)
+                if state.progress_tracker is not None and (posts or idx == len(pending)):
+                    state.progress_tracker.advance(
+                        "videos",
+                        idx / max(1, len(pending)),
+                        activate=bool(posts or state.posts_emitted),
+                    )
                 for w_msg in local_warns:
                     warn(w_msg)
                 for post in posts:
                     state.posts_emitted += 1
                     state.media_count += len(post.media_items)
+                    if state.progress_tracker is not None:
+                        state.progress_tracker.note_emitted(state.posts_emitted, state.media_count)
                     yield post
             return
 
@@ -1854,13 +1911,20 @@ class FacebookProvider(GalleryDlProvider):
                     return
                 batch = pending[start : start + batch_size]
                 futures = [pool.submit(_fetch_one, vid, worker_ex) for vid in batch]
-                for fut in futures:
+                for offset, fut in enumerate(futures, 1):
                     if cancel_event.is_set() or state.limit_reached():
                         return
                     try:
                         posts, local_warns = fut.result()
                     except Exception:
                         continue
+                    done_count = start + offset
+                    if state.progress_tracker is not None and (posts or done_count == len(pending)):
+                        state.progress_tracker.advance(
+                            "videos",
+                            done_count / max(1, len(pending)),
+                            activate=bool(posts or state.posts_emitted),
+                        )
                     for w_msg in local_warns:
                         warn(w_msg)
                     for post in posts:
@@ -1868,6 +1932,10 @@ class FacebookProvider(GalleryDlProvider):
                             return
                         state.posts_emitted += 1
                         state.media_count += len(post.media_items)
+                        if state.progress_tracker is not None:
+                            state.progress_tracker.note_emitted(
+                                state.posts_emitted, state.media_count
+                            )
                         yield post
 
     def _iter_paginated_videos(
@@ -2357,6 +2425,7 @@ class FacebookProvider(GalleryDlProvider):
                 for k in (
                     "profile_tile_sections",
                     "highlight_units_section",
+                    "featured_highlights",
                     "StoryHighlightContainer",
                     "ProfileTileViewFeaturedHighlightsRenderer",
                 )
@@ -2587,6 +2656,8 @@ class FacebookProvider(GalleryDlProvider):
                 if on_page is not None:
                     on_page(idx, len(bucket_ids))
                     state.page_reported = True
+                if state.progress_tracker is not None:
+                    state.progress_tracker.advance("highlights", idx / len(bucket_ids))
                 yield from self._iter_story_bucket_posts(
                     bucket_id,
                     extractor,
@@ -2679,6 +2750,8 @@ class FacebookProvider(GalleryDlProvider):
                     if on_page is not None:
                         on_page(idx, len(bucket_ids))
                         state.page_reported = True
+                    if state.progress_tracker is not None:
+                        state.progress_tracker.advance("highlights", idx / len(bucket_ids))
                     try:
                         bucket_posts, bucket_warns = fut.result()
                     except Exception as exc:
@@ -3001,6 +3074,7 @@ class FacebookProvider(GalleryDlProvider):
                 gql_photo_count = 0
                 edges_seen = 0
                 gql_had_warning = False
+                clean_empty_photos = False
 
                 def _photos_warn(msg: str) -> None:
                     nonlocal gql_had_warning
@@ -3026,6 +3100,11 @@ class FacebookProvider(GalleryDlProvider):
                                 conn_keys=("pageItems",),
                             )
                         if conn and col_id:
+                            init_pinfo = conn.get("page_info") if isinstance(conn, dict) else None
+                            clean_empty_photos = (
+                                isinstance(init_pinfo, dict)
+                                and init_pinfo.get("has_next_page") is False
+                            )
                             base_vars = {
                                 k: v
                                 for k, v in preload_vars.items()
@@ -3074,7 +3153,9 @@ class FacebookProvider(GalleryDlProvider):
                         warn(f"Facebook older photos pagination failed: {exc}")
                 if is_primary_tab and photos_status is not None:
                     photos_status["count"] = gql_photo_count
-                    photos_status["complete"] = edges_seen > 0 and not gql_had_warning
+                    photos_status["complete"] = (
+                        edges_seen > 0 or clean_empty_photos
+                    ) and not gql_had_warning
 
         if include_albums_tab and not cancel_event.is_set() and not state.limit_reached():
             albums_url = f"{profile_base}/photos_albums"
@@ -3454,6 +3535,8 @@ class FacebookProvider(GalleryDlProvider):
             if on_page is not None:
                 on_page(page_index)
                 state.page_reported = True
+            if state.progress_tracker is not None:
+                state.progress_tracker.advance("timeline", page_index / (page_index + 4.0))
 
             for media, node_ts, owner_name in _collect_own_timeline_nodes(current_chunks):
                 if cancel_event.is_set() or state.limit_reached():
@@ -3660,6 +3743,21 @@ class FacebookProvider(GalleryDlProvider):
 
         if target.scope in ("reels", "videos", "profile") and target.profile_base:
             seen_photo_keys: set[str] = set()
+            if target.scope == "profile":
+                stages: list[tuple[str, float]] = []
+                if options.include_videos:
+                    stages.extend([("reels", 14.0), ("videos", 14.0)])
+                stages.append(("highlights", 22.0))
+                if options.include_images:
+                    stages.extend([("photos", 32.0), ("albums", 11.0)])
+                stages.append(("timeline", 6.0))
+            elif target.scope == "reels":
+                stages = [("reels", 100.0)]
+            else:
+                stages = [("videos", 100.0)]
+            tracker = StageProgressTracker(stages, on_total, options=options)
+            state.progress_tracker = tracker
+
             extractor = self._warm_facebook_session(target.profile_base)
             if getattr(extractor, "_xaku_session_expired", False):
                 warn(
@@ -3670,24 +3768,32 @@ class FacebookProvider(GalleryDlProvider):
 
             if options.include_videos:
                 if target.scope in ("reels", "profile"):
-                    yield from self._iter_paginated_reels(
-                        target.profile_base,
-                        extractor,
-                        cancel_event,
-                        warn,
-                        on_page,
+                    yield from tracker.track(
+                        "reels",
+                        self._iter_paginated_reels(
+                            target.profile_base,
+                            extractor,
+                            cancel_event,
+                            warn,
+                            on_page,
+                            state,
+                            seen_video_ids,
+                        ),
                         state,
-                        seen_video_ids,
                     )
                 if target.scope in ("videos", "profile") and not state.limit_reached():
-                    yield from self._iter_paginated_videos(
-                        target.profile_base,
-                        extractor,
-                        cancel_event,
-                        warn,
-                        on_page,
+                    yield from tracker.track(
+                        "videos",
+                        self._iter_paginated_videos(
+                            target.profile_base,
+                            extractor,
+                            cancel_event,
+                            warn,
+                            on_page,
+                            state,
+                            seen_video_ids,
+                        ),
                         state,
-                        seen_video_ids,
                     )
 
             if (
@@ -3696,31 +3802,39 @@ class FacebookProvider(GalleryDlProvider):
                 and not state.limit_reached()
             ):
                 try:
-                    yield from self._iter_profile_highlights(
-                        target.profile_base,
-                        extractor,
-                        options=options,
-                        cancel_event=cancel_event,
-                        warn=warn,
-                        on_page=on_page,
-                        state=state,
-                        seen_video_ids=seen_video_ids,
+                    yield from tracker.track(
+                        "highlights",
+                        self._iter_profile_highlights(
+                            target.profile_base,
+                            extractor,
+                            options=options,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            seen_video_ids=seen_video_ids,
+                        ),
+                        state,
                     )
                 except Exception as exc:
                     logger.debug("Facebook highlights skipped for %s: %s", target.profile_base, exc)
 
             if target.scope == "profile" and options.include_images and not state.limit_reached():
-                yield from self._iter_profile_photos_and_albums(
-                    target.profile_base,
-                    include_photos_tab=True,
-                    include_albums_tab=True,
-                    include_avatar=True,
-                    cancel_event=cancel_event,
-                    warn=warn,
-                    on_page=on_page,
-                    state=state,
-                    extractor=extractor,
-                    seen_photo_keys=seen_photo_keys,
+                yield from tracker.track(
+                    "photos",
+                    self._iter_profile_photos_and_albums(
+                        target.profile_base,
+                        include_photos_tab=True,
+                        include_albums_tab=True,
+                        include_avatar=True,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        on_page=on_page,
+                        state=state,
+                        extractor=extractor,
+                        seen_photo_keys=seen_photo_keys,
+                    ),
+                    state,
                 )
 
             if (
@@ -3729,16 +3843,20 @@ class FacebookProvider(GalleryDlProvider):
                 and not state.limit_reached()
             ):
                 try:
-                    yield from self._iter_profile_timeline_media(
-                        target.profile_base,
-                        extractor,
-                        options=options,
-                        cancel_event=cancel_event,
-                        warn=warn,
-                        on_page=on_page,
-                        state=state,
-                        seen_video_ids=seen_video_ids,
-                        seen_photo_keys=seen_photo_keys,
+                    yield from tracker.track(
+                        "timeline",
+                        self._iter_profile_timeline_media(
+                            target.profile_base,
+                            extractor,
+                            options=options,
+                            cancel_event=cancel_event,
+                            warn=warn,
+                            on_page=on_page,
+                            state=state,
+                            seen_video_ids=seen_video_ids,
+                            seen_photo_keys=seen_photo_keys,
+                        ),
+                        state,
                     )
                 except Exception as exc:
                     logger.debug(
@@ -3753,15 +3871,21 @@ class FacebookProvider(GalleryDlProvider):
 
         if target.scope == "photos" and target.profile_base and options.include_images:
             albums_only = target.canonical_gallery_url.rstrip("/").endswith("/photos_albums")
-            yield from self._iter_profile_photos_and_albums(
-                target.profile_base,
-                include_photos_tab=not albums_only,
-                include_albums_tab=True,
-                include_avatar=False,
-                cancel_event=cancel_event,
-                warn=warn,
-                on_page=on_page,
-                state=state,
+            tracker = StageProgressTracker([("photos", 100.0)], on_total, options=options)
+            state.progress_tracker = tracker
+            yield from tracker.track(
+                "photos",
+                self._iter_profile_photos_and_albums(
+                    target.profile_base,
+                    include_photos_tab=not albums_only,
+                    include_albums_tab=True,
+                    include_avatar=False,
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    on_page=on_page,
+                    state=state,
+                ),
+                state,
             )
             if state.posts_emitted == 0:
                 raise self._no_media_error(safe_url)
@@ -3773,19 +3897,25 @@ class FacebookProvider(GalleryDlProvider):
             and "/media/set/" in target.canonical_gallery_url
             and "set=a." in target.canonical_gallery_url
         ):
+            tracker = StageProgressTracker([("albums", 100.0)], on_total, options=options)
+            state.progress_tracker = tracker
             extractor = self._warm_facebook_session(target.canonical_gallery_url)
             album_st: dict[str, Any] = {"count": 0, "complete": False}
             seen_album_photos: set[str] = set()
-            for post in self._iter_paginated_album_photos(
-                target.canonical_gallery_url,
-                extractor=extractor,
-                author_fallback="facebook",
-                cancel_event=cancel_event,
-                warn=warn,
-                on_page=on_page,
-                state=state,
-                seen_photo_keys=seen_album_photos,
-                album_status=album_st,
+            for post in tracker.track(
+                "albums",
+                self._iter_paginated_album_photos(
+                    target.canonical_gallery_url,
+                    extractor=extractor,
+                    author_fallback="facebook",
+                    cancel_event=cancel_event,
+                    warn=warn,
+                    on_page=on_page,
+                    state=state,
+                    seen_photo_keys=seen_album_photos,
+                    album_status=album_st,
+                ),
+                state,
             ):
                 yield post
             if album_st["complete"]:

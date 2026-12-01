@@ -1,6 +1,7 @@
 import type {
   DiscoveredMediaItem,
   MediaFormatInfoPayload,
+  ScanJobSnapshot,
   ScanProgressPayload,
 } from "../../../../desktop/shared/types";
 import type { MediaFilter, PostWithScan } from "./types";
@@ -17,6 +18,8 @@ export const EMPTY_PROGRESS: ScanProgressPayload = {
   total_posts: null,
   total_media: null,
   total_pages: null,
+  percent: null,
+  stage_label: null,
   phase: "discovering",
 };
 
@@ -281,4 +284,56 @@ export function orderItemsOldestFirst(items: DiscoveredMediaItem[]): DiscoveredM
   }
 
   return groups.flatMap((g) => g.items);
+}
+
+export function computeScanProgress(snapshot: ScanJobSnapshot, now: number) {
+  const running = snapshot.status === "running" || snapshot.status === "queued";
+  const started = snapshot.started_at ? Date.parse(snapshot.started_at) : null;
+  const finished = snapshot.finished_at ? Date.parse(snapshot.finished_at) : null;
+  const elapsed = started ? Math.max(0, ((finished ?? now) - started) / 1000) : 0;
+  const maxMedia = snapshot.options?.max_media ?? null;
+  const maxPosts = snapshot.options?.max_posts ?? null;
+  const totalMedia = snapshot.progress.total_media ?? null;
+  const totalPosts = snapshot.progress.total_posts ?? null;
+  const totalPages = snapshot.progress.total_pages ?? null;
+  const reportedPercent = snapshot.progress.percent ?? null;
+  const stageLabel = snapshot.progress.stage_label ?? null;
+
+  let percent: number | null = null;
+  if (!running) percent = 100;
+  else if (
+    totalMedia &&
+    totalMedia > 0 &&
+    (snapshot.progress.media_discovered > 0 || snapshot.progress.phase === "hydrating")
+  ) {
+    percent = Math.min(99, Math.round((snapshot.progress.media_discovered / totalMedia) * 100));
+  } else if (
+    totalPosts &&
+    totalPosts > 0 &&
+    (snapshot.progress.posts_discovered > 0 || snapshot.progress.phase === "hydrating")
+  ) {
+    percent = Math.min(99, Math.round((snapshot.progress.posts_discovered / totalPosts) * 100));
+  } else if (reportedPercent !== null && reportedPercent >= 0) {
+    percent = Math.min(99, Math.max(0, Math.round(reportedPercent)));
+  } else if (
+    totalPages &&
+    totalPages > 0 &&
+    snapshot.progress.pages_fetched > 0 &&
+    snapshot.progress.pages_fetched <= totalPages &&
+    (snapshot.progress.posts_discovered > 0 || snapshot.progress.phase === "hydrating")
+  ) {
+    percent = Math.min(99, Math.round((snapshot.progress.pages_fetched / totalPages) * 100));
+  }
+
+  const target =
+    totalMedia && totalMedia > 0
+      ? `${totalMedia} media`
+      : totalPosts && totalPosts > 0
+        ? `${totalPosts} posts`
+        : maxMedia && maxMedia > 0
+          ? `limit ${maxMedia} media`
+          : maxPosts && maxPosts > 0
+            ? `limit ${maxPosts} posts`
+            : null;
+  return { running, elapsed, percent, target, totalPages, stageLabel };
 }

@@ -357,3 +357,47 @@ def test_on_page_clears_stale_total_pages_when_stage_omits_total(fake_manager, m
     job_holder["job"] = job
     gate.set()
     _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+
+
+def test_stage_progress_tracker_monotonic_until_completion(fake_manager, monkeypatch) -> None:
+    """Multi-stage providers stay indeterminate until work activates, then climb to 100%."""
+    import threading
+
+    from xakumedia.providers.base import StageProgressTracker
+
+    manager, _ = fake_manager
+    gate = threading.Event()
+    job_holder: dict[str, dict] = {}
+
+    class TrackedProvider(FakeProvider):
+        def iter_posts(
+            self, url, options, cancel_event, on_page=None, on_warning=None, on_total=None
+        ):
+            gate.wait(2.0)
+            job_id = job_holder["job"]["job_id"]
+            tracker = StageProgressTracker([("reels", 40.0), ("photos", 60.0)], on_total)
+            tracker.enter("reels")
+            # Initial probe before discovering any items stays indeterminate
+            assert manager.get(job_id)["progress"]["percent"] is None
+
+            tracker.advance("reels", 0.5)
+            snap1 = manager.get(job_id)["progress"]
+            assert snap1["percent"] == 20
+            assert snap1["stage_label"] == "reels"
+            assert snap1["phase"] == "hydrating"
+
+            tracker.complete("reels")
+            tracker.enter("photos")
+            tracker.advance("photos", 0.5)
+            snap2 = manager.get(job_id)["progress"]
+            assert snap2["percent"] >= snap1["percent"]
+            assert snap2["stage_label"] == "photos"
+            assert snap2["percent"] < 100
+            yield from ()
+
+    monkeypatch.setattr(scan_module, "resolve_provider", lambda _url: TrackedProvider())
+    job = manager.start("https://example.com/profile")
+    job_holder["job"] = job
+    gate.set()
+    finished = _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
+    assert finished["progress"]["percent"] == 100

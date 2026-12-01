@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,6 +17,89 @@ from ..utils.stable_ids import stable_id, url_fingerprint
 PageCallback = Callable[..., None]
 WarningCallback = Callable[[str], None]
 TotalCallback = Callable[..., None]
+
+
+class StageProgressTracker:
+    """Monotonic 0..99% progress tracker for multi-stage discovery pipelines.
+
+    Remains inactive (leaving the UI in indeterminate marquee mode) until a
+    stage discovers work items/pages or emits media, then advances monotonically.
+    """
+
+    def __init__(
+        self,
+        stages: list[tuple[str, float]],
+        on_total: TotalCallback | None,
+        *,
+        options: ScanOptions | None = None,
+    ) -> None:
+        total_weight = sum(max(0.1, w) for _, w in stages) or 1.0
+        self._ranges: dict[str, tuple[float, float]] = {}
+        cursor = 0.0
+        for name, weight in stages:
+            span = (max(0.1, weight) / total_weight) * 99.0
+            self._ranges[name] = (cursor, min(99.0, cursor + span))
+            cursor += span
+        self._on_total = on_total
+        self._options = options
+        self._activated = False
+        self._max_percent = 0
+        self._current_stage: str | None = None
+
+    def activate(self) -> None:
+        self._activated = True
+
+    def enter(self, stage: str) -> None:
+        self._current_stage = stage
+        if self._activated and stage in self._ranges:
+            start, _ = self._ranges[stage]
+            self._emit(start, stage)
+
+    def advance(self, stage: str, fraction: float, *, activate: bool = True) -> None:
+        if activate:
+            self._activated = True
+        if not self._activated or stage not in self._ranges:
+            return
+        start, end = self._ranges[stage]
+        frac = max(0.0, min(1.0, fraction))
+        self._emit(start + (end - start) * frac, stage)
+
+    def complete(self, stage: str) -> None:
+        if not self._activated or stage not in self._ranges:
+            return
+        _, end = self._ranges[stage]
+        self._emit(end, stage)
+
+    def note_emitted(self, posts_emitted: int, media_count: int) -> None:
+        self._activated = True
+        limit_pct = 0.0
+        if self._options is not None:
+            if self._options.max_media and self._options.max_media > 0:
+                limit_pct = max(limit_pct, (media_count / self._options.max_media) * 99.0)
+            if self._options.max_posts and self._options.max_posts > 0:
+                limit_pct = max(limit_pct, (posts_emitted / self._options.max_posts) * 99.0)
+        base = float(self._max_percent)
+        if self._current_stage and self._current_stage in self._ranges:
+            base = max(base, self._ranges[self._current_stage][0])
+        self._emit(max(base, limit_pct, 1.0), self._current_stage)
+
+    def _emit(self, raw_pct: float, stage: str | None) -> None:
+        if self._on_total is None or not self._activated:
+            return
+        pct = max(self._max_percent, min(99, int(round(raw_pct))))
+        self._max_percent = pct
+        try:
+            self._on_total(percent=pct, stage=stage)
+        except TypeError:
+            pass
+
+    def track(self, stage: str, items: Iterable[Any], state: Any) -> Iterator[Any]:
+        """Yield ``items`` for ``stage`` while updating monotonic stage progress."""
+        self.enter(stage)
+        for item in items:
+            self.note_emitted(state.posts_emitted, state.media_count)
+            yield item
+        self.complete(stage)
 
 
 def host_of(url: str) -> str:

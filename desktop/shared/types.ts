@@ -198,6 +198,8 @@ export interface ScanProgressPayload {
   total_posts?: number | null;
   total_media?: number | null;
   total_pages?: number | null;
+  percent?: number | null;
+  stage_label?: string | null;
   phase?: string | null;
 }
 

@@ -430,6 +430,9 @@ class ScanManager:
         def on_total(
             total_posts: int | None = None,
             total_media: int | None = None,
+            *,
+            percent: float | None = None,
+            stage: str | None = None,
         ) -> None:
             if total_posts is not None and total_posts > 0:
                 job.progress.total_posts = max(
@@ -439,7 +442,17 @@ class ScanManager:
                 job.progress.total_media = max(
                     job.progress.total_media or 0, total_media
                 )
-            job.progress.phase = "hydrating" if job.progress.total_posts else "discovering"
+            if stage is not None:
+                job.progress.stage_label = stage or None
+            if percent is not None:
+                clamped = max(0, min(99, int(round(percent))))
+                job.progress.percent = max(job.progress.percent or 0, clamped)
+            has_known_work = bool(
+                job.progress.total_posts
+                or job.progress.total_media
+                or job.progress.percent is not None
+            )
+            job.progress.phase = "hydrating" if has_known_work else "discovering"
             emit_progress()
 
         def on_warning(message: str) -> None:
@@ -549,6 +562,7 @@ class ScanManager:
                 job.stop_reason = job.stop_reason or "cancelled"
             else:
                 job.stop_reason = job.stop_reason or "completed"
+                job.progress.percent = 100
         finally:
             flush_persist(force=True)
             job.finished_at = datetime.now(UTC)

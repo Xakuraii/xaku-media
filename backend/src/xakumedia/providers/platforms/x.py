@@ -29,6 +29,7 @@ from ...models.url import ClassifiedUrl, UrlCategory
 from ...utils.security import validate_url_security
 from ..base import (
     PageCallback,
+    StageProgressTracker,
     TotalCallback,
     WarningCallback,
     extract_published_timestamp,
@@ -582,20 +583,47 @@ class XProvider(GalleryDlProvider):
             if target.scope == "profile" and target.username:
                 extractor = self._prepare_extractor(f"https://x.com/{target.username}/media")
                 # Resolve user existence upfront so invalid handles fail fast.
-                extractor.api.user_by_screen_name(target.username)
+                user_info = extractor.api.user_by_screen_name(target.username)
+                legacy_info = (
+                    user_info.get("legacy")
+                    if isinstance(user_info, dict) and isinstance(user_info.get("legacy"), dict)
+                    else user_info
+                )
+                x_media_count = (
+                    legacy_info.get("media_count")
+                    if isinstance(legacy_info, dict)
+                    and isinstance(legacy_info.get("media_count"), int)
+                    else None
+                )
+                if on_total is not None and x_media_count and x_media_count > 0:
+                    cap = (
+                        min(x_media_count, options.max_posts)
+                        if options.max_posts
+                        else x_media_count
+                    )
+                    on_total(cap, None)
+                tracker = StageProgressTracker(
+                    [("media", 75.0), ("timeline", 25.0)],
+                    on_total,
+                    options=options,
+                )
 
                 # Pass 1: Photo + Video media timelines.
                 try:
-                    yield from self._consume_tweet_stream(
-                        extractor.api.user_media(target.username),
-                        source_url=target.canonical_url,
-                        target_handle=target.username,
-                        strict_author=True,
-                        options=options,
-                        cancel_event=cancel_event,
-                        on_page=on_page,
-                        state=state,
-                        seen_tweet_ids=seen_tweet_ids,
+                    yield from tracker.track(
+                        "media",
+                        self._consume_tweet_stream(
+                            extractor.api.user_media(target.username),
+                            source_url=target.canonical_url,
+                            target_handle=target.username,
+                            strict_author=True,
+                            options=options,
+                            cancel_event=cancel_event,
+                            on_page=on_page,
+                            state=state,
+                            seen_tweet_ids=seen_tweet_ids,
+                        ),
+                        state,
                     )
                 except (AuthenticationError, AuthorizationError):
                     raise
@@ -607,16 +635,20 @@ class XProvider(GalleryDlProvider):
                 # Pass 2: Original timeline catches pinned/omitted media tweets and articles.
                 if not cancel_event.is_set() and not state.limit_reached():
                     try:
-                        yield from self._consume_tweet_stream(
-                            extractor.api.user_original_timeline(target.username),
-                            source_url=target.canonical_url,
-                            target_handle=target.username,
-                            strict_author=True,
-                            options=options,
-                            cancel_event=cancel_event,
-                            on_page=on_page,
-                            state=state,
-                            seen_tweet_ids=seen_tweet_ids,
+                        yield from tracker.track(
+                            "timeline",
+                            self._consume_tweet_stream(
+                                extractor.api.user_original_timeline(target.username),
+                                source_url=target.canonical_url,
+                                target_handle=target.username,
+                                strict_author=True,
+                                options=options,
+                                cancel_event=cancel_event,
+                                on_page=on_page,
+                                state=state,
+                                seen_tweet_ids=seen_tweet_ids,
+                            ),
+                            state,
                         )
                     except (AuthenticationError, AuthorizationError):
                         if state.posts_emitted == 0:
