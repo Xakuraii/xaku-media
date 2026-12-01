@@ -38,38 +38,38 @@ const STEPS = [
   },
   {
     icon: Upload,
-    title: "Import in Settings",
+    title: "Import in Settings (multi-file supported)",
     body: (
       <>
-        Open <span className="font-mono text-ink">Settings → Session Credentials</span> and click{" "}
-        <span className="font-mono text-ink">Import .txt File</span> or{" "}
-        <span className="font-mono text-ink">Extract</span> (close browser first).
+        Open <span className="font-mono text-ink">Settings → Cookies &amp; Sessions</span> and
+        click <span className="font-mono text-ink">Import .txt File(s)</span> to add one or multiple
+        accounts, or <span className="font-mono text-ink">Extract</span> (close browser first).
       </>
     ),
   },
   {
     icon: RefreshCw,
-    title: "Rescan your URL",
-    body: "Profiles stay local and auto-apply per domain. Re-export if a session expires.",
+    title: "Rescan with automatic failover",
+    body: "Profiles stay local, map per platform, and automatically fail over across multiple saved accounts if one expires or hits a locked profile.",
   },
 ];
 
 const QUICK_FIXES = [
   {
+    problem: "Locked profile or friend-only media",
+    fix: "Import multiple .txt cookie files in Settings — XakuMedia prioritizes accessible accounts automatically.",
+  },
+  {
     problem: "One-click browser extract fails",
-    fix: "Close Chrome/Edge completely so Windows unlocks its cookie DB, or import cookies.txt.",
+    fix: "Close Chrome/Edge completely so Windows unlocks its cookie DB, or import Netscape .txt file(s).",
   },
   {
-    problem: "Import reports 0 cookies",
-    fix: "Make sure you exported Netscape .txt while viewing the logged-in tab.",
-  },
-  {
-    problem: "Worked before, now blocked",
-    fix: "Session expired — log in again and import a fresh cookies.txt.",
+    problem: "Worked before, now blocked or expired",
+    fix: "Session expired — log in again, export a fresh cookies.txt, and re-import in Settings.",
   },
   {
     problem: "Profile still fails with cookies",
-    fix: "Some accounts disable embeds or block profile scraping — try a direct post/video link.",
+    fix: "Some accounts restrict embeds or friend access — try a direct post/video URL or an account with access.",
   },
 ];
 

@@ -10,6 +10,7 @@ export const LandingFooter: React.FC = () => {
     { label: "Installation", href: "#installation" },
     { label: "Cookies", href: "#cookies" },
     { label: "Privacy", href: "#security" },
+    { label: "Release Notes", href: "#changelog" },
     { label: "FAQ", href: "#faq" },
   ];
 
@@ -63,7 +64,7 @@ export const LandingFooter: React.FC = () => {
 
         {/* Disclaimer */}
         <div className="pt-7 flex flex-col sm:flex-row items-center justify-between gap-2 font-mono text-xs text-faint">
-          <span>Copyright © 2026 XAKURAII. Open source.</span>
+          <span>Copyright © 2026 XAKURAII · MIT License</span>
           <span className="text-center sm:text-right">
             Use responsibly at your own risk — respect creators, copyright, and platform terms.
           </span>

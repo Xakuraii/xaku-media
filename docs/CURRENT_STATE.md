@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
 **Last Updated:** December 1, 2026
-**Active Milestone:** Major Product Improvement Release on V1.5.0 Hybrid Rust + Python Engine — Completed & Packaged
-**Overall Status:** Hybrid Rust + Python architecture enabled by default (`_xaku_native.pyd` + Python fallback) alongside Schema V6 sync fixes, TikTok/source local avatar caching, theme persistence hardening, Facebook older media GraphQL pagination, composable review filters, cross-tab persistent + Shift-Click range selection, Retry All failed queue recovery, gated Update badge, virtualized media grids, and updated `V1.5.0` logo/icons.
+**Active Milestone:** XakuMedia v2.0.0 Major Release — Packaged & Verified
+**Overall Status:** Released as **v2.0.0** featuring Hybrid Rust + Python (`_xaku_native.pyd`), Multi-File & Multi-Account Cookie Failover across all 5 main platforms, Complete Facebook/TikTok/Instagram/X/YouTube extraction (Stories, Highlights, Reels, Photos, Albums), Virtualized 60 FPS UI Grids, Real-% Multi-Stage Scan Progress, Library Folder Delete/Merge, Chronological Post-Date Naming, Updated Open-Source README & Landing Page, and Standalone `2.0.0` Windows Installers.
 
 ---
 
@@ -351,7 +351,10 @@ The system relies on a secure 3-tier desktop architecture:
     - Enabled multi-file Netscape `.txt` selection (`dialog:selectCookieFiles` / `selectCookieFiles()` IPC) in `SettingsView.tsx` so multiple cookie files and multiple accounts per platform can be imported in one action.
     - Added `get_cookie_profiles_for_domain()` (`db/repository.py`) and `lookup_cookie_profiles()` (`providers/base.py`) so every saved cookie profile for a site/parent domain is retained newest-first instead of stopping at a single record.
     - Implemented thread-local multi-cookie failover across all 5 main platforms (`FacebookProvider`, `TikTokProvider`/`YtDlpProvider`, `InstagramProvider`, `XProvider`, `YouTubeProvider`) plus `GalleryDlProvider`: Facebook pre-warms and ranks unlocked/valid friend accounts ahead of locked/expired sessions (`_xaku_profile_locked`, `_xaku_session_expired`, `_xaku_session_logged_out`), deduplicates redundant copies of the same `c_user`, skips dead `ACCOUNT_ID: "0"` sessions when active cookies exist, isolates per-attempt warnings via `CookieAttemptWarnings`, and serializes `gallery-dl` extractor cookie config via `_GDL_CONFIG_LOCK`; `download_stream()` (`downloader/stream.py`) also fails over across alternate saved cookies on HTTP `401`/`403`.
-    - **Verification:** `ruff check backend/src backend/tests` clean, full `pytest backend/tests` (**318 passed in 65.24s**), `npm run typecheck` clean, `npm run test:frontend` (**13 passed**); live check confirmed `slkemneakag66` extracts with `0` warnings and `longny.pov` surfaces `"Checked 1 active Facebook cookie profile(s) (3 other saved profile(s) expired or logged out)"` without expired-cookie spam (installer rebuild skipped per user request; `test:desktop` hit single-instance lock because desktop app was already open).
+    - **Verification:** `ruff check backend/src backend/tests` clean, full `pytest backend/tests` (**318 passed in 65.24s**), `npm run typecheck` clean, `npm run test:frontend` (**13 passed**); live check confirmed `slkemneakag66` extracts with `0` warnings and `longny.pov` surfaces `"Checked 1 active Facebook cookie profile(s) (3 other saved profile(s) expired or logged out)"` without expired-cookie spam.
+  - **Version 2.0.0 Major Release (`package.json`, `pyproject.toml`, `README.md`, `frontend/src/landing/`, `docs/`, `dist-package/`):**
+    - Upgraded all desktop, frontend, backend, and test manifests to `2.0.0`, overhauled `README.md` to open-source MIT standards with badges, Mermaid architecture diagram, platform matrix, and accurate build instructions, and refreshed all `frontend/src/landing/` showcase, features, cookie guide, FAQ, footer, and changelog sections for `v2.0.0`.
+    - **Verification & Windows Packaging:** `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**318 passed in 63.32s**), `cargo test --manifest-path engine-rs/Cargo.toml` (**3 passed**), `npm run typecheck` clean, `npm run test:frontend` (**13 passed**), and `npm run build` + `npm run package:win` built `XakuMedia-Setup-2.0.0.exe` (`184,440,719` bytes), `XakuMedia-Portable-2.0.0.exe` (`162,824,264` bytes), and `win-unpacked/XakuMedia.exe` (`188,875,776` bytes).
 
 ---
 

@@ -83,8 +83,8 @@ export const HeroSection: React.FC = () => {
           {/* Trust row */}
           <ul className="mt-7 flex flex-wrap gap-x-5 gap-y-2 font-mono text-xs text-faint">
             <li>Windows 10 / 11 · 64-bit</li>
-            <li>Python &amp; FFmpeg bundled</li>
-            <li>100% local storage</li>
+            <li>Rust + Python &amp; FFmpeg bundled</li>
+            <li>100% local · MIT open source</li>
             <li>
               <a
                 href="#installation"
@@ -96,7 +96,7 @@ export const HeroSection: React.FC = () => {
           </ul>
         </div>
 
-        {/* Real v1.0.0 Desktop App Showcase (Left/Right tab carousel) */}
+        {/* Real v2.0.0 Desktop App Showcase (Left/Right tab carousel) */}
         <AppShowcaseWindow />
       </div>
     </section>

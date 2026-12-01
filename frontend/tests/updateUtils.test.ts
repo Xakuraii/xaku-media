@@ -7,8 +7,8 @@ function makeUpdateResult(
   overrides: Partial<AppUpdateCheckResult>
 ): AppUpdateCheckResult {
   return {
-    currentVersion: "1.5.0",
-    latestVersion: "v1.5.0",
+    currentVersion: "2.0.0",
+    latestVersion: "v2.0.0",
     hasUpdate: false,
     status: "up_to_date",
     releaseUrl: "https://github.com/Xakuraii/xaku-media/releases",
@@ -51,7 +51,7 @@ test("Update button renders only when update_available with hasUpdate=true", () 
       makeUpdateResult({
         hasUpdate: true,
         status: "update_available",
-        latestVersion: "v1.6.0",
+        latestVersion: "v2.1.0",
       })
     ),
     true

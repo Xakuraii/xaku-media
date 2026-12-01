@@ -74,7 +74,7 @@ export const AppShowcaseWindow: React.FC = () => {
         </div>
       </div>
 
-      {/* Desktop app window chrome matching v1.0.0 App.tsx */}
+      {/* Desktop app window chrome matching v2.0.0 App.tsx */}
       <div className="overflow-hidden rounded-2xl border border-hairline bg-page shadow-pop">
         {/* Titlebar */}
         <div className="flex h-10 items-center justify-between border-b border-hairline bg-band pl-4 pr-2.5">
@@ -107,19 +107,21 @@ export const AppShowcaseWindow: React.FC = () => {
           {/* Persistent Sidebar matching App.tsx */}
           <aside className="hidden w-52 shrink-0 flex-col border-r border-hairline bg-band/70 p-2.5 lg:flex">
             <div className="mb-4 overflow-hidden rounded-xl border border-hairline bg-surface/85 px-2.5 py-2 shadow-sm">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 <img
                   src="./XakuMedia.svg"
                   alt=""
-                  className="h-7 w-7 shrink-0 rounded-md object-contain"
+                  className="h-8 w-8 shrink-0 rounded-md object-contain"
                   draggable={false}
                 />
-                <span className="min-w-0 truncate text-xs font-bold tracking-tight text-ink">
-                  Xaku<span className="text-accent">Media</span>
-                </span>
-                <span className="ml-auto shrink-0 rounded border border-hairline bg-raised px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted">
-                  V{RELEASE_CONFIG.version}
-                </span>
+                <div className="min-w-0">
+                  <span className="block truncate text-xs font-bold tracking-tight text-ink">
+                    Xaku<span className="text-accent">Media</span>
+                  </span>
+                  <span className="mt-0.5 inline-block rounded border border-hairline bg-raised px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted">
+                    V{RELEASE_CONFIG.version}
+                  </span>
+                </div>
               </div>
             </div>
 

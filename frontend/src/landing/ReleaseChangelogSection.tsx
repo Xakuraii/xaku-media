@@ -4,11 +4,11 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Facebook Featured Story Highlights & 24h Story discovery with horizontal carousel pagination and video/photo extraction",
-    "Portable xakumedia-library.json rescan matching across rotated CDN URLs, legacy provider IDs, moved child folders, and new PCs",
-    "Scan Media 'New only' filter toggle for one-click inspection, bulk skip, or selective download of un-handled items",
-    "Instagram Story & Highlight music-backed video preservation alongside complete Posts, Reels, and 1080p DASH streams",
-    "Complete 5-platform discovery across Instagram, Facebook, X / Twitter, YouTube, and TikTok with Saved Sources filters",
+    "Hybrid Rust + Python native engine (_xaku_native.pyd) for multi-threaded streaming, fast library scans, and XML DASH parsing",
+    "Multi-file Netscape cookie import & automatic multi-account failover across Facebook, TikTok, Instagram, X, YouTube, and direct streams",
+    "Complete 5-platform extraction including Facebook Photos/Albums/Reels/Videos/Featured Highlights/Stories, TikTok & Instagram Stories, and Note filtering",
+    "Real multi-stage scan percentage tracking, cross-tab status badges, virtualized 60 FPS grids, composable filters, and Shift-Click range selection",
+    "Download Library folder delete & username-change merge tooling plus optional chronological post-date filename sequencing",
   ];
 
   return (
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Current version capabilities and architectural highlights.
+            Major v2.0.0 capabilities and architectural highlights.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Latest
+                    Major Release
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">

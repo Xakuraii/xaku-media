@@ -3,8 +3,8 @@ import {
   Search,
   Sparkles,
   Film,
-  Gauge,
-  Database,
+  Cpu,
+  FolderSync,
   Cookie,
 } from "lucide-react";
 
@@ -12,39 +12,39 @@ export const FeaturesSection: React.FC = () => {
   const features = [
     {
       icon: Search,
-      title: "Bulk profile & link scans",
+      title: "5-platform deep discovery",
       description:
-        "Paste profile, channel, gallery, or direct URLs and inspect discovered photos and videos in one view.",
+        "Scans profiles, Reels, Videos, 24h Stories, Highlights, and albums across Facebook, TikTok, Instagram, X, and YouTube with live stage progress.",
+    },
+    {
+      icon: Cpu,
+      title: "Hybrid Rust + Python engine",
+      description:
+        "Native PyO3 streaming transfers, fast library/manifest indexing, DASH MPD parsing, and HTTP Range resumption backed by local SQLite WAL.",
     },
     {
       icon: Sparkles,
-      title: "Select new & Skip",
+      title: "Smart filters & Shift-Click",
       description:
-        "Pick only new items or mark unwanted media as skipped — saved in portable per-folder xakumedia-library.json files.",
+        "Virtualized 60 FPS grids with New only, Skipped Only, Long Videos, and Large Files filters plus cross-tab Shift-Click selection.",
     },
     {
       icon: Film,
-      title: "Quality-aware FFmpeg merge",
+      title: "Quality-aware FFmpeg muxing",
       description:
-        "Matches your target resolution by short edge (1080p/4K) and muxes best video + audio losslessly.",
+        "Matches your target resolution by short edge (1080p/4K) and muxes video + audio losslessly without unnecessary re-encoding.",
     },
     {
-      icon: Gauge,
-      title: "Creator folders & naming",
+      icon: FolderSync,
+      title: "Creator folders, merge & sync",
       description:
-        "Saves into Platform / Creator / Videos & Images with sequential user-vdo-N and user-img-N numbering.",
-    },
-    {
-      icon: Database,
-      title: "JSON Download Library & PFPs",
-      description:
-        "Browse creator folders directly from your Settings download directory and bookmark sources with custom PFPs.",
+        "Portable xakumedia-library.json manifests, optional chronological post-date naming, folder delete/merge on username changes, and Retry All.",
     },
     {
       icon: Cookie,
-      title: "Local cookie profiles",
+      title: "Multi-account cookie failover",
       description:
-        "Import your browser cookies.txt locally for signed-in sources, with clear diagnostics when access is restricted.",
+        "Import multiple Netscape .txt cookie files at once; ranks accessible accounts first and fails over across saved sessions automatically.",
     },
   ];
 
