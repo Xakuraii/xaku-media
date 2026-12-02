@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..auth.headers import alternate_user_agent
+from ..auth.headers import alternate_user_agent, is_signed_media_cdn_url
 from ..core.config import default_config
 from ..core.logging import get_logger
 from ..exceptions.base import (
@@ -244,29 +244,31 @@ def download_stream(
         extra_headers=headers,
     )
 
-    # Resolve domain-specific cookie candidates (supports multiple accounts per site)
+    # Resolve domain-specific cookie candidates (supports multiple accounts per site),
+    # never attaching session cookies to tokenized media CDN URLs.
     cookie_candidates: list[dict[str, str]] = []
-    try:
-        getter = getattr(default_repository, "get_cookie_profiles_for_domain", None)
-        profiles = (
-            list(getter(url) or [])
-            if callable(getter)
-            else (
-                [p]
-                if (p := default_repository.get_cookie_profile_for_domain(url)) is not None
-                else []
+    if not is_signed_media_cdn_url(url):
+        try:
+            getter = getattr(default_repository, "get_cookie_profiles_for_domain", None)
+            profiles = (
+                list(getter(url) or [])
+                if callable(getter)
+                else (
+                    [p]
+                    if (p := default_repository.get_cookie_profile_for_domain(url)) is not None
+                    else []
+                )
             )
-        )
-        for cookie_profile in profiles:
-            if cookie_profile and cookie_profile.cookie_file_path:
-                loaded = get_cookies_dict_from_file(cookie_profile.cookie_file_path)
-                if loaded:
-                    merged = dict(loaded)
-                    if cookies:
-                        merged.update(cookies)
-                    cookie_candidates.append(merged)
-    except Exception as c_err:
-        logger.debug(f"Could not load domain cookies for {url}: {c_err}")
+            for cookie_profile in profiles:
+                if cookie_profile and cookie_profile.cookie_file_path:
+                    loaded = get_cookies_dict_from_file(cookie_profile.cookie_file_path)
+                    if loaded:
+                        merged = dict(loaded)
+                        if cookies:
+                            merged.update(cookies)
+                        cookie_candidates.append(merged)
+        except Exception as c_err:
+            logger.debug(f"Could not load domain cookies for {url}: {c_err}")
 
     if not cookie_candidates:
         cookie_candidates = [dict(cookies) if cookies else {}]

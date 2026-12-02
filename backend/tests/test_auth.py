@@ -809,3 +809,135 @@ def test_alternate_user_agent_blocked_for_cookies_and_social_hosts() -> None:
         DEFAULT_USER_AGENT, url="https://example.org/pic.jpg", has_cookies=False
     )
     assert fallback is not None and "XakuMedia/" in fallback
+
+
+def test_chrome_impersonated_session_headers_and_cookies() -> None:
+    import http.cookiejar
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from types import SimpleNamespace
+
+    from curl_cffi import requests as cf_requests
+
+    from xakumedia.providers.chrome_session import (
+        WINDOWS_CHROME_UA,
+        ChromeImpersonatedSession,
+        mount_chrome_session,
+    )
+
+    recorded: list[tuple[str, str, dict[str, str]]] = []
+
+    class CaptureHandler(BaseHTTPRequestHandler):
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            recorded.append((self.command, self.path, hdrs))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_GET(self) -> None:
+            self._handle()
+
+        def do_POST(self) -> None:
+            self._handle()
+
+        def log_message(self, *args) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), CaptureHandler)
+    port = srv.server_address[1]
+
+    session = ChromeImpersonatedSession(cf_requests)
+    jar = http.cookiejar.MozillaCookieJar()
+    ck = http.cookiejar.Cookie(
+        0,
+        "c_user",
+        "100012345",
+        None,
+        False,
+        "127.0.0.1",
+        False,
+        False,
+        "/",
+        False,
+        False,
+        None,
+        False,
+        None,
+        None,
+        {},
+    )
+    jar.set_cookie(ck)
+    fake_old = SimpleNamespace(
+        headers={
+            "User-Agent": "Chrome/155.0.0.0",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "navigate",
+            "X-Custom-Header": "keep-me",
+        },
+        cookies=jar,
+        close=lambda: None,
+    )
+    fake_ex = SimpleNamespace(session=fake_old, cookies=jar)
+    assert type(fake_ex) is SimpleNamespace
+
+    # Directly verify ChromeImpersonatedSession GET document vs POST GraphQL headers
+    t_get = threading.Thread(target=srv.handle_request, daemon=True)
+    t_get.start()
+    session.cookies.set_cookie(ck)
+    resp_get = session.request("GET", f"http://127.0.0.1:{port}/profile")
+    t_get.join(2)
+    assert resp_get.status_code == 200
+
+    t_post = threading.Thread(target=srv.handle_request, daemon=True)
+    t_post.start()
+    resp_post = session.request(
+        "POST",
+        f"http://127.0.0.1:{port}/api/graphql/",
+        headers={"Referer": f"http://127.0.0.1:{port}/profile"},
+        data={"doc_id": "123"},
+    )
+    t_post.join(2)
+    assert resp_post.status_code == 200
+    session.close()
+    srv.server_close()
+
+    assert len(recorded) == 2
+    get_method, _get_path, get_hdrs = recorded[0]
+    post_method, _post_path, post_hdrs = recorded[1]
+    assert get_method == "GET"
+    assert get_hdrs["user-agent"] == WINDOWS_CHROME_UA
+    assert get_hdrs["sec-ch-ua-platform"] == '"Windows"'
+    assert get_hdrs["sec-fetch-dest"] == "document"
+    assert get_hdrs["sec-fetch-mode"] == "navigate"
+    assert "c_user=100012345" in get_hdrs.get("cookie", "")
+
+    assert post_method == "POST"
+    assert post_hdrs["user-agent"] == WINDOWS_CHROME_UA
+    assert post_hdrs["sec-ch-ua-platform"] == '"Windows"'
+    assert post_hdrs["sec-fetch-dest"] == "empty"
+    assert post_hdrs["sec-fetch-mode"] == "cors"
+    assert post_hdrs["sec-fetch-site"] == "same-origin"
+
+    # Non-gallery-dl classes remain untouched
+    assert mount_chrome_session(fake_ex) is False
+
+
+def test_signed_media_cdn_and_canonical_rate_keys() -> None:
+    from xakumedia.auth.headers import is_signed_media_cdn_url
+    from xakumedia.providers.base import canonical_rate_limit_key
+
+    assert is_signed_media_cdn_url("https://scontent.fphn5-1.fna.fbcdn.net/v/a.jpg") is True
+    assert is_signed_media_cdn_url("https://pbs.twimg.com/media/abc.jpg") is True
+    assert is_signed_media_cdn_url("https://www.facebook.com/user") is False
+
+    assert canonical_rate_limit_key("https://www.facebook.com/user") == "facebook"
+    assert canonical_rate_limit_key("https://m.facebook.com/user") == "facebook"
+    assert canonical_rate_limit_key("https://fb.watch/abc/") == "facebook"
+    assert canonical_rate_limit_key("https://twitter.com/user") == "x"
+    assert canonical_rate_limit_key("https://x.com/user") == "x"
+    assert canonical_rate_limit_key("https://youtu.be/abc") == "youtube"
+    assert canonical_rate_limit_key("https://example.org/file") == "example.org"

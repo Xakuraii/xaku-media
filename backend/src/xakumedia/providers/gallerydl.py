@@ -61,6 +61,7 @@ from .base import (
     make_media_item,
     make_post,
 )
+from .chrome_session import WINDOWS_CHROME_UA, mount_chrome_session
 
 logger = get_logger("providers.gallerydl")
 _GDL_CONFIG_LOCK = threading.Lock()
@@ -355,6 +356,9 @@ class GalleryDlProvider(BaseProvider):
                 NoExtractorError,
                 ExtractionError,
             ) as exc:
+                if getattr(exc, "fatal_session_halt", False):
+                    attempt_warnings.activate_live()
+                    raise
                 if state.posts_emitted > emitted_before:
                     attempt_warnings.activate_live()
                     raise
@@ -486,14 +490,16 @@ class GalleryDlProvider(BaseProvider):
                     # video without an extra network request.
                     gdl_config.set(("extractor", category), "previews", True)
                 if category in AUTH_HEAVY_CATEGORIES:
-                    # These sites reject gallery-dl's default non-browser UA on the
-                    # media endpoints even with valid cookies. The ``+`` prefix asks
-                    # gallery-dl for its built-in Chrome UA string; without it the
-                    # literal value "chrome" would be sent as the User-Agent.
-                    gdl_config.set(("extractor", category), "user-agent", "+chrome")
+                    # Match Windows Chrome 136 UA and disable gallery-dl disk cookie writes;
+                    # mount_chrome_session replaces the HTTP/1.1 transport with BoringSSL
+                    # HTTP/2 Chrome TLS + clean Sec-Fetch headers after initialize().
+                    gdl_config.set(("extractor", category), "user-agent", WINDOWS_CHROME_UA)
+                    gdl_config.set(("extractor", category), "cookies-update", False)
             except Exception:
                 pass
             extractor.initialize()
+            if category in AUTH_HEAVY_CATEGORIES:
+                mount_chrome_session(extractor)
         log = getattr(extractor, "log", None)
         if log is not None and not hasattr(log, "traceback"):
             # gallery-dl's error paths call log.traceback, which only exists on

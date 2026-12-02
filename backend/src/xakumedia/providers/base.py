@@ -110,6 +110,26 @@ def host_of(url: str) -> str:
         return ""
 
 
+_PLATFORM_RATE_KEYS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("facebook.com", "fb.com", "fb.watch"), "facebook"),
+    (("instagram.com", "instagr.am"), "instagram"),
+    (("x.com", "twitter.com"), "x"),
+    (("tiktok.com",), "tiktok"),
+    (("youtube.com", "youtu.be"), "youtube"),
+)
+
+
+def canonical_rate_limit_key(url: str) -> str:
+    """Return one canonical platform lock key across subdomains (e.g. m./www.facebook.com)."""
+    host = host_of(url)
+    if not host:
+        return "default"
+    for domains, canonical in _PLATFORM_RATE_KEYS:
+        if any(host == d or host.endswith(f".{d}") for d in domains):
+            return canonical
+    return host
+
+
 def lookup_cookie_profiles(candidate_urls: tuple[str, ...] | list[str]) -> list[Any]:
     """Return all unique matching cookie profiles across candidate URLs/aliases."""
     try:

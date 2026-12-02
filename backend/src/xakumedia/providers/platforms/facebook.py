@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,6 +26,8 @@ from gallery_dl.exception import (
     NotFoundError,
 )
 
+from ...auth.cookies import get_cookies_dict_from_file
+from ...core.config import default_config
 from ...core.logging import get_logger
 from ...exceptions.base import ExtractionError, UnsupportedSourceError, XakuMediaError
 from ...models.media import MediaFormatInfo, MediaItem, MediaType
@@ -42,6 +45,7 @@ from ..base import (
     make_media_item,
     make_post,
 )
+from ..chrome_session import WINDOWS_CHROME_UA
 from ..dash import parse_dash_mpd
 from ..gallerydl import (
     FACEBOOK_CATEGORY,
@@ -119,6 +123,128 @@ _DOC_ID_CACHE: dict[str, str] = {
 MAX_EMPTY_CURSOR_PAGES = 8
 _DOC_ID_PROBE_MISSES: set[str] = set()
 _DOC_ID_BUNDLE_LOCK = threading.Lock()
+_DOC_ID_DISK_LOADED = False
+_DOC_ID_TTL_SECONDS = 7 * 86400.0
+
+_FLAGGED_COOLDOWN_SECONDS = 1800.0
+_WARM_ACCESS_TTL_SECONDS = 1800.0
+_SAFETY_LOCK = threading.Lock()
+_FLAGGED_COOKIE_COOLDOWNS: dict[str, float] = {}
+_WARM_ACCESS_CACHE: dict[tuple[str, str], tuple[float, dict[str, bool]]] = {}
+_COOKIE_SESSION_LOCKS: dict[str, threading.Lock] = {}
+
+
+class FacebookSessionHaltedError(ExtractionError):
+    """Raised immediately when Facebook signals a checkpoint, restriction, or rate limit."""
+
+    fatal_session_halt = True
+
+
+def clear_facebook_session_guards() -> None:
+    """Reset in-memory session cooldowns and warm-access cache (mainly for tests)."""
+    with _SAFETY_LOCK:
+        _FLAGGED_COOKIE_COOLDOWNS.clear()
+        _WARM_ACCESS_CACHE.clear()
+
+
+def _get_cookie_session_lock(key: str) -> threading.Lock:
+    with _SAFETY_LOCK:
+        lock = _COOKIE_SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _COOKIE_SESSION_LOCKS[key] = lock
+        return lock
+
+
+def _record_cookie_cooldown(
+    keys: list[str | None],
+    seconds: float = _FLAGGED_COOLDOWN_SECONDS,
+) -> None:
+    until = time.time() + max(60.0, seconds)
+    with _SAFETY_LOCK:
+        for k in keys:
+            if k:
+                _FLAGGED_COOKIE_COOLDOWNS[k] = max(_FLAGGED_COOKIE_COOLDOWNS.get(k, 0.0), until)
+
+
+def _is_cookie_in_cooldown(keys: list[str | None]) -> float:
+    now = time.time()
+    with _SAFETY_LOCK:
+        for k in keys:
+            if not k:
+                continue
+            until = _FLAGGED_COOKIE_COOLDOWNS.get(k, 0.0)
+            if until > now:
+                return until - now
+            if k in _FLAGGED_COOKIE_COOLDOWNS:
+                del _FLAGGED_COOKIE_COOLDOWNS[k]
+    return 0.0
+
+
+def _jazoest_for_dtsg(fb_dtsg: str) -> str:
+    """Compute Facebook's ``jazoest`` CSRF integrity checksum from ``fb_dtsg``."""
+    return "2" + str(sum(ord(ch) for ch in fb_dtsg))
+
+
+def _extractor_has_c_user(extractor: Any) -> tuple[bool, str]:
+    for c in getattr(extractor, "cookies", None) or ():
+        if getattr(c, "name", "") == "c_user" and getattr(c, "value", ""):
+            return True, str(c.value)
+    cached_uid = str(getattr(extractor, "_xaku_c_user_id", "") or "")
+    return bool(cached_uid), cached_uid
+
+
+def _detect_facebook_integrity_signal(
+    resp: Any,
+    *,
+    had_c_user: bool = False,
+    allow_logged_out_marker: bool = True,
+) -> str | None:
+    """Return a clear reason when Facebook indicates automation warning, checkpoint, or 429."""
+    if resp is None:
+        return None
+    status = int(getattr(resp, "status_code", 200) or 200)
+    if status == 429:
+        return "Facebook rate-limited this session (HTTP 429)."
+
+    resp_url = str(getattr(resp, "url", "") or "").lower()
+    if any(
+        seg in resp_url
+        for seg in ("/checkpoint", "/login/", "/recover/", "/two_step_verification", "/disabled")
+    ):
+        return "Facebook redirected to a security check or login verification page."
+
+    body = getattr(resp, "text", "") or ""
+    if not body:
+        return None
+    sample = body[:120_000].lower()
+
+    warning_markers = (
+        "we suspect automated",
+        "automated behavior",
+        "you can't create multiple sessions",
+        "you're temporarily restricted",
+        "temporarily blocked",
+        "checkpoint_required",
+    )
+    if any(marker in sample for marker in warning_markers):
+        return "Facebook flagged automated activity or a temporary restriction."
+
+    gql_error_markers = (
+        '"error":1357004',
+        '"error":1357001',
+        '"error":1675004',
+        '"code":1675004',
+        '"errorsummary":"temporarily blocked"',
+    )
+    compact_sample = sample.replace(" ", "")
+    if any(marker in compact_sample for marker in gql_error_markers):
+        return "Facebook returned an account or rate-limit security error."
+
+    if allow_logged_out_marker and had_c_user:
+        if '"account_id":"0"' in compact_sample or '"user_id":"0"' in compact_sample:
+            return "Facebook logged out this session mid-scan."
+    return None
 
 _RE_NON_PROFILE_SEGMENTS = {
     "reel",
@@ -448,9 +574,55 @@ def _extract_preloader_query(
     return None
 
 
+def _doc_id_cache_path() -> Path:
+    return default_config.cache_dir / "fb_doc_ids.json"
+
+
+def _load_persisted_doc_ids() -> None:
+    global _DOC_ID_DISK_LOADED
+    with _DOC_ID_BUNDLE_LOCK:
+        if _DOC_ID_DISK_LOADED:
+            return
+        _DOC_ID_DISK_LOADED = True
+        path = _doc_id_cache_path()
+        try:
+            if not path.is_file():
+                return
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return
+            now = time.time()
+            for qname, entry in payload.items():
+                if not isinstance(qname, str) or not isinstance(entry, dict):
+                    continue
+                did = entry.get("doc_id")
+                ts = entry.get("ts")
+                if (
+                    isinstance(did, str)
+                    and did.isdigit()
+                    and isinstance(ts, (int, float))
+                    and now - float(ts) < _DOC_ID_TTL_SECONDS
+                ):
+                    _DOC_ID_CACHE[qname] = did
+        except Exception:
+            pass
+
+
+def _save_persisted_doc_ids() -> None:
+    path = _doc_id_cache_path()
+    now = time.time()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {q: {"doc_id": did, "ts": now} for q, did in _DOC_ID_CACHE.items()}
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _resolve_doc_id_from_bundles(
     html_text: str, query_name: str, force_refresh: bool = False
 ) -> str:
+    _load_persisted_doc_ids()
     if not force_refresh and query_name in _DOC_ID_CACHE:
         return _DOC_ID_CACHE[query_name]
     if query_name in _DOC_ID_PROBE_MISSES and not force_refresh:
@@ -467,15 +639,17 @@ def _resolve_doc_id_from_bundles(
     )
     if js_urls:
         # Multi-module Relay bundles carry long composite filenames (>35 chars);
-        # scan those first so we locate PaginationQuery doc_ids in ~1s without
-        # unnecessarily downloading hundreds of unrelated JS chunks.
+        # scan in bounded small chunks with Chrome UA so we stop immediately upon hit.
         long_urls = [u for u in js_urls if len(u.rsplit("/", 1)[-1]) > 35]
         other_urls = [u for u in js_urls if len(u.rsplit("/", 1)[-1]) <= 35]
         known_pattern = re.compile(
             r'__d\("([A-Za-z0-9_]+)_facebookRelayOperation",\[\],\(function\([^)]*\)\{[a-zA-Z0-9_.]+\s*=\s*"(\d+)"'
         )
         target_found: str | None = None
-        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+        client_headers = {"User-Agent": WINDOWS_CHROME_UA, "Accept": "*/*"}
+        with httpx.Client(
+            timeout=10.0, follow_redirects=True, headers=client_headers
+        ) as client:
 
             def _probe(url: str) -> list[tuple[str, str]]:
                 try:
@@ -486,22 +660,26 @@ def _resolve_doc_id_from_bundles(
                     return []
                 return []
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
-                for batch in (long_urls, other_urls[:240]):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                for batch in (long_urls, other_urls[:120]):
                     if not batch:
                         continue
-                    for matches in pool.map(_probe, batch):
-                        if not matches:
-                            continue
-                        with _DOC_ID_BUNDLE_LOCK:
-                            for q_found, did_found in matches:
-                                if q_found in _DOC_ID_CACHE or q_found == query_name:
-                                    _DOC_ID_CACHE[q_found] = did_found
-                                    _DOC_ID_PROBE_MISSES.discard(q_found)
-                                if q_found == query_name:
-                                    target_found = did_found
-                    if target_found:
-                        return target_found
+                    for idx in range(0, len(batch), 6):
+                        chunk = batch[idx : idx + 6]
+                        for matches in pool.map(_probe, chunk):
+                            if not matches:
+                                continue
+                            with _DOC_ID_BUNDLE_LOCK:
+                                for q_found, did_found in matches:
+                                    if q_found in _DOC_ID_CACHE or q_found == query_name:
+                                        _DOC_ID_CACHE[q_found] = did_found
+                                        _DOC_ID_PROBE_MISSES.discard(q_found)
+                                    if q_found == query_name:
+                                        target_found = did_found
+                        if target_found:
+                            with _DOC_ID_BUNDLE_LOCK:
+                                _save_persisted_doc_ids()
+                            return target_found
 
         with _DOC_ID_BUNDLE_LOCK:
             _DOC_ID_PROBE_MISSES.add(query_name)
@@ -964,24 +1142,60 @@ class FacebookProvider(GalleryDlProvider):
         return super().classify(target.canonical_gallery_url)
 
     def _prepare_extractor(self, safe_url: str, cookie_file_override: str | None = None):
-        # Do not set global sleep-request here: gallery-dl applies it to every single
-        # image/API fetch (adding minutes per profile). Keep polite jitter between pages instead.
-        gdl_config.set(("extractor", FACEBOOK_CATEGORY), "sleep-request", 0)
-        return super()._prepare_extractor(safe_url, cookie_file_override=cookie_file_override)
+        # Pace gallery-dl's own requests comfortably for human-like single-session browsing.
+        gdl_config.set(("extractor", FACEBOOK_CATEGORY), "sleep-request", (1.6, 3.2))
+        ex = super()._prepare_extractor(safe_url, cookie_file_override=cookie_file_override)
+        cur_override = cookie_file_override or self._current_cookie_override()
+        if cur_override:
+            setattr(ex, "_xaku_cookie_path", cur_override)
+        return ex
 
     @staticmethod
     def _polite_pause(
         extractor: Any,
         cancel_event: threading.Event,
-        min_s: float = 0.08,
-        max_s: float = 0.18,
+        min_s: float = 1.0,
+        max_s: float = 2.2,
     ) -> None:
-        """Brief single-session jitter between pagination pages without stalling scans."""
+        """Human-like single-session delay between pages, with periodic rest breaks."""
         if cancel_event.is_set():
             return
         mod = getattr(type(extractor), "__module__", "") or ""
         if mod.startswith("gallery_dl."):
-            cancel_event.wait(random.uniform(min_s, max_s))
+            req_count = int(getattr(extractor, "_xaku_req_count", 0) or 0) + 1
+            setattr(extractor, "_xaku_req_count", req_count)
+            if req_count % 15 == 0:
+                cancel_event.wait(random.uniform(3.5, 6.0))
+            else:
+                cancel_event.wait(random.uniform(min_s, max_s))
+
+    def _check_response_integrity(
+        self,
+        extractor: Any,
+        resp: Any,
+        *,
+        allow_logged_out_marker: bool = True,
+    ) -> None:
+        """Abort scan immediately if Facebook raises a checkpoint, restriction, or 429."""
+        had_c_user, c_user_val = _extractor_has_c_user(extractor)
+        reason = _detect_facebook_integrity_signal(
+            resp,
+            had_c_user=had_c_user,
+            allow_logged_out_marker=allow_logged_out_marker,
+        )
+        if not reason:
+            return
+        cookie_path = (
+            getattr(extractor, "_xaku_cookie_path", None)
+            or self._current_cookie_override()
+        )
+        _record_cookie_cooldown([cookie_path, c_user_val])
+        setattr(extractor, "_xaku_session_halted", True)
+        raise FacebookSessionHaltedError(
+            f"{reason} Scan stopped immediately to protect your account. "
+            "Wait at least 30 minutes and use a dedicated secondary Facebook account "
+            "for bulk scanning."
+        )
 
     @staticmethod
     def _canonical_profile_author(
@@ -1032,8 +1246,11 @@ class FacebookProvider(GalleryDlProvider):
         photos_by_url = f"{profile_base}/photos_by"
         try:
             resp = extractor.request(photos_by_url, fatal=False)
+            self._check_response_integrity(extractor, resp, allow_logged_out_marker=False)
             if getattr(resp, "status_code", 200) < 400:
                 warm_html = getattr(resp, "text", "") or ""
+        except FacebookSessionHaltedError:
+            raise
         except Exception:
             pass
         if warm_html:
@@ -1087,6 +1304,9 @@ class FacebookProvider(GalleryDlProvider):
             # probe the profile root to distinguish a locked profile from an empty one.
             try:
                 root_resp = extractor.request(profile_base, fatal=False)
+                self._check_response_integrity(
+                    extractor, root_resp, allow_logged_out_marker=False
+                )
                 root_text = (
                     getattr(root_resp, "text", "") or ""
                     if getattr(root_resp, "status_code", 200) < 400
@@ -1112,6 +1332,8 @@ class FacebookProvider(GalleryDlProvider):
                     or '"friendship_status":"OUTGOING_REQUEST"' in root_clean
                 ):
                     is_non_friend = True
+            except FacebookSessionHaltedError:
+                raise
             except Exception:
                 pass
 
@@ -1119,6 +1341,18 @@ class FacebookProvider(GalleryDlProvider):
         setattr(extractor, "_xaku_has_photo_edges", bool(has_photo_edges))
         setattr(extractor, "_xaku_is_friend", bool(is_friend))
         setattr(extractor, "_xaku_non_friend", bool(is_non_friend))
+        uid_key = str(getattr(extractor, "_xaku_c_user_id", "") or "")
+        if uid_key and not is_logged_out:
+            with _SAFETY_LOCK:
+                _WARM_ACCESS_CACHE[(uid_key, profile_base)] = (
+                    time.time(),
+                    {
+                        "is_locked": bool(is_locked),
+                        "has_photo_edges": bool(has_photo_edges),
+                        "is_friend": bool(is_friend),
+                        "is_non_friend": bool(is_non_friend),
+                    },
+                )
         return extractor
 
     def _build_video_post_from_formats(
@@ -1205,12 +1439,16 @@ class FacebookProvider(GalleryDlProvider):
         referer: str,
     ) -> str | None:
         headers = {
+            "Accept": "*/*",
             "Content-Type": "application/x-www-form-urlencoded",
             "X-FB-LSD": lsd,
             "X-ASBD-ID": "129477",
             "X-FB-Friendly-Name": friendly_name,
             "Referer": referer,
             "Origin": "https://www.facebook.com",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
         }
         payload: dict[str, Any] = {
             "__a": "1",
@@ -1223,6 +1461,8 @@ class FacebookProvider(GalleryDlProvider):
             "server_timestamps": "true",
             "doc_id": doc_id,
         }
+        if fb_dtsg:
+            payload["jazoest"] = _jazoest_for_dtsg(fb_dtsg)
         cookie_jar = getattr(extractor, "cookies", None)
         if cookie_jar is not None:
             try:
@@ -1250,19 +1490,20 @@ class FacebookProvider(GalleryDlProvider):
                 )
             except Exception:
                 if attempt == 0:
-                    time.sleep(0.8)
+                    time.sleep(2.0)
                     continue
                 return None
+            self._check_response_integrity(extractor, resp)
             status = getattr(resp, "status_code", 200)
-            if status in (429, 500, 502, 503, 504) and attempt == 0:
-                time.sleep(0.8)
+            if status in (500, 502, 503, 504) and attempt == 0:
+                time.sleep(2.0)
                 continue
             if status >= 400:
                 return None
             text = getattr(resp, "text", "") or ""
             if text or attempt == 1:
                 return text
-            time.sleep(0.5)
+            time.sleep(1.0)
         return None
 
     def _graphql_post(
@@ -1637,8 +1878,11 @@ class FacebookProvider(GalleryDlProvider):
             attempted_urls.add(video_url.rstrip("/"))
         try:
             resp = extractor.request(video_url, fatal=False)
+            self._check_response_integrity(extractor, resp)
             html_text = getattr(resp, "text", "") or ""
             final_url = getattr(resp, "url", video_url) or video_url
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             html_text = ""
             final_url = video_url
@@ -2132,6 +2376,9 @@ class FacebookProvider(GalleryDlProvider):
         reels_url = f"{profile_base}/reels"
         try:
             resp = extractor.request(reels_url, fatal=False)
+            self._check_response_integrity(extractor, resp)
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             warn(f"Could not fetch Facebook reels page: {exc}")
             return
@@ -2207,6 +2454,7 @@ class FacebookProvider(GalleryDlProvider):
                     extractor,
                     fallback_author=owner_name,
                     warn=warn,
+                    allow_ytdlp_fallback=False,
                 )
                 if fallback_posts:
                     post = fallback_posts[0]
@@ -2312,7 +2560,7 @@ class FacebookProvider(GalleryDlProvider):
                     fallback_author=author_fallback,
                     warn=local_warns.append,
                     attempted_urls=tried,
-                    allow_ytdlp_fallback=True,
+                    allow_ytdlp_fallback=False,
                 )
             elif not posts:
                 posts = self._extract_single_facebook_video(
@@ -2321,7 +2569,7 @@ class FacebookProvider(GalleryDlProvider):
                     fallback_author=author_fallback,
                     warn=local_warns.append,
                     attempted_urls=tried,
-                    allow_ytdlp_fallback=True,
+                    allow_ytdlp_fallback=False,
                 )
             return posts, local_warns
 
@@ -2346,7 +2594,7 @@ class FacebookProvider(GalleryDlProvider):
                     state.progress_tracker.note_emitted(state.posts_emitted, state.media_count)
                 yield post
             if idx < len(pending):
-                self._polite_pause(extractor, cancel_event)
+                self._polite_pause(extractor, cancel_event, 1.6, 3.0)
 
     def _iter_paginated_videos(
         self,
@@ -2365,6 +2613,9 @@ class FacebookProvider(GalleryDlProvider):
         videos_url = f"{profile_base}/videos"
         try:
             resp = extractor.request(videos_url, fatal=False)
+            self._check_response_integrity(extractor, resp)
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             warn(f"Could not fetch Facebook videos page: {exc}")
             return
@@ -2440,6 +2691,9 @@ class FacebookProvider(GalleryDlProvider):
         videos_by_url = f"{profile_base}/videos_by"
         try:
             vb_resp = extractor.request(videos_by_url, fatal=False)
+            self._check_response_integrity(extractor, vb_resp)
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             warn(f"Could not fetch Facebook personal videos page: {exc}")
             vb_resp = None
@@ -2603,6 +2857,9 @@ class FacebookProvider(GalleryDlProvider):
         story_bucket_url = f"https://www.facebook.com/stories/{bucket_id}"
         try:
             resp = extractor.request(story_bucket_url, fatal=False)
+            self._check_response_integrity(extractor, resp)
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             warn(f"Could not open Facebook story highlight {bucket_id}: {exc}")
             return
@@ -2806,6 +3063,9 @@ class FacebookProvider(GalleryDlProvider):
         else:
             try:
                 resp = extractor.request(profile_base, fatal=False)
+                self._check_response_integrity(extractor, resp)
+            except FacebookSessionHaltedError:
+                raise
             except Exception:
                 return
             if getattr(resp, "status_code", 200) >= 400:
@@ -3218,6 +3478,9 @@ class FacebookProvider(GalleryDlProvider):
         gql_count = 0
         try:
             resp = extractor.request(album_url, fatal=False)
+            self._check_response_integrity(extractor, resp)
+        except FacebookSessionHaltedError:
+            raise
         except Exception:
             return
         if getattr(resp, "status_code", 200) >= 400:
@@ -3396,6 +3659,7 @@ class FacebookProvider(GalleryDlProvider):
                         resp_ok = True
                     else:
                         resp = extractor.request(photos_url, fatal=False)
+                        self._check_response_integrity(extractor, resp)
                         resp_ok = getattr(resp, "status_code", 200) < 400
                         html_text = getattr(resp, "text", "") or ""
                     if resp_ok:
@@ -3459,6 +3723,8 @@ class FacebookProvider(GalleryDlProvider):
                                     if post is not None:
                                         gql_photo_count += 1
                                         yield post
+                except FacebookSessionHaltedError:
+                    raise
                 except Exception as exc:
                     gql_had_warning = True
                     if is_primary_tab:
@@ -3476,6 +3742,7 @@ class FacebookProvider(GalleryDlProvider):
             albums_seen = 0
             try:
                 resp = extractor.request(albums_url, fatal=False)
+                self._check_response_integrity(extractor, resp)
                 if getattr(resp, "status_code", 200) < 400:
                     html_text = getattr(resp, "text", "") or ""
                     clean = html_text.replace("\\/", "/")
@@ -3644,7 +3911,19 @@ class FacebookProvider(GalleryDlProvider):
             tab_urls.append(f"{profile_base}/photos")
         if include_albums_tab and not albums_status["complete"]:
             tab_urls.append(f"{profile_base}/photos_albums")
-        if include_avatar:
+        warm_blob = (
+            str(getattr(extractor, "_xaku_warm_root_html", "") or "")
+            + "\n"
+            + str(getattr(extractor, "_xaku_warm_photos_html", "") or "")
+        )
+        has_warm_og_avatar = bool(
+            re.search(
+                r'<meta[^>]+property="og:image"[^>]+content="https?://[^"]+"',
+                warm_blob,
+                re.IGNORECASE,
+            )
+        )
+        if include_avatar and photos_status["count"] == 0 and not has_warm_og_avatar:
             tab_urls.append(f"{profile_base}/avatar")
 
         for tab_url in tab_urls:
@@ -3662,6 +3941,8 @@ class FacebookProvider(GalleryDlProvider):
                     deduped = self._dedupe_photo_post(post, seen_photo_keys, state)
                     if deduped is not None:
                         yield deduped
+            except FacebookSessionHaltedError:
+                raise
             except XakuMediaError as exc:
                 warn(f"Facebook {tab_url.rsplit('/', 1)[-1]} discovery ended early: {exc.message}")
             except Exception as exc:
@@ -3691,6 +3972,9 @@ class FacebookProvider(GalleryDlProvider):
         else:
             try:
                 resp = extractor.request(profile_base, fatal=False)
+                self._check_response_integrity(extractor, resp)
+            except FacebookSessionHaltedError:
+                raise
             except Exception:
                 return
             if getattr(resp, "status_code", 200) >= 400:
@@ -3988,7 +4272,12 @@ class FacebookProvider(GalleryDlProvider):
             self._polite_pause(extractor, cancel_event)
             current_chunks = _parse_ndjson_chunks(next_raw) if next_raw else []
 
-    def hydrate_media_timestamp(self, media_item: MediaItem) -> float | None:
+    def hydrate_media_timestamp(
+        self,
+        media_item: MediaItem,
+        *,
+        extractor: Any | None = None,
+    ) -> float | None:
         """Lazily fetch the publish timestamp for a Facebook photo/reel when missing."""
         existing = (media_item.metadata_extra or {}).get("published_timestamp")
         if isinstance(existing, (int, float)) and existing > 0:
@@ -3997,8 +4286,9 @@ class FacebookProvider(GalleryDlProvider):
         if not target_url or "facebook.com" not in target_url.lower():
             return None
         try:
-            extractor = self._prepare_extractor("https://www.facebook.com/reel/0")
-            resp = extractor.request(target_url, fatal=False)
+            active_ex = extractor or self._prepare_extractor("https://www.facebook.com/reel/0")
+            resp = active_ex.request(target_url, fatal=False)
+            self._check_response_integrity(active_ex, resp)
             html_text = getattr(resp, "text", "") or ""
             clean = html_text.replace("\\/", "/")
             m = re.search(
@@ -4010,9 +4300,20 @@ class FacebookProvider(GalleryDlProvider):
                 if ts > 0:
                     media_item.metadata_extra["published_timestamp"] = ts
                     return ts
+        except FacebookSessionHaltedError:
+            raise
         except Exception:
             return None
         return None
+
+    @staticmethod
+    def _cookie_file_c_user(cpath: str | None) -> str:
+        if not cpath:
+            return ""
+        try:
+            return str(get_cookies_dict_from_file(cpath).get("c_user") or "")
+        except Exception:
+            return ""
 
     def _iter_prioritized_facebook_cookies(
         self,
@@ -4034,6 +4335,7 @@ class FacebookProvider(GalleryDlProvider):
         fallback_unauth: list[tuple[str | None, Any]] = []
         active_count = 0
         expired_count = 0
+        cooldown_skipped = 0
 
         def _execute_candidate(cpath: str | None, ex: Any) -> Iterator[Post]:
             nonlocal last_attempt_warnings, last_exc
@@ -4041,40 +4343,94 @@ class FacebookProvider(GalleryDlProvider):
             state.visited.clear()
             attempt_warnings = CookieAttemptWarnings(warn)
             emitted_before = state.posts_emitted
-            try:
-                with self._using_cookie_override(cpath):
-                    for post in runner(cpath, ex, attempt_warnings):
+            lock_key = str(
+                getattr(ex, "_xaku_c_user_id", "")
+                or self._cookie_file_c_user(cpath)
+                or cpath
+                or "anonymous"
+            )
+            session_lock = _get_cookie_session_lock(lock_key)
+            with session_lock:
+                try:
+                    with self._using_cookie_override(cpath):
+                        for post in runner(cpath, ex, attempt_warnings):
+                            attempt_warnings.activate_live()
+                            yield post
+                    if state.posts_emitted > emitted_before:
                         attempt_warnings.activate_live()
-                        yield post
-                if state.posts_emitted > emitted_before:
-                    attempt_warnings.activate_live()
-                else:
-                    last_attempt_warnings = attempt_warnings
-            except UnsupportedSourceError:
-                raise
-            except (
-                AuthenticationError,
-                AuthorizationError,
-                NotFoundError,
-                HttpError,
-                NoExtractorError,
-                ExtractionError,
-            ) as exc:
-                if state.posts_emitted > emitted_before:
-                    attempt_warnings.activate_live()
+                    else:
+                        last_attempt_warnings = attempt_warnings
+                except FacebookSessionHaltedError as halt_exc:
+                    warn(str(halt_exc))
                     raise
-                last_exc = exc
-                last_attempt_warnings = attempt_warnings
+                except UnsupportedSourceError:
+                    raise
+                except (
+                    AuthenticationError,
+                    AuthorizationError,
+                    NotFoundError,
+                    HttpError,
+                    NoExtractorError,
+                    ExtractionError,
+                ) as exc:
+                    if state.posts_emitted > emitted_before:
+                        attempt_warnings.activate_live()
+                        raise
+                    last_exc = exc
+                    last_attempt_warnings = attempt_warnings
 
-        for idx, cpath in enumerate(cookie_paths):
-            if cancel_event.is_set():
-                return
+        def _warm_cookie(cpath: str | None) -> Any:
             with self._using_cookie_override(cpath):
-                ex = (
+                return (
                     self._warm_facebook_session(warm_url, cookie_file_override=cpath)
                     if (cpath and len(cookie_paths) > 1)
                     else self._warm_facebook_session(warm_url)
                 )
+
+        for idx, cpath in enumerate(cookie_paths):
+            if cancel_event.is_set():
+                return
+            pre_c_user = self._cookie_file_c_user(cpath)
+            cooldown_rem = _is_cookie_in_cooldown([cpath, pre_c_user])
+            if cooldown_rem > 0:
+                cooldown_skipped += 1
+                logger.info(
+                    "Skipping cooled-down Facebook cookie %d/%d (%ds left).",
+                    idx + 1,
+                    len(cookie_paths),
+                    int(cooldown_rem),
+                )
+                continue
+
+            if len(cookie_paths) > 1 and pre_c_user and idx + 1 < len(cookie_paths):
+                with _SAFETY_LOCK:
+                    cached = _WARM_ACCESS_CACHE.get((pre_c_user, warm_url))
+                if cached and (time.time() - cached[0]) < _WARM_ACCESS_TTL_SECONDS:
+                    access_info = cached[1]
+                    if (
+                        access_info.get("is_locked")
+                        or not access_info.get("has_photo_edges", False)
+                        or access_info.get("is_non_friend")
+                    ):
+                        locked_rank = 1 if access_info.get("is_locked") else 0
+                        photo_rank = 0 if access_info.get("has_photo_edges") else 1
+                        friend_rank = (
+                            0
+                            if access_info.get("is_friend")
+                            else (2 if access_info.get("is_non_friend") else 1)
+                        )
+                        deferred_candidates.append(
+                            ((locked_rank, friend_rank, photo_rank, idx), cpath, None)
+                        )
+                        active_count += 1
+                        continue
+
+            try:
+                ex = _warm_cookie(cpath)
+            except FacebookSessionHaltedError as halt_exc:
+                warn(str(halt_exc))
+                raise
+
             is_unauth = bool(
                 getattr(ex, "_xaku_session_expired", False)
                 or getattr(ex, "_xaku_session_logged_out", False)
@@ -4085,7 +4441,7 @@ class FacebookProvider(GalleryDlProvider):
             is_friend = bool(getattr(ex, "_xaku_is_friend", False))
             is_non_friend = bool(getattr(ex, "_xaku_non_friend", False))
             friend_rank = 0 if is_friend else (2 if is_non_friend else 1)
-            c_user_id = str(getattr(ex, "_xaku_c_user_id", "") or "")
+            c_user_id = str(getattr(ex, "_xaku_c_user_id", "") or pre_c_user)
 
             if is_unauth:
                 expired_count += 1
@@ -4106,7 +4462,7 @@ class FacebookProvider(GalleryDlProvider):
                 deferred_candidates.append(
                     ((locked_rank, friend_rank, photo_rank, idx), cpath, ex)
                 )
-                self._polite_pause(ex, cancel_event, 0.15, 0.30)
+                self._polite_pause(ex, cancel_event, 2.5, 4.5)
                 continue
 
             active_tried_paths.add(cpath)
@@ -4120,7 +4476,7 @@ class FacebookProvider(GalleryDlProvider):
                     len(cookie_paths),
                     warm_url or safe_url,
                 )
-                self._polite_pause(ex, cancel_event, 0.20, 0.35)
+                self._polite_pause(ex, cancel_event, 2.5, 4.5)
 
         deferred_candidates.sort(key=lambda item: item[0])
         for idx, (_rank, cpath, ex) in enumerate(deferred_candidates):
@@ -4128,12 +4484,24 @@ class FacebookProvider(GalleryDlProvider):
                 return
             if cpath in active_tried_paths:
                 continue
+            if ex is None:
+                try:
+                    ex = _warm_cookie(cpath)
+                except FacebookSessionHaltedError as halt_exc:
+                    warn(str(halt_exc))
+                    raise
+                if bool(
+                    getattr(ex, "_xaku_session_expired", False)
+                    or getattr(ex, "_xaku_session_logged_out", False)
+                ):
+                    expired_count += 1
+                    continue
             active_tried_paths.add(cpath)
             yield from _execute_candidate(cpath, ex)
             if state.posts_emitted > 0:
                 return
             if idx + 1 < len(deferred_candidates):
-                self._polite_pause(ex, cancel_event, 0.20, 0.35)
+                self._polite_pause(ex, cancel_event, 2.5, 4.5)
 
         if active_count == 0 and fallback_unauth and not cancel_event.is_set():
             cpath, ex = fallback_unauth[0]
@@ -4142,6 +4510,11 @@ class FacebookProvider(GalleryDlProvider):
                 return
 
         if state.posts_emitted == 0:
+            if cooldown_skipped > 0 and active_count == 0:
+                raise FacebookSessionHaltedError(
+                    "Facebook cookie profile is temporarily paused after a recent rate-limit or "
+                    "restriction warning. Wait 30 minutes or import a secondary account cookie."
+                )
             if active_count == 0 and expired_count > 0:
                 warn(
                     "Imported Facebook session cookies expired or were logged out by "
@@ -4341,6 +4714,8 @@ class FacebookProvider(GalleryDlProvider):
                                 ),
                                 state,
                             )
+                        except FacebookSessionHaltedError:
+                            raise
                         except Exception as exc:
                             logger.debug(
                                 "Facebook highlights skipped for %s: %s",
@@ -4391,6 +4766,8 @@ class FacebookProvider(GalleryDlProvider):
                                 ),
                                 state,
                             )
+                        except FacebookSessionHaltedError:
+                            raise
                         except Exception as exc:
                             logger.debug(
                                 "Facebook timeline sweep skipped for %s: %s",
@@ -4494,6 +4871,8 @@ class FacebookProvider(GalleryDlProvider):
                     state,
                     depth=0,
                 )
+            except FacebookSessionHaltedError:
+                raise
             except Exception:
                 # Post URLs (/posts/..., /permalink.php) often embed video that gallery-dl misses
                 if (

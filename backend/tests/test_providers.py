@@ -817,8 +817,9 @@ def test_tiktok_image_post_uses_embedded_slide_data(
 def test_gallerydl_auth_sites_use_chrome_user_agent_preset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Auth-heavy extractors need gallery-dl's "+chrome" preset, not a literal UA."""
+    """Auth-heavy extractors use Windows Chrome 136 UA and disable cookie file writes."""
     from xakumedia.db import default_repository
+    from xakumedia.providers.chrome_session import WINDOWS_CHROME_UA
 
     configured: list[tuple[tuple[str, ...], str, object]] = []
     extractor = SimpleNamespace(
@@ -839,7 +840,8 @@ def test_gallerydl_auth_sites_use_chrome_user_agent_preset(
 
     GalleryDlProvider()._prepare_extractor("https://www.instagram.com/nasa/")
 
-    assert (("extractor", "instagram"), "user-agent", "+chrome") in configured
+    assert (("extractor", "instagram"), "user-agent", WINDOWS_CHROME_UA) in configured
+    assert (("extractor", "instagram"), "cookies-update", False) in configured
     assert (("extractor", "instagram"), "videos", "merged") in configured
 
 

@@ -4,14 +4,14 @@ from urllib.parse import urlparse
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 )
 
 # Some hosts reject browser-spoofing user agents (e.g. Wikimedia's upload CDN)
 # while others reject unknown ones. The browser UA is tried first, then this
 # honest identifier, so downloads work on both kinds of servers.
 IDENTIFYING_USER_AGENT = (
-    "XakuMedia/2.0.0 (media downloader; +https://github.com/Xakuraii/xaku-media)"
+    "XakuMedia/2.0.1 (media downloader; +https://github.com/Xakuraii/xaku-media)"
 )
 
 
@@ -37,12 +37,31 @@ _SOCIAL_AND_CDN_HOSTS = {
 }
 
 
+_SIGNED_MEDIA_CDN_HOSTS = {
+    "fbcdn.net",
+    "fbsbx.com",
+    "cdninstagram.com",
+    "twimg.com",
+    "tiktokcdn.com",
+    "googlevideo.com",
+    "ytimg.com",
+}
+
+
 def is_sensitive_platform_url(url: str) -> bool:
     """Return True when URL belongs to a major social or signed-CDN host."""
     host = extract_domain_from_url(url)
     if not host:
         return False
     return any(host == d or host.endswith(f".{d}") for d in _SOCIAL_AND_CDN_HOSTS)
+
+
+def is_signed_media_cdn_url(url: str) -> bool:
+    """Return True when URL serves tokenized CDN media that never needs account cookies."""
+    host = extract_domain_from_url(url)
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _SIGNED_MEDIA_CDN_HOSTS)
 
 
 def alternate_user_agent(

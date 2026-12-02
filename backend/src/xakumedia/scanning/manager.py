@@ -28,7 +28,7 @@ from ..models.post import (
     ScanStatus,
 )
 from ..models.url import ClassifiedUrl, UrlCategory
-from ..providers.base import host_of
+from ..providers.base import canonical_rate_limit_key, host_of
 from ..providers.registry import provider_capabilities, resolve_provider
 from ..server.loop import send_notification
 from ..server.protocol import JsonRpcNotification
@@ -117,7 +117,7 @@ class ScanManager:
         self._shutting_down = False
 
     def _host_semaphore(self, url: str) -> threading.Semaphore:
-        host = host_of(url) or "default"
+        host = canonical_rate_limit_key(url)
         with self._lock:
             sem = self._host_semaphores.get(host)
             if sem is None:

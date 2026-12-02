@@ -17,7 +17,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .._native import get_native_module
-from ..auth.headers import alternate_user_agent, build_request_headers_for_url
+from ..auth.headers import (
+    alternate_user_agent,
+    build_request_headers_for_url,
+    is_signed_media_cdn_url,
+)
 from ..core.config import default_config
 from ..core.logging import get_logger
 from ..exceptions.base import (
@@ -110,12 +114,13 @@ def _cached_auth_for_url(
             return resolved_domain_headers, dict(c_hit[1])
 
     loaded_cookies: dict[str, str] = {}
-    try:
-        cookie_profile = default_repository.get_cookie_profile_for_domain(url)
-        if cookie_profile and cookie_profile.cookie_file_path:
-            loaded_cookies.update(get_cookies_dict_from_file(cookie_profile.cookie_file_path))
-    except Exception:
-        pass
+    if not is_signed_media_cdn_url(url):
+        try:
+            cookie_profile = default_repository.get_cookie_profile_for_domain(url)
+            if cookie_profile and cookie_profile.cookie_file_path:
+                loaded_cookies.update(get_cookies_dict_from_file(cookie_profile.cookie_file_path))
+        except Exception:
+            pass
     with _AUTH_CACHE_LOCK:
         if len(_COOKIE_PROFILE_CACHE) > 256:
             _COOKIE_PROFILE_CACHE.clear()
