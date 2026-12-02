@@ -748,3 +748,134 @@ def test_tiktok_cover_rejected_and_metadata_avatar_used(repo: MediaRepository) -
     )
     enriched = enrich_source_metadata(saved, repo, fetch_remote=False)
     assert enriched.thumbnail_url == real_avatar
+
+
+def test_fetch_profile_avatar_never_sends_facebook_cookies(
+    repo: MediaRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xakumedia.auth.models import CookieProfileRecord
+    from xakumedia.db import default_repository
+    from xakumedia.sources.avatars import fetch_profile_avatar_url
+
+    cookie_file = tmp_path / "fb_cookie.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n.facebook.com\tTRUE\t/\tTRUE\t0\tc_user\t123456\n",
+        encoding="utf-8",
+    )
+    repo.save_cookie_profile(
+        CookieProfileRecord(
+            id="fb-ck-1",
+            domain="facebook.com",
+            browser="manual",
+            cookie_file_path=str(cookie_file),
+            cookie_count=1,
+        )
+    )
+    monkeypatch.setattr(
+        default_repository,
+        "get_cookie_profile_for_domain",
+        repo.get_cookie_profile_for_domain,
+    )
+
+    captured_cookies: list[dict[str, str]] = []
+
+    class FakeClient:
+        def __init__(self, *, cookies=None, **kwargs) -> None:
+            _ = kwargs
+            captured_cookies.append(dict(cookies or {}))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> bool:
+            return False
+
+        def get(self, url: str):
+            return type(
+                "Resp",
+                (),
+                {
+                    "status_code": 200,
+                    "headers": {"content-type": "text/html"},
+                    "url": url,
+                    "text": '<meta property="og:image" content="https://cdn.example.com/av.jpg">',
+                },
+            )()
+
+    with patch("xakumedia.sources.avatars.httpx.Client", FakeClient):
+        avatar_url = fetch_profile_avatar_url("https://www.facebook.com/slkemneakag66")
+
+    assert avatar_url == "https://cdn.example.com/av.jpg"
+    assert captured_cookies == [{}]
+
+
+def test_save_source_preserves_and_caches_chosen_tiktok_video_or_image_thumbnail(
+    repo: MediaRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xakumedia.core.config import default_config
+    from xakumedia.sources.avatars import prefetch_missing_avatars_async
+
+    monkeypatch.setattr(default_config, "data_dir", tmp_path)
+    chosen_cover = "https://p16-sign-sg.tiktokcdn.com/tos-alisg-p-0037/video_cover~tplv-noop.image"
+    profile_default = "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpeg"
+
+    class FakeImgClient:
+        def __init__(self, **kwargs) -> None:
+            _ = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> bool:
+            return False
+
+        def get(self, url: str):
+            assert url == chosen_cover
+            return type(
+                "Resp",
+                (),
+                {
+                    "status_code": 200,
+                    "headers": {"content-type": "image/jpeg"},
+                    "content": b"\xff\xd8\xff\xe0" + b"0" * 64,
+                },
+            )()
+
+    dispatcher = RpcDispatcher(repository=repo)
+    with (
+        patch("xakumedia.sources.avatars.httpx.Client", FakeImgClient),
+        patch("xakumedia.sources.rescan._fetch_page_avatar", return_value=profile_default),
+        patch("xakumedia.sources.avatars.fetch_profile_avatar_url", return_value=profile_default),
+    ):
+        res = dispatcher.dispatch(
+            JsonRpcRequest(
+                id="save-tt-chosen",
+                method="save_source",
+                params={
+                    "url": "https://www.tiktok.com/@creator_chosen",
+                    "title": "@creator_chosen",
+                    "author": "creator_chosen",
+                    "thumbnail_url": chosen_cover,
+                },
+            )
+        )
+        assert res.error is None
+        saved_src = res.result["source"]
+        assert saved_src["thumbnail_url"] == chosen_cover
+        assert saved_src["cached_avatar_path"]
+        assert Path(saved_src["cached_avatar_path"]).is_file()
+
+        # Listing saved sources & prefetching must NEVER overwrite the cached video/image avatar
+        # with the creator's default TikTok profile picture.
+        listed = dispatcher.dispatch(
+            JsonRpcRequest(id="list-tt", method="get_saved_sources", params={})
+        )
+        assert listed.error is None
+        src_row = next(s for s in listed.result["sources"] if s["url"].endswith("@creator_chosen"))
+        assert src_row["thumbnail_url"] == chosen_cover
+        prefetch_missing_avatars_async([repo.get_source(src_row["id"])], repository=repo)
+        assert repo.get_source(src_row["id"]).thumbnail_url == chosen_cover

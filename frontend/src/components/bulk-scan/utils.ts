@@ -186,6 +186,21 @@ export function visibleMedia(post: PostWithScan, filter: MediaFilter): Discovere
   return post.media_items;
 }
 
+/**
+ * Pick the thumbnail URL for saving/bookmarking a specific video or photo card
+ * as a creator's Saved Source avatar, preferring that media's own image/cover
+ * before falling back to an extractor's default profile avatar.
+ */
+export function avatarThumbFor(item: DiscoveredMediaItem): string | null {
+  const thumb = typeof item.thumbnail_url === "string" ? item.thumbnail_url.trim() : "";
+  if (thumb) return thumb;
+  const orig = typeof item.original_url === "string" ? item.original_url.trim() : "";
+  if (orig) return orig;
+  const extra = (item.metadata_extra || {}) as Record<string, unknown>;
+  const authorAvatar = typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
+  return authorAvatar || null;
+}
+
 export interface ImageEntry {
   item: DiscoveredMediaItem;
   post: PostWithScan;

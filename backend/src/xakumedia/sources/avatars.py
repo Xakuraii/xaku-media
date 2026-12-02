@@ -148,14 +148,6 @@ def _request_headers_and_cookies(
                 cookies.update(get_cookies_dict_from_file(profile.cookie_file_path))
         except Exception:
             pass
-    elif include_cookies and referer_url is None:
-        # Only attach cookies when explicitly fetching the profile page itself
-        try:
-            profile = default_repository.get_cookie_profile_for_domain(target_url)
-            if profile and profile.cookie_file_path:
-                cookies.update(get_cookies_dict_from_file(profile.cookie_file_path))
-        except Exception:
-            pass
     return headers, cookies
 
 
@@ -270,7 +262,7 @@ def prefetch_missing_avatars_async(
     repository: Any | None = None,
 ) -> None:
     """Warm/repair local avatar cache sequentially on a gentle background thread."""
-    pending: list[tuple[Any, str, str | None, bool]] = []
+    pending: list[tuple[Any, str, str | None]] = []
     with _AVATAR_LOCK:
         for src in sources:
             url = getattr(src, "url", None)
@@ -278,9 +270,13 @@ def prefetch_missing_avatars_async(
             if not url:
                 continue
             is_tiktok = "tiktok.com" in url.lower()
-            bad_cover = is_tiktok and is_likely_video_cover_url(thumb)
-            has_cached = bool(getattr(src, "cached_avatar_path", None))
-            if has_cached and not bad_cover:
+            has_cached = bool(
+                getattr(src, "cached_avatar_path", None)
+                and get_cached_avatar_path(
+                    url, expected_remote_url=thumb, strict_remote=True
+                )
+            )
+            if has_cached:
                 continue
             if not thumb and not is_tiktok:
                 continue
@@ -288,7 +284,7 @@ def prefetch_missing_avatars_async(
             if key in _IN_FLIGHT_REFRESHES:
                 continue
             _IN_FLIGHT_REFRESHES.add(key)
-            pending.append((src, url, thumb, bad_cover))
+            pending.append((src, url, thumb))
             if len(pending) >= max_count:
                 break
 
@@ -299,9 +295,9 @@ def prefetch_missing_avatars_async(
 
     def _worker() -> None:
         try:
-            for idx, (src, url, thumb, bad_cover) in enumerate(pending):
+            for idx, (src, url, thumb) in enumerate(pending):
                 cached: str | None = None
-                if thumb and not bad_cover:
+                if thumb:
                     cached = cache_avatar_image(url, thumb, force_refresh=False)
                 if not cached:
                     fresh = fetch_profile_avatar_url(url)
@@ -317,7 +313,7 @@ def prefetch_missing_avatars_async(
                         time.sleep(0.3)
         finally:
             with _AVATAR_LOCK:
-                for _, url, _, _ in pending:
+                for _, url, _ in pending:
                     _IN_FLIGHT_REFRESHES.discard(avatar_cache_key(url))
 
     threading.Thread(
@@ -432,7 +428,9 @@ def fetch_profile_avatar_url(url: str) -> str | None:
         if hit:
             return hit
 
-    headers, cookies = _request_headers_and_cookies(safe_url, include_cookies=not is_tiktok_url)
+    headers, cookies = _request_headers_and_cookies(
+        safe_url, include_cookies=not is_sensitive_platform_url(safe_url)
+    )
     headers.setdefault("Accept", "text/html,application/xhtml+xml")
 
     if is_tiktok_url:

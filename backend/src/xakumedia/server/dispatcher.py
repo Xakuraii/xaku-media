@@ -904,7 +904,16 @@ class RpcDispatcher:
                 last_scanned_at=params.get("last_scanned_at"),
                 last_item_count=params.get("last_item_count", 0),
             )
-            source = enrich_source_metadata(source, repository=repo, fetch_remote=True)
+            explicit_thumb = bool(
+                isinstance(params.get("thumbnail_url"), str)
+                and params.get("thumbnail_url", "").strip()
+            )
+            source = enrich_source_metadata(
+                source,
+                repository=repo,
+                fetch_remote=True,
+                preserve_thumbnail=explicit_thumb,
+            )
             existing = repo.get_source_by_url(source.url)
             if existing is not None and existing.id != source.id:
                 source.id = existing.id

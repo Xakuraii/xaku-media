@@ -377,11 +377,12 @@ export function BulkScanView({
         next.add(canonicalUrl);
         return next;
       });
-      if (extra?.thumbnail_url) {
+      const savedThumb = res?.source?.thumbnail_url || extra?.thumbnail_url;
+      if (savedThumb) {
         setSavedAvatars((prev) => {
           const next = new Map(prev);
-          next.set(url, extra.thumbnail_url!);
-          next.set(canonicalUrl, extra.thumbnail_url!);
+          next.set(url, savedThumb);
+          next.set(canonicalUrl, savedThumb);
           return next;
         });
       }
@@ -479,30 +480,15 @@ export function BulkScanView({
     })();
 
     let thumbnailUrl: string | undefined;
-    // 0. Prefer explicit creator profile avatar emitted by extractor metadata
+    // 1. Prefer discovered media thumbnail (video cover or photo thumbnail)
     for (const post of posts) {
       for (const item of post.media_items) {
-        const extra = (item.metadata_extra || {}) as Record<string, unknown>;
-        const authorAvatar =
-          typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
-        if (isUsableAvatarCandidate(authorAvatar)) {
-          thumbnailUrl = authorAvatar;
+        if (isUsableAvatarCandidate(item.thumbnail_url)) {
+          thumbnailUrl = item.thumbnail_url;
           break;
         }
       }
       if (thumbnailUrl) break;
-    }
-    // 1. Prefer image thumbnail_url
-    if (!thumbnailUrl) {
-      for (const post of posts) {
-        for (const item of post.media_items) {
-          if (isUsableAvatarCandidate(item.thumbnail_url)) {
-            thumbnailUrl = item.thumbnail_url;
-            break;
-          }
-        }
-        if (thumbnailUrl) break;
-      }
     }
     // 2. Fallback to image original_url (gallery-dl albums often omit thumbnail_url)
     if (!thumbnailUrl) {
@@ -516,7 +502,22 @@ export function BulkScanView({
         if (thumbnailUrl) break;
       }
     }
-    // 3. Fallback to first video's stream URL (SourceAvatar renders a <video> poster)
+    // 3. Fallback to extractor profile avatar when media items have no thumbnail
+    if (!thumbnailUrl) {
+      for (const post of posts) {
+        for (const item of post.media_items) {
+          const extra = (item.metadata_extra || {}) as Record<string, unknown>;
+          const authorAvatar =
+            typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
+          if (isUsableAvatarCandidate(authorAvatar)) {
+            thumbnailUrl = authorAvatar;
+            break;
+          }
+        }
+        if (thumbnailUrl) break;
+      }
+    }
+    // 4. Fallback to first video's stream URL (SourceAvatar renders a <video> poster)
     if (!thumbnailUrl) {
       for (const post of posts) {
         for (const item of post.media_items) {

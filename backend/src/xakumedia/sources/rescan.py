@@ -3,6 +3,7 @@
 import html
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from urllib.parse import urljoin, urlsplit
@@ -27,6 +28,7 @@ from ..models.media import MediaItem
 from ..models.post import ScanOptions
 from ..models.source import IncrementalScanResult, RescanAllSummary, SavedSource
 from ..models.url import ClassifiedUrl
+from ..providers.base import canonical_rate_limit_key
 from ..providers.registry import resolve_provider
 from ..scanners.direct import classify_direct_url
 from ..utils.security import validate_url_security
@@ -249,6 +251,7 @@ def enrich_source_metadata(
     repository: MediaRepository | None = None,
     *,
     fetch_remote: bool = True,
+    preserve_thumbnail: bool = False,
 ) -> SavedSource:
     """Fill missing platform, author, canonical URL, and profile picture on a SavedSource."""
     from ..providers.platforms.facebook import canonicalize_facebook_source_url
@@ -295,7 +298,9 @@ def enrich_source_metadata(
 
     is_tt = "tiktok.com" in (source.url or "").lower()
     if not _is_usable_avatar_url(source.thumbnail_url) or (
-        is_tt and is_likely_video_cover_url(source.thumbnail_url)
+        not preserve_thumbnail
+        and is_tt
+        and is_likely_video_cover_url(source.thumbnail_url)
     ):
         source.thumbnail_url = None
 
@@ -309,7 +314,9 @@ def enrich_source_metadata(
                 source.thumbnail_url = remote
 
     if fetch_remote and source.thumbnail_url:
-        cached_path = cache_avatar_image(source.url, source.thumbnail_url)
+        cached_path = cache_avatar_image(
+            source.url, source.thumbnail_url, force_refresh=preserve_thumbnail
+        )
         if cached_path:
             source.cached_avatar_path = cached_path
     elif not source.cached_avatar_path:
@@ -553,7 +560,21 @@ def incremental_rescan_source(
         None,
     )
     is_tt_source = "tiktok.com" in (source.url or "").lower()
-    fresh_avatar = author_avatar or _fetch_page_avatar(source.url)
+    keep_chosen_tt_cover = bool(
+        is_tt_source
+        and _is_usable_avatar_url(source.thumbnail_url)
+        and is_likely_video_cover_url(source.thumbnail_url)
+        and get_cached_avatar_path(
+            source.url,
+            expected_remote_url=source.thumbnail_url,
+            strict_remote=True,
+        )
+    )
+    fresh_avatar = (
+        None
+        if keep_chosen_tt_cover
+        else (author_avatar or _fetch_page_avatar(source.url))
+    )
     if not fresh_avatar and not is_tt_source and not _is_usable_avatar_url(source.thumbnail_url):
         fresh_avatar = first_thumb
     first_author = next(
@@ -636,16 +657,25 @@ def rescan_all_sources(
 
     host_locks: dict[str, threading.Lock] = {}
     host_locks_guard = threading.Lock()
+    last_finished: dict[str, float] = {}
 
     def _run_source(src: SavedSource):
-        try:
-            host = (urlsplit(src.url).hostname or "").lower() or "default"
-        except ValueError:
-            host = "default"
+        key = canonical_rate_limit_key(src.url)
         with host_locks_guard:
-            lock = host_locks.setdefault(host, threading.Lock())
+            lock = host_locks.setdefault(key, threading.Lock())
         with lock:
-            return incremental_rescan_source(src, repository=repo)
+            if key in ("facebook", "instagram", "x"):
+                with host_locks_guard:
+                    prev_ts = last_finished.get(key)
+                if prev_ts is not None:
+                    elapsed = time.monotonic() - prev_ts
+                    if elapsed < 2.5:
+                        time.sleep(2.5 - elapsed)
+            try:
+                return incremental_rescan_source(src, repository=repo)
+            finally:
+                with host_locks_guard:
+                    last_finished[key] = time.monotonic()
 
     worker_count = max(1, min(max_workers, len(sources)))
     results_by_index: dict[int, IncrementalScanResult] = {}
