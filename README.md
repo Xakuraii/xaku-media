@@ -8,8 +8,8 @@
 *Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
 
 <p>
-  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.0">
-    <img src="https://img.shields.io/badge/release-v2.0.0-e11d48?style=flat-square" alt="Release v2.0.0" />
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.1">
+    <img src="https://img.shields.io/badge/release-v2.0.1-e11d48?style=flat-square" alt="Release v2.0.1" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -19,8 +19,9 @@
 </p>
 
 <p>
+  <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
-  <a href="#whats-new-in-v200">What&apos;s New in v2.0.0</a> •
+  <a href="#whats-new-in-v201">What&apos;s New in v2.0.1</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#development--build-from-source">Build from Source</a> •
@@ -31,18 +32,29 @@
 
 ---
 
-## Overview
+## What is XakuMedia?
 
-**XakuMedia** is a local-first Windows 10/11 desktop application for discovering, previewing, filtering, and bulk-downloading publicly accessible photos and videos—without cloud accounts, rate-throttled web wrappers, or lossy recompression.
+**XakuMedia** is a local-first Windows 10/11 desktop **bulk media downloader** built for archiving entire creators, channels, profiles, albums, playlists, and stories—not just one link at a time.
 
-Paste creator profiles, channels, albums, playlists, stories, or direct media URLs; inspect results inside virtualized 60 FPS media grids synced against local `xakumedia-library.json` manifests; skip what you don't need; and batch-download cleanly into organized `<Platform>/<Creator>/Videos|Images` folders.
+### Why I Built It
+Downloading videos or photos from a specific creator or channel **one by one** wastes hours. Most web downloaders only let you paste a **single video or image URL** instead of scanning a whole profile, and the few sites that claim "bulk download" usually impose tight caps, watermarks, or cut off most of a user's media behind limits.
+
+**XakuMedia solves this directly on your PC**—and instead of limiting it to one site, it brings together **YouTube, Facebook, Instagram, TikTok, and X (Twitter)** (plus `gallery-dl` web galleries and direct links) inside one fast desktop app with no arbitrary item limits, cloud accounts, or lossy recompression.
+
+### Built for Full-Profile Bulk Archiving
+- **More than a single-link downloader:** Paste a creator profile, channel, playlist, album, highlights, or 24h story URL to discover all available videos and photos in one scan.
+- **Preview, filter, and download cleanly:** Inspect results inside virtualized 60 FPS media grids synced against local `xakumedia-library.json` manifests, skip duplicates or unwanted clips, and batch-save into organized `<Platform>/<Creator>/Videos|Images` folders.
+- **Unlock full platform access with your own cookies:** Strict platforms like **Facebook, Instagram, TikTok, and X** restrict profile tabs, stories, highlights, higher bitrates, or full timelines behind login gates. XakuMedia lets you import your own local Netscape `.txt` cookies (**Settings → Cookies & Sessions**) to unlock their full potential—supporting multi-cookie failover while keeping every credential 100% local on your machine.
 
 ---
 
-## What's New in v2.0.0
+## What's New in v2.0.1
 
-Version **2.0.0** is a major architectural and extraction milestone combining native Rust acceleration, full 5-platform story/profile discovery, multi-account cookie failover, and smarter library management:
+Patch **2.0.1** hardens session safety across all 5 platforms, upgrades video preview compatibility, restores TikTok creator avatars, unifies Facebook creator folders, and groups standalone photos into one compact grid on top of the **v2.0.0** Rust + Python foundation:
 
+- **🛡️ Chrome TLS & Session Protection (`curl_cffi` `chrome136`):** Replaces HTTP/1.1 non-browser extractors with BoringSSL Chrome HTTP/2 TLS + Windows headers, adds Facebook GraphQL `jazoest`/CORS headers, enforces human-paced delays, removes background/CDN cookie leaks, and triggers an instant circuit-breaker halt on checkpoints or HTTP `429`.
+- **🖼️ Standalone Photos Grid & Smart Failover:** Groups single-photo posts across all platforms into one paginated `Photos` grid while preserving multi-image albums, plus friend/private early-failover across Facebook, Instagram, X, and cookieless TikTok SlardarWAF fallback.
+- **🎬 Playback & Library Fixes:** Prefers H.264/MP4 over incompatible codecs, adds HTTP `Range` (`206`) local streaming + H.264/AAC preview fallback, restores TikTok `avatarLarger` thumbnails, and unifies Facebook creator folders.
 - **🦀 Hybrid Rust + Python Core (`_xaku_native.pyd`):** Native PyO3 multi-threaded HTTP streaming, fast local library/JSON manifest scanning, and XML DASH MPD parsing with transparent Python fallback.
 - **🔐 Multi-File Cookie Import & 5-Platform Failover:** Import multiple Netscape `.txt` cookie files at once in **Settings → Cookies & Sessions**. XakuMedia ranks active unlocked accounts first and fails over sequentially across saved cookies on **Facebook, TikTok, Instagram, X, YouTube**, `gallery-dl`, and direct media streams (`HTTP 401/403`).
 - **📸 Complete 5-Platform Discovery:**
@@ -78,10 +90,10 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.0.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.0.0.exe` | ~155 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.0.1.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.0.1.exe` | ~155 MB | Single-file zero-install binary |
 
-Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.1)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 
 ### Windows SmartScreen Notice
 Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
@@ -201,8 +213,8 @@ npm run package:win
 ```
 
 Output installers are written to `dist-package/`:
-- `XakuMedia-Setup-2.0.0.exe` (NSIS Installer)
-- `XakuMedia-Portable-2.0.0.exe` (Portable Executable)
+- `XakuMedia-Setup-2.0.1.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.0.1.exe` (Portable Executable)
 - `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
@@ -212,11 +224,11 @@ Output installers are written to `dist-package/`:
 | Document | Description |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.0.0 changes, and verified test benchmarks |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.0.1 changes, and verified test benchmarks |
 | **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, covering indexes, and maintenance CLI |
 | **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.0.0 changelog, architecture highlights, and installer artifacts |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.0.1 changelog, architecture highlights, and installer artifacts |
 | **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
 | **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 

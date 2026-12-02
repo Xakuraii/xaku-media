@@ -1018,6 +1018,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {authActiveTab === "cookies" ? (
           <div className="space-y-4">
+            {/* Account Safety Advisory */}
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-amber-800 dark:text-amber-300">
+              <Shield className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-0.5 text-[11px] leading-relaxed">
+                <p className="font-semibold">Account Safety Recommended</p>
+                <p className="opacity-90">
+                  XakuMedia uses Chrome HTTP/2 TLS impersonation, human-paced single-session requests, and automatic checkpoint stops to lower risk. However, Facebook and Instagram still run strict server-side automation checks — for irreplaceable personal accounts, import a dedicated secondary account cookie for bulk scanning and wait 30 minutes if an account is ever warned.
+                </p>
+              </div>
+            </div>
+
             {/* Importers Toolbar */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-raised/70 border border-hairline rounded-xl p-4">
               {/* Browser Extractor */}
@@ -1367,7 +1378,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <span className="px-2.5 py-0.5 rounded text-xs font-mono bg-page border border-hairline text-ink/80">
-            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.0.0"}
+            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.0.1"}
           </span>
         </div>
 

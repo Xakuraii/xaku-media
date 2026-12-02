@@ -27,6 +27,7 @@ import {
   type PostWithScan,
 } from "./types";
 import {
+  avatarThumbFor,
   chooseFormat,
   formatBytes,
   hostOf,
@@ -79,12 +80,6 @@ function mainSourceFor(post: PostWithScan, item?: DiscoveredMediaItem) {
   }
   const title = author ? `@${author}` : url ? hostOf(url) : "Saved Source";
   return { url, author, title };
-}
-
-function avatarThumbFor(item: DiscoveredMediaItem): string | null {
-  const extra = (item.metadata_extra || {}) as Record<string, unknown>;
-  const authorAvatar = typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
-  return authorAvatar || item.thumbnail_url || item.original_url || null;
 }
 
 interface PostBrowserProps {
@@ -1077,15 +1072,15 @@ const PostGroup = memo(function PostGroup({
   const source = mainSourceFor(post);
   const linkSaved = Boolean(source.url && savedLinks.has(source.url));
   const groupThumb =
+    items.find((item) => item.thumbnail_url)?.thumbnail_url ||
+    items.find((item) => item.media_type === "image")?.original_url ||
+    items[0]?.original_url ||
     items
       .map((item) => {
         const extra = (item.metadata_extra || {}) as Record<string, unknown>;
         return typeof extra.author_avatar === "string" ? extra.author_avatar.trim() : "";
       })
       .find(Boolean) ||
-    items.find((item) => item.thumbnail_url)?.thumbnail_url ||
-    items.find((item) => item.media_type === "image")?.original_url ||
-    items[0]?.original_url ||
     null;
 
   return (

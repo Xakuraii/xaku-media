@@ -7,8 +7,8 @@ function makeUpdateResult(
   overrides: Partial<AppUpdateCheckResult>
 ): AppUpdateCheckResult {
   return {
-    currentVersion: "2.0.0",
-    latestVersion: "v2.0.0",
+    currentVersion: "2.0.1",
+    latestVersion: "v2.0.1",
     hasUpdate: false,
     status: "up_to_date",
     releaseUrl: "https://github.com/Xakuraii/xaku-media/releases",

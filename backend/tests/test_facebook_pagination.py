@@ -1841,3 +1841,219 @@ def test_photos_scope_defers_non_friend_cookie_to_friend_cookie(tmp_path: Path) 
 
     assert ran_extractors == [ex_friend]
     assert [p.provider_post_id for p in posts] == ["friend_photo"]
+
+
+def test_graphql_post_raw_includes_jazoest_and_cors_headers() -> None:
+    from xakumedia.providers.platforms.facebook import (
+        _jazoest_for_dtsg,
+        clear_facebook_session_guards,
+    )
+
+    clear_facebook_session_guards()
+    captured: list[dict[str, Any]] = []
+
+    class RecordingExtractor:
+        cookies: list[Any] = []
+
+        def request(self, url: str, **kwargs: Any) -> FakeResponse:
+            captured.append({"url": url, **kwargs})
+            return FakeResponse('{"data":{"ok":true}}', 200)
+
+    provider = FacebookProvider()
+    ex = RecordingExtractor()
+    raw = provider._graphql_post_raw(
+        ex,
+        fb_dtsg="NAf_Test:12:34",
+        lsd="lsd_tok",
+        friendly_name="SampleQuery",
+        doc_id="12345",
+        variables={"count": 10},
+        referer="https://www.facebook.com/sample/reels",
+    )
+    assert raw == '{"data":{"ok":true}}'
+    assert len(captured) == 1
+    req = captured[0]
+    assert req["headers"]["Sec-Fetch-Dest"] == "empty"
+    assert req["headers"]["Sec-Fetch-Mode"] == "cors"
+    assert req["headers"]["Sec-Fetch-Site"] == "same-origin"
+    assert req["data"]["jazoest"] == _jazoest_for_dtsg("NAf_Test:12:34")
+
+
+def test_facebook_circuit_breaker_halts_immediately_on_security_signals(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from xakumedia.providers.platforms.facebook import (
+        FacebookSessionHaltedError,
+        clear_facebook_session_guards,
+    )
+
+    c1 = str(tmp_path / "fb_main.txt")
+    c2 = str(tmp_path / "fb_backup.txt")
+    Path(c1).write_text(
+        "# Netscape HTTP Cookie File\n.facebook.com\tTRUE\t/\tTRUE\t0\tc_user\t111\n",
+        encoding="utf-8",
+    )
+    Path(c2).write_text(
+        "# Netscape HTTP Cookie File\n.facebook.com\tTRUE\t/\tTRUE\t0\tc_user\t222\n",
+        encoding="utf-8",
+    )
+
+    cases = [
+        FakeResponse("rate limited", 429),
+        type("RedirectResp", (), {"status_code": 200, "text": "<html></html>", "url": "https://www.facebook.com/checkpoint/123"})(),
+        FakeResponse("<html>We suspect automated behavior on your account</html>", 200),
+        FakeResponse('{"error":1357004,"errorSummary":"Sorry, something went wrong"}', 200),
+        FakeResponse('<html>"ACCOUNT_ID":"0"</html>', 200),
+    ]
+
+    for resp_obj in cases:
+        clear_facebook_session_guards()
+        calls: list[str] = []
+
+        class HaltingExtractor:
+            def __init__(self, cpath: str) -> None:
+                self._xaku_cookie_path = cpath
+                self.cookies = [SimpleNamespace(name="c_user", value="111")]
+
+            def request(self, url: str, **kwargs: Any) -> Any:
+                _ = kwargs
+                calls.append(url)
+                return resp_obj
+
+        provider = FacebookProvider()
+        with pytest.raises(FacebookSessionHaltedError):
+            provider._graphql_post_raw(
+                HaltingExtractor(c1),
+                fb_dtsg="dtsg",
+                lsd="lsd",
+                friendly_name="SampleQuery",
+                doc_id="12345",
+                variables={},
+                referer="https://www.facebook.com/user/reels",
+            )
+        # Never retry HTTP 429 or flagged responses
+        assert len(calls) == 1
+
+    # Also verify _iter_prioritized_facebook_cookies does NOT fail over to c2 after halt
+    clear_facebook_session_guards()
+    warmed_cookies: list[str | None] = []
+
+    def fake_warm(pb: str, cookie_file_override: str | None = None):
+        _ = pb
+        warmed_cookies.append(cookie_file_override)
+        ex = SimpleNamespace(
+            _xaku_profile_locked=False,
+            _xaku_has_photo_edges=True,
+            _xaku_is_friend=True,
+            _xaku_non_friend=False,
+            _xaku_c_user_id="111",
+        )
+        return ex
+
+    def halting_runner(_cpath: str | None, _ex: Any, _warn: Any):
+        raise FacebookSessionHaltedError("Facebook rate-limited this session (HTTP 429).")
+        yield  # pragma: no cover
+
+    provider = FacebookProvider()
+    state = _DiscoveryState(options=ScanOptions())
+    with (
+        patch.object(provider, "_candidate_cookie_paths", return_value=[c1, c2]),
+        patch.object(provider, "_warm_facebook_session", side_effect=fake_warm),
+    ):
+        with pytest.raises(FacebookSessionHaltedError):
+            list(
+                provider._iter_prioritized_facebook_cookies(
+                    "https://www.facebook.com/user",
+                    "https://www.facebook.com/user",
+                    [c1, c2],
+                    state=state,
+                    cancel_event=threading.Event(),
+                    warn=lambda _m: None,
+                    runner=halting_runner,
+                )
+            )
+    assert warmed_cookies == [c1]
+    clear_facebook_session_guards()
+
+
+def test_emit_video_ids_never_spawns_ytdlp_session() -> None:
+    provider = FacebookProvider()
+    ytdlp_flags: list[bool] = []
+
+    def fake_single(
+        video_url: str,
+        extractor: Any,
+        *,
+        allow_ytdlp_fallback: bool = True,
+        **kwargs: Any,
+    ):
+        _ = (video_url, extractor, kwargs)
+        ytdlp_flags.append(allow_ytdlp_fallback)
+        return []
+
+    state = _DiscoveryState(options=ScanOptions())
+    with patch.object(provider, "_extract_single_facebook_video", side_effect=fake_single):
+        list(
+            provider._emit_video_ids(
+                ["100200300"],
+                FakeExtractor({}),
+                author_fallback="creator",
+                cancel_event=threading.Event(),
+                warn=lambda _m: None,
+                state=state,
+                seen_video_ids=set(),
+            )
+        )
+
+    assert ytdlp_flags and all(flag is False for flag in ytdlp_flags)
+
+
+def test_hydrate_chronological_dates_skips_bulk_and_runs_sequentially(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    from xakumedia.core.config import default_config
+    from xakumedia.db.repository import MediaRepository
+    from xakumedia.downloader.manager import DownloadManager
+
+    monkeypatch.setattr(default_config, "chronological_date_naming", True)
+    mgr = DownloadManager(repository=MediaRepository(tmp_path / "dl.db"))
+
+    # >5 missing dates skips live Facebook probing completely
+    bulk_items = [
+        make_media_item(
+            provider="gallerydl",
+            source_url="https://www.facebook.com/user",
+            media_url=f"https://scontent.example.com/{i}.jpg",
+            media_type=MediaType.IMAGE,
+            post_id=f"p{i}",
+            post_url=f"https://www.facebook.com/photo/?fbid={i}",
+        )
+        for i in range(6)
+    ]
+    with patch(
+        "xakumedia.providers.platforms.facebook.FacebookProvider._prepare_extractor"
+    ) as prep_mock:
+        mgr._hydrate_chronological_dates(bulk_items)
+        assert prep_mock.call_count == 0
+
+    # Small batch (<=5) prepares ONE single extractor and hydrates sequentially
+    small_items = bulk_items[:3]
+    seen_extractors: list[Any] = []
+    shared_ex = object()
+
+    with (
+        patch(
+            "xakumedia.providers.platforms.facebook.FacebookProvider._prepare_extractor",
+            return_value=shared_ex,
+        ) as prep_mock,
+        patch(
+            "xakumedia.providers.platforms.facebook.FacebookProvider.hydrate_media_timestamp",
+            side_effect=lambda _it, *, extractor=None: seen_extractors.append(extractor),
+        ),
+    ):
+        mgr._hydrate_chronological_dates(small_items)
+    assert prep_mock.call_count == 1
+    assert seen_extractors == [shared_ex, shared_ex, shared_ex]

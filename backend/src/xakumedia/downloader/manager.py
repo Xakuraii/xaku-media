@@ -340,7 +340,7 @@ class DownloadManager:
             return mapping
 
     def _hydrate_chronological_dates(self, items: list[MediaItem]) -> None:
-        """Populate missing post publish timestamps (e.g. Facebook grid photos) when needed."""
+        """Populate missing post publish timestamps sequentially with a single extractor."""
         if not default_config.chronological_date_naming:
             return
         missing = [
@@ -351,15 +351,28 @@ class DownloadManager:
         ]
         if not missing:
             return
+        if len(missing) > 5:
+            logger.debug(
+                "Skipping live Facebook timestamp fetch for bulk batch of %d items "
+                "to protect session.",
+                len(missing),
+            )
+            return
         try:
-            from ..providers.platforms.facebook import FacebookProvider
+            from ..providers.platforms.facebook import (
+                FacebookProvider,
+                FacebookSessionHaltedError,
+            )
 
             provider = FacebookProvider()
-            if len(missing) == 1:
-                provider.hydrate_media_timestamp(missing[0])
-                return
-            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="xaku-dates") as pool:
-                list(pool.map(provider.hydrate_media_timestamp, missing))
+            extractor = provider._prepare_extractor("https://www.facebook.com/reel/0")
+            pause_event = threading.Event()
+            for idx, item in enumerate(missing):
+                provider.hydrate_media_timestamp(item, extractor=extractor)
+                if idx + 1 < len(missing):
+                    provider._polite_pause(extractor, pause_event, 1.6, 2.8)
+        except FacebookSessionHaltedError:
+            raise
         except Exception as exc:
             logger.debug(f"Chronological date hydration skipped: {exc}")
 

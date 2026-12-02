@@ -4,11 +4,11 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Hybrid Rust + Python native engine (_xaku_native.pyd) for multi-threaded streaming, fast library scans, and XML DASH parsing",
-    "Multi-file Netscape cookie import & automatic multi-account failover across Facebook, TikTok, Instagram, X, YouTube, and direct streams",
-    "Complete 5-platform extraction including Facebook Photos/Albums/Reels/Videos/Featured Highlights/Stories, TikTok & Instagram Stories, and Note filtering",
-    "Real multi-stage scan percentage tracking, cross-tab status badges, virtualized 60 FPS grids, composable filters, and Shift-Click range selection",
-    "Download Library folder delete & username-change merge tooling plus optional chronological post-date filename sequencing",
+    "Chrome BoringSSL HTTP/2 TLS impersonation (curl_cffi chrome136) with Windows Chrome headers, GraphQL jazoest/CORS signing, and instant checkpoint/429 session circuit breaker",
+    "Zero concurrent cookie leaks: removed multi-threaded background timestamp/avatar/CDN cookie spraying, added per-cookie locking, 30m warm-access caching, and human-paced pagination",
+    "Compact cross-platform standalone Photos grid alongside VideoShelf & separate multi-image albums with seamless Shift-Click range selection",
+    "Improved H.264 stream preference, HTTP Range local playback, cached preview transcoding fallback, TikTok SlardarWAF avatar recovery, and unified Facebook creator folders",
+    "Built on the v2.0.0 Rust + Python native engine, 5-platform story/highlight/reel/album discovery, real-% progress, and multi-account cookie failover",
   ];
 
   return (
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Major v2.0.0 capabilities and architectural highlights.
+            Latest v2.0.1 stability &amp; session-safety patch plus v2.0.0 highlights.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Major Release
+                    Safety &amp; Polish Patch
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { DiscoveredMediaItem } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
 import {
+  avatarThumbFor,
   isAlbumImagePost,
   partitionImagePosts,
 } from "../src/components/bulk-scan/utils";
@@ -136,5 +137,46 @@ test("partitionImagePosts respects video filter and itemMatchesView while preser
       itemIds: group.items.map((i) => i.id),
     })),
     [{ postId: "ig-carousel", itemIds: ["keep-me"] }]
+  );
+});
+
+test("avatarThumbFor prefers the video or image thumbnail over default profile author_avatar", () => {
+  const ttVideo: DiscoveredMediaItem = {
+    id: "tt-vid-1",
+    media_type: "video",
+    original_url: "https://cdn.example.com/clip.mp4",
+    thumbnail_url: "https://p16-sign-sg.tiktokcdn.com/tos-alisg-p-0037/video_cover.jpg",
+    metadata_extra: {
+      author_avatar: "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpg",
+    },
+    available_formats: [],
+  };
+  assert.equal(avatarThumbFor(ttVideo), ttVideo.thumbnail_url);
+
+  const ttPhoto: DiscoveredMediaItem = {
+    id: "tt-img-1",
+    media_type: "image",
+    original_url: "https://p16-sign-sg.tiktokcdn.com/tos-alisg-i-photomode/slide.jpg",
+    thumbnail_url: null,
+    metadata_extra: {
+      author_avatar: "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpg",
+    },
+    available_formats: [],
+  };
+  assert.equal(avatarThumbFor(ttPhoto), ttPhoto.original_url);
+
+  const fallbackOnly: DiscoveredMediaItem = {
+    id: "tt-fallback",
+    media_type: "video",
+    original_url: "",
+    thumbnail_url: null,
+    metadata_extra: {
+      author_avatar: "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpg",
+    },
+    available_formats: [],
+  };
+  assert.equal(
+    avatarThumbFor(fallbackOnly),
+    "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpg"
   );
 });

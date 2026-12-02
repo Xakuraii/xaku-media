@@ -817,8 +817,9 @@ def test_tiktok_image_post_uses_embedded_slide_data(
 def test_gallerydl_auth_sites_use_chrome_user_agent_preset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Auth-heavy extractors need gallery-dl's "+chrome" preset, not a literal UA."""
+    """Auth-heavy extractors use Windows Chrome 136 UA and disable cookie file writes."""
     from xakumedia.db import default_repository
+    from xakumedia.providers.chrome_session import WINDOWS_CHROME_UA
 
     configured: list[tuple[tuple[str, ...], str, object]] = []
     extractor = SimpleNamespace(
@@ -839,7 +840,8 @@ def test_gallerydl_auth_sites_use_chrome_user_agent_preset(
 
     GalleryDlProvider()._prepare_extractor("https://www.instagram.com/nasa/")
 
-    assert (("extractor", "instagram"), "user-agent", "+chrome") in configured
+    assert (("extractor", "instagram"), "user-agent", WINDOWS_CHROME_UA) in configured
+    assert (("extractor", "instagram"), "cookies-update", False) in configured
     assert (("extractor", "instagram"), "videos", "merged") in configured
 
 
@@ -2163,6 +2165,271 @@ def test_facebook_story_highlights_discovery(monkeypatch: pytest.MonkeyPatch) ->
     )
     assert [n["id"] for n in filtered_nodes] == ["target_card"]
     assert filtered_owner == "AliceFB"
+
+
+def test_facebook_24h_realtime_story_discovery_and_extraction(monkeypatch) -> None:
+    """Profile scans must discover 24h active Stories even when bucket_id == user_id or base64."""
+    import base64
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from xakumedia.providers.platforms.facebook import (
+        FacebookProvider,
+        _collect_story_nodes_from_payloads,
+        _extract_highlight_bucket_ids,
+    )
+
+    uid = "61580886670213"
+    b64_bucket = base64.b64encode(f"StoryBucket:{uid}".encode()).decode("ascii")
+    b64_user = base64.b64encode(f"User:{uid}".encode()).decode("ascii")
+
+    # Profile header SSR script lives separately from highlight_units_section and
+    # uses the user's own ID inside /stories/<uid>/<card>/ and base64 StoryBucket IDs.
+    header_script = json.dumps(
+        {
+            "profile_header_renderer": {
+                "user": {
+                    "__typename": "User",
+                    "id": b64_user,
+                    "story_bucket": {
+                        "nodes": [
+                            {
+                                "__typename": "StoryBucket",
+                                "__isStoryBucket": "StoryBucket",
+                                "id": b64_bucket,
+                                "url": f"https://www.facebook.com/stories/{uid}/UzpfSVNDOjE1NTc=/",
+                            }
+                        ]
+                    },
+                },
+                "stories_tray": {
+                    "nodes": [
+                        {
+                            "__typename": "StoryBucket",
+                            "id": "999111222",
+                            "story_bucket_owner": {"id": "777000111", "name": "Friend"},
+                        }
+                    ]
+                },
+                "dm_note": {
+                    "__isStoryBucket": "DirectMessageThreadBucket",
+                    "id": "555666777",
+                },
+            }
+        }
+    )
+    empty_story_payload = {
+        "profile_header_renderer": {
+            "user": {
+                "__typename": "User",
+                "id": uid,
+                "story_bucket": {"id": uid, "nodes": []},
+            }
+        }
+    }
+    assert _extract_highlight_bucket_ids("", [empty_story_payload], exclude_ids={uid}) == []
+
+    # Opaque non-numeric StoryBucket token (with ':' in base64) is preserved for StoryBucket nodes.
+    opaque_token = base64.b64encode(b"S:Ktory999").decode("ascii")
+    opaque_payload = {
+        "story_bucket": {"nodes": [{"__typename": "StoryBucket", "id": opaque_token}]}
+    }
+    assert _extract_highlight_bucket_ids("", [opaque_payload], exclude_ids={uid}) == [opaque_token]
+
+    profile_html = (
+        '<title>AliceFB | Facebook</title>'
+        f'<script type="application/json">{header_script}</script>'
+        '"DTSGInitialData",[],{"token":"dtsg"}"LSD",[],{"token":"lsd"}'
+        f'"queryName":"ProfileCometTimelineListViewRootQuery","variables":{{"userID":"{uid}"}}'
+    )
+    assert _extract_highlight_bucket_ids(profile_html, [], exclude_ids={uid}) == [uid]
+
+    # When /stories/<uid> returns a different base64 bucket.id whose story_bucket_owner.id == uid,
+    # _collect_story_nodes_from_payloads must keep the 24h stories and still drop DM note buckets.
+    story_ssr_payload = {
+        "data": {
+            "bucket": {
+                "__typename": "StoryBucket",
+                "__isStoryBucket": "StoryBucket",
+                "id": base64.b64encode(b"StoryBucket:8877665544").decode("ascii"),
+                "story_bucket_owner": {"id": uid, "name": "AliceFB"},
+                "unified_stories": {
+                    "edges": [
+                        {
+                            "node": {
+                                "id": "story_24h_img",
+                                "attachments": [
+                                    {
+                                        "media": {
+                                            "__typename": "Photo",
+                                            "id": "3344556677",
+                                            "image": {
+                                                "uri": "https://fb.cdn/24h_story.jpg",
+                                                "width": 1080,
+                                                "height": 1920,
+                                            },
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            },
+            "owner_dm_note": {
+                "__isStoryBucket": "DirectMessageThreadBucket",
+                "id": "555666777",
+                "story_bucket_owner": {"id": uid, "name": "AliceFB"},
+                "unified_stories": {"edges": [{"node": {"id": "dm_note_card"}}]},
+            },
+        }
+    }
+    nodes, owner = _collect_story_nodes_from_payloads([story_ssr_payload], target_bucket_id=uid)
+    assert [n["id"] for n in nodes] == ["story_24h_img"]
+    assert owner == "AliceFB"
+
+    # End-to-end profile scan yields 24h story card and passes allow_ytdlp_fallback=False.
+    fallback_calls: list[bool] = []
+    story_video_payload = {
+        "data": {
+            "bucket": {
+                "__typename": "StoryBucket",
+                "id": base64.b64encode(b"StoryBucket:8877665544").decode("ascii"),
+                "story_bucket_owner": {"id": uid, "name": "AliceFB"},
+                "unified_stories": {
+                    "edges": [
+                        story_ssr_payload["data"]["bucket"]["unified_stories"]["edges"][0],
+                        {
+                            "node": {
+                                "id": "story_24h_vid_nodash",
+                                "attachments": [
+                                    {"media": {"__typename": "Video", "id": "7788990011"}}
+                                ],
+                            }
+                        },
+                    ]
+                },
+            }
+        }
+    }
+    story_html = (
+        f'<script type="application/json">{json.dumps(story_video_payload)}</script>'
+    )
+
+    class _Fake24hExtractor:
+        def request(self, url: str, method: str = "GET", fatal: bool = True, **kwargs):
+            del method, fatal, kwargs
+            if url == f"https://www.facebook.com/{uid}":
+                return SimpleNamespace(status_code=200, text=profile_html, url=url)
+            if url == f"https://www.facebook.com/stories/{uid}":
+                return SimpleNamespace(status_code=200, text=story_html, url=url)
+            return SimpleNamespace(status_code=200, text="<html></html>", url=url)
+
+    monkeypatch.setattr(FacebookProvider, "_prepare_extractor", lambda self, u: _Fake24hExtractor())
+    monkeypatch.setattr(
+        FacebookProvider, "_iter_paginated_reels", lambda *a, **kw: iter(())
+    )
+    monkeypatch.setattr(
+        FacebookProvider, "_iter_paginated_videos", lambda *a, **kw: iter(())
+    )
+    monkeypatch.setattr(
+        FacebookProvider, "_iter_profile_photos_and_albums", lambda *a, **kw: iter(())
+    )
+    monkeypatch.setattr(
+        FacebookProvider,
+        "_extract_single_facebook_video",
+        lambda self, *a, allow_ytdlp_fallback=True, **kw: (
+            fallback_calls.append(allow_ytdlp_fallback) or []
+        ),
+    )
+
+    posts = list(
+        FacebookProvider().iter_posts(
+            f"https://www.facebook.com/{uid}",
+            ScanOptions(include_images=True, include_videos=True),
+            threading.Event(),
+        )
+    )
+    assert [p.provider_post_id for p in posts] == ["3344556677"]
+    assert posts[0].media_items[0].media_type == MediaType.IMAGE
+    assert posts[0].media_items[0].original_url == "https://fb.cdn/24h_story.jpg"
+    assert fallback_calls == [False]
+
+
+def test_facebook_24h_story_camera_post_type_not_filtered_as_fb_note() -> None:
+    """Real 24h Stories whose bucket uses DirectMessageThreadBucket+STORY must not be dropped."""
+    from xakumedia.providers.platforms.facebook import (
+        _extract_highlight_bucket_ids,
+        _is_fb_note_story,
+    )
+
+    # Active story_bucket node with first_story_to_show != None is kept even if DM-typed;
+    # unrelated profile_header bucket with first_story_to_show == None is ignored.
+    ssr_payload = {
+        "profile_header_renderer": {
+            "user": {
+                "story_bucket": {
+                    "nodes": [
+                        {
+                            "__typename": "DirectMessageThreadBucket",
+                            "__isStoryBucket": "DirectMessageThreadBucket",
+                            "id": "108697567022122",
+                            "first_story_to_show": {"id": "UzpfSVNDOjEzNzczNzExNDEwMDkyNTM="},
+                        }
+                    ]
+                }
+            },
+            "other_user": {
+                "story_bucket": {
+                    "nodes": [
+                        {
+                            "id": "122104392027387771",
+                            "first_story_to_show": None,
+                        }
+                    ]
+                }
+            },
+        }
+    }
+    assert _extract_highlight_bucket_ids("", [ssr_payload]) == ["108697567022122"]
+
+    real_24h_story = {
+        "id": "UzpfSVNDOjEzNzczNzExNDEwMDkyNTM=",
+        "story_overlays": [],
+        "story_card_info": {
+            "bucket": {
+                "camera_post_type": "STORY",
+                "__isStoryBucket": "DirectMessageThreadBucket",
+                "id": "108697567022122",
+            }
+        },
+    }
+    assert _is_fb_note_story(real_24h_story) is False
+
+    real_story_card_type = {
+        "id": "UzpfSVNDOjk5",
+        "story_card_info": {"story_card_type": "STORY"},
+    }
+    assert _is_fb_note_story(real_story_card_type) is False
+
+    legacy_dm_note = {
+        "id": "note_1",
+        "story_card_info": {
+            "bucket": {
+                "__isStoryBucket": "DirectMessageThreadBucket",
+                "id": "999888777",
+            }
+        },
+    }
+    assert _is_fb_note_story(legacy_dm_note) is True
+
+    overlay_note = {
+        "id": "note_2",
+        "story_card_info": {"bucket": {"camera_post_type": "STORY"}},
+        "story_overlays": [{"__typename": "StoryOverlayFBNotesSticker"}],
+    }
+    assert _is_fb_note_story(overlay_note) is True
 
 
 def test_tiktok_story_post_extraction_and_date() -> None:
