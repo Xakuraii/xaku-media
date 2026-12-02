@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import html as html_lib
 import json
@@ -788,6 +789,77 @@ def _parse_ndjson_primary(text: str) -> dict[str, Any] | None:
     return next((c for c in chunks if "data" in c), None)
 
 
+_RESERVED_STORY_SEGMENTS = frozenset(
+    {"highlights", "create", "archive", "settings", "graphql"}
+)
+_STORY_URL_RE = re.compile(
+    r'(?:https?://(?:[\w.-]+\.)?facebook\.com)?/stories/(?:highlights/)?([A-Za-z0-9._=-]+)(?:[/?#"\'\\&]|$)'
+)
+_DECODED_BUCKET_ID_RE = re.compile(r"^(?:[A-Za-z_]*Bucket|Story[A-Za-z_]*):(\d{6,})(?::.*)?$")
+
+
+def _decode_bucket_id_candidates(raw_val: str) -> list[str]:
+    """Return raw token plus decoded numeric bucket ID if raw_val is base64 Relay Bucket ID."""
+    out = [raw_val]
+    if raw_val.isdigit() or len(raw_val) < 8 or not re.fullmatch(r"[A-Za-z0-9+/=_-]+", raw_val):
+        return out
+    try:
+        padded = raw_val.replace("-", "+").replace("_", "/")
+        padded += "=" * (-len(padded) % 4)
+        decoded = base64.b64decode(padded, validate=True).decode("ascii")
+    except Exception:
+        return out
+    m_dec = _DECODED_BUCKET_ID_RE.match(decoded)
+    if m_dec and m_dec.group(1) not in out:
+        out.append(m_dec.group(1))
+    return out
+
+
+_NON_BUCKET_RELAY_PREFIXES = (
+    "User:",
+    "Page:",
+    "Photo:",
+    "Video:",
+    "Comment:",
+    "Feedback:",
+    "Application:",
+    "Group:",
+    "Event:",
+    "ProfileTile",
+)
+
+
+def _resolve_bucket_token(raw: Any, *, allow_opaque: bool = False) -> str | None:
+    """Resolve a numeric or StoryBucket-encoded token, rejecting non-bucket Relay IDs."""
+    if not isinstance(raw, (str, int)):
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if val.isdigit():
+        return val
+    candidates = _decode_bucket_id_candidates(val)
+    if len(candidates) > 1 and candidates[1].isdigit():
+        return candidates[1]
+    # Never treat base64 User/Page/Photo/Video global IDs as story buckets.
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{8,}", val):
+        try:
+            padded = val.replace("-", "+").replace("_", "/")
+            padded += "=" * (-len(padded) % 4)
+            decoded = base64.b64decode(padded, validate=True).decode("ascii")
+            if decoded.startswith(_NON_BUCKET_RELAY_PREFIXES):
+                return None
+        except Exception:
+            pass
+    if (
+        allow_opaque
+        and re.fullmatch(r"[A-Za-z0-9_=:-]{6,}", val)
+        and val not in _RESERVED_STORY_SEGMENTS
+    ):
+        return val
+    return None
+
+
 def _extract_highlight_bucket_ids(
     html_text: str,
     payloads: list[Any] | None = None,
@@ -799,18 +871,25 @@ def _extract_highlight_bucket_ids(
     seen: set[str] = set()
     ordered: list[str] = []
 
-    def _record(candidate: Any) -> None:
-        if not isinstance(candidate, (str, int)):
-            return
-        val = str(candidate).strip()
-        if not val or not val.isdigit() or val in blocked or val in seen:
-            return
-        seen.add(val)
-        ordered.append(val)
+    def _record(
+        candidate: Any,
+        *,
+        allow_excluded: bool = False,
+        allow_opaque: bool = False,
+    ) -> bool:
+        token = _resolve_bucket_token(candidate, allow_opaque=allow_opaque)
+        if not token or token in seen:
+            return False
+        if not allow_excluded and token in blocked:
+            return False
+        seen.add(token)
+        ordered.append(token)
+        return True
 
     bucket_keys = {
         "story_bucket",
         "story_buckets",
+        "profile_story_bucket",
         "featured_highlights",
         "highlight_units_section",
         "highlight_units",
@@ -818,6 +897,16 @@ def _extract_highlight_bucket_ids(
         "profile_intro_card",
         "bucket",
         "buckets",
+    }
+    story_conn_keys = {"story_bucket", "story_buckets", "profile_story_bucket"}
+    story_bucket_typenames = {
+        "StoryBucket",
+        "UserStoryBucket",
+        "PageStoryBucket",
+        "HighlightStoryBucket",
+        "GroupStoryBucket",
+        "ArchivedStoryBucket",
+        "StoryRing",
     }
 
     non_bucket_typenames = {
@@ -840,55 +929,146 @@ def _extract_highlight_bucket_ids(
         "media",
         "image",
         "viewer_image",
+        "stories_tray",
+        "tray_buckets",
+        "friend_story_buckets",
+        "viewer_story_bucket",
+        "tray_session_id",
     }
 
-    def _walk_highlight_node(obj: Any, *, inside_bucket: bool, record) -> None:
+    def _walk_highlight_node(
+        obj: Any,
+        *,
+        inside_bucket: bool,
+        in_story_conn: bool = False,
+        in_story_item: bool = False,
+    ) -> None:
         if isinstance(obj, list):
             for entry in obj:
-                _walk_highlight_node(entry, inside_bucket=inside_bucket, record=record)
+                _walk_highlight_node(
+                    entry,
+                    inside_bucket=inside_bucket,
+                    in_story_conn=in_story_conn,
+                    in_story_item=in_story_item,
+                )
             return
         if not isinstance(obj, dict):
             return
         typename = str(obj.get("__typename") or "")
-        if (
+        is_dm_bucket = (
             typename == "DirectMessageThreadBucket"
             or obj.get("__isStoryBucket") == "DirectMessageThreadBucket"
-        ):
+        )
+        is_live_camera_story = (
+            str(obj.get("camera_post_type") or "").upper() == "STORY"
+            or obj.get("first_story_to_show") is not None
+        )
+        if is_dm_bucket and not is_live_camera_story:
             return
+
+        is_connection = isinstance(obj.get("nodes"), list) or isinstance(obj.get("edges"), list)
+        unified = obj.get("unified_stories")
+        empty_first_story = (
+            "first_story_to_show" in obj
+            and obj.get("first_story_to_show") is None
+            and not obj.get("url")
+            and not (isinstance(unified, dict) and unified.get("edges"))
+            and "Highlight" not in typename
+        )
+        explicitly_empty_story = empty_first_story or (
+            isinstance(unified, dict)
+            and isinstance(unified.get("edges"), list)
+            and len(unified["edges"]) == 0
+            and not unified.get("nodes")
+            and not obj.get("first_story_to_show")
+            and not obj.get("url")
+        )
+        is_story_bucket_node = (
+            not is_connection
+            and not explicitly_empty_story
+            and typename not in non_bucket_typenames
+            and (
+                typename in story_bucket_typenames
+                or bool(obj.get("__isStoryBucket"))
+                or in_story_item
+            )
+        )
         now_inside = (
             inside_bucket
             or "__isStoryBucket" in obj
             or any(tag in typename for tag in ("Bucket", "Highlight", "Featured"))
         )
-        if now_inside and typename not in non_bucket_typenames:
-            _record(obj.get("id"))
-            _record(obj.get("bucket_id"))
-        raw_url = obj.get("url")
-        if isinstance(raw_url, str):
-            m_url = re.search(r"/stories/(?:highlights/)?(\d+)", raw_url)
-            if m_url:
-                _record(m_url.group(1))
+
+        recorded_this_node = False
+        can_check_bucket = not explicitly_empty_story and (
+            is_story_bucket_node
+            or (now_inside and typename not in non_bucket_typenames)
+        )
+        if not is_connection and can_check_bucket:
+            recorded_this_node = _record(
+                obj.get("bucket_id"),
+                allow_excluded=is_story_bucket_node,
+                allow_opaque=is_story_bucket_node,
+            )
+
+        for url_key in ("url", "permalink_url"):
+            raw_url = obj.get(url_key)
+            if not isinstance(raw_url, str):
+                continue
+            m_url = _STORY_URL_RE.search(raw_url)
+            if not m_url:
+                continue
+            seg = m_url.group(1)
+            if seg in _RESERVED_STORY_SEGMENTS:
+                continue
+            if seg.isdigit() or is_story_bucket_node:
+                if _record(seg, allow_excluded=True, allow_opaque=is_story_bucket_node):
+                    recorded_this_node = True
+                    break
+
+        if not recorded_this_node and not is_connection and can_check_bucket:
+            _record(
+                obj.get("id"),
+                allow_excluded=is_story_bucket_node,
+                allow_opaque=is_story_bucket_node,
+            )
+
         for k, v in obj.items():
             if k in skip_descend_keys:
                 continue
+            next_story_conn = k in story_conn_keys or (in_story_conn and k == "edges")
+            next_story_item = (
+                (in_story_conn and k in ("nodes", "node"))
+                or (in_story_item and k == "node")
+            )
             _walk_highlight_node(
                 v,
                 inside_bucket=now_inside or (k in bucket_keys),
-                record=record,
+                in_story_conn=next_story_conn,
+                in_story_item=next_story_item,
             )
 
     clean = html_text.replace("\\/", "/") if html_text else ""
     if clean:
-        for match in re.findall(r'"/stories/(?:highlights/)?(\d+)"', clean):
-            _record(match)
-        for key in ("story_bucket", "featured_highlights", "highlight_units_section"):
+        for m_href in _STORY_URL_RE.finditer(clean):
+            seg = m_href.group(1)
+            if seg.isdigit() and len(seg) >= 6:
+                _record(seg, allow_excluded=True)
+        for key in (
+            "story_bucket",
+            "story_buckets",
+            "profile_story_bucket",
+            "featured_highlights",
+            "highlight_units_section",
+        ):
+            in_sc = key in story_conn_keys
             for m in re.finditer(rf'"{key}":', clean):
                 obj = _extract_json_object_after(clean[m.start() :], key)
                 if obj is not None:
-                    _walk_highlight_node(obj, inside_bucket=True, record=_record)
+                    _walk_highlight_node(obj, inside_bucket=True, in_story_conn=in_sc)
 
     for payload in payloads or ():
-        _walk_highlight_node(payload, inside_bucket=False, record=_record)
+        _walk_highlight_node(payload, inside_bucket=False)
 
     return ordered
 
@@ -897,14 +1077,6 @@ def _is_fb_note_story(story: dict[str, Any]) -> bool:
     """Return True for Facebook Messenger/Profile Note cards backed by a user's PFP."""
     if not isinstance(story, dict):
         return False
-    card_info = story.get("story_card_info")
-    if isinstance(card_info, dict):
-        bucket = card_info.get("bucket")
-        if (
-            isinstance(bucket, dict)
-            and bucket.get("__isStoryBucket") == "DirectMessageThreadBucket"
-        ):
-            return True
     for ov in story.get("story_overlays") or ():
         if not isinstance(ov, dict):
             continue
@@ -916,6 +1088,22 @@ def _is_fb_note_story(story: dict[str, Any]) -> bool:
             or isinstance(ov.get("msgr_user_rich_status"), dict)
         ):
             return True
+    card_info = story.get("story_card_info")
+    if isinstance(card_info, dict):
+        story_card_type = str(card_info.get("story_card_type") or "").upper()
+        if "NOTE" in story_card_type:
+            return True
+        bucket = card_info.get("bucket")
+        if isinstance(bucket, dict):
+            camera_type = str(bucket.get("camera_post_type") or "").upper()
+            if "NOTE" in camera_type:
+                return True
+            if camera_type == "STORY" or story_card_type == "STORY":
+                return False
+            if bucket.get("__isStoryBucket") == "DirectMessageThreadBucket":
+                return True
+        elif story_card_type == "STORY":
+            return False
     return False
 
 
@@ -939,14 +1127,28 @@ def _collect_story_nodes_from_payloads(
             return True
         if not target_bucket_id:
             return False
-        if not isinstance(bid, (str, int)) or not str(bid):
-            return False
         is_bucket = (
             "__isStoryBucket" in obj
             or "Bucket" in typename
             or "story_bucket_owner" in obj
         )
-        return is_bucket and str(bid) != target_bucket_id
+        if not is_bucket:
+            return False
+        if isinstance(bid, (str, int)) and str(bid):
+            if target_bucket_id in _decode_bucket_id_candidates(str(bid)):
+                return False
+        bucket_id_field = obj.get("bucket_id")
+        if isinstance(bucket_id_field, (str, int)) and str(bucket_id_field) == target_bucket_id:
+            return False
+        owner_obj = obj.get("story_bucket_owner")
+        if isinstance(owner_obj, dict) and str(owner_obj.get("id") or "") == target_bucket_id:
+            return False
+        raw_url = obj.get("url")
+        if isinstance(raw_url, str):
+            m_url = _STORY_URL_RE.search(raw_url)
+            if m_url and m_url.group(1) == target_bucket_id:
+                return False
+        return isinstance(bid, (str, int)) and bool(str(bid))
 
     def _walk(obj: Any) -> None:
         nonlocal owner_name
@@ -2892,11 +3094,18 @@ class FacebookProvider(GalleryDlProvider):
             not (s.get("attachments") or s.get("media")) for s in initial_stories
         )
         if needs_gql and lsd:
-            pre_story = _extract_preloader_query(
-                clean,
+            pre_story = None
+            for preloader_name in (
                 "StoriesSuspenseContentPaneRootWithEntryPointQueryRelayPreloader",
-                STORIES_CONTENT_QUERY_NAME,
-            )
+                "StoriesCometSuspenseRootWithViewerQueryRelayPreloader",
+            ):
+                pre_story = _extract_preloader_query(
+                    clean,
+                    preloader_name,
+                    STORIES_CONTENT_QUERY_NAME,
+                )
+                if pre_story is not None:
+                    break
             if pre_story is not None:
                 doc_id, variables = pre_story
                 variables = dict(variables)
@@ -2995,6 +3204,7 @@ class FacebookProvider(GalleryDlProvider):
                             extractor,
                             fallback_author=owner_name,
                             warn=warn,
+                            allow_ytdlp_fallback=False,
                         )
                         if fallback_posts:
                             post = fallback_posts[0]
@@ -3108,6 +3318,14 @@ class FacebookProvider(GalleryDlProvider):
                     "featured_highlights",
                     "StoryHighlightContainer",
                     "ProfileTileViewFeaturedHighlightsRenderer",
+                    "profile_header_renderer",
+                    "story_bucket",
+                    "story_buckets",
+                    "profile_story_bucket",
+                    "StoryBucket",
+                    "UserStoryBucket",
+                    "PageStoryBucket",
+                    "unified_stories",
                 )
             ):
                 continue
@@ -4184,6 +4402,7 @@ class FacebookProvider(GalleryDlProvider):
                             extractor,
                             fallback_author=owner_name or author_fallback,
                             warn=warn,
+                            allow_ytdlp_fallback=False,
                         )
                         if fallback_posts:
                             post = fallback_posts[0]
@@ -4249,8 +4468,8 @@ class FacebookProvider(GalleryDlProvider):
                 or not isinstance(next_cur, str)
                 or not next_cur
                 or next_cur in seen_cursors
-                or empty_own_pages >= 10
-                or page_index >= 50
+                or empty_own_pages >= 4
+                or page_index >= 25
                 or not refetch_doc_id
             ):
                 break
@@ -4646,10 +4865,9 @@ class FacebookProvider(GalleryDlProvider):
         if target.scope in ("reels", "videos", "profile") and target.profile_base:
             seen_photo_keys: set[str] = set()
             if target.scope == "profile":
-                stages: list[tuple[str, float]] = []
+                stages: list[tuple[str, float]] = [("highlights", 22.0)]
                 if options.include_videos:
                     stages.extend([("reels", 14.0), ("videos", 14.0)])
-                stages.append(("highlights", 22.0))
                 if options.include_images:
                     stages.extend([("photos", 32.0), ("albums", 11.0)])
                 stages.append(("timeline", 6.0))
@@ -4664,36 +4882,6 @@ class FacebookProvider(GalleryDlProvider):
                 _cpath: str | None, extractor: Any, attempt_warnings: WarningCallback
             ) -> Iterator[Post]:
                 def _iter_candidate_posts() -> Iterator[Post]:
-                    if options.include_videos:
-                        if target.scope in ("reels", "profile"):
-                            yield from tracker.track(
-                                "reels",
-                                self._iter_paginated_reels(
-                                    target.profile_base,
-                                    extractor,
-                                    cancel_event,
-                                    attempt_warnings,
-                                    on_page,
-                                    state,
-                                    seen_video_ids,
-                                ),
-                                state,
-                            )
-                        if target.scope in ("videos", "profile") and not state.limit_reached():
-                            yield from tracker.track(
-                                "videos",
-                                self._iter_paginated_videos(
-                                    target.profile_base,
-                                    extractor,
-                                    cancel_event,
-                                    attempt_warnings,
-                                    on_page,
-                                    state,
-                                    seen_video_ids,
-                                ),
-                                state,
-                            )
-
                     if (
                         target.scope == "profile"
                         and not cancel_event.is_set()
@@ -4721,6 +4909,36 @@ class FacebookProvider(GalleryDlProvider):
                                 "Facebook highlights skipped for %s: %s",
                                 target.profile_base,
                                 exc,
+                            )
+
+                    if options.include_videos:
+                        if target.scope in ("reels", "profile") and not state.limit_reached():
+                            yield from tracker.track(
+                                "reels",
+                                self._iter_paginated_reels(
+                                    target.profile_base,
+                                    extractor,
+                                    cancel_event,
+                                    attempt_warnings,
+                                    on_page,
+                                    state,
+                                    seen_video_ids,
+                                ),
+                                state,
+                            )
+                        if target.scope in ("videos", "profile") and not state.limit_reached():
+                            yield from tracker.track(
+                                "videos",
+                                self._iter_paginated_videos(
+                                    target.profile_base,
+                                    extractor,
+                                    cancel_event,
+                                    attempt_warnings,
+                                    on_page,
+                                    state,
+                                    seen_video_ids,
+                                ),
+                                state,
                             )
 
                     if (
