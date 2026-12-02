@@ -1366,7 +1366,7 @@ export const App: React.FC = () => {
                   Xaku<span className="text-accent">Media</span>
                 </span>
                 <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                  V{RELEASE_CONFIG.version || "2.0.0"}
+                  V{RELEASE_CONFIG.version || "2.0.1"}
                 </span>
               </div>
             </div>
@@ -3683,7 +3683,7 @@ export const App: React.FC = () => {
                       : "XakuMedia Updates"}
                   </h3>
                   <p className="text-xs font-mono text-muted">
-                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.0.0"}
+                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.0.1"}
                   </p>
                 </div>
               </div>
