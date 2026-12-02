@@ -19,6 +19,7 @@
 </p>
 
 <p>
+  <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
   <a href="#whats-new-in-v201">What&apos;s New in v2.0.1</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
@@ -31,11 +32,19 @@
 
 ---
 
-## Overview
+## What is XakuMedia?
 
-**XakuMedia** is a local-first Windows 10/11 desktop application for discovering, previewing, filtering, and bulk-downloading publicly accessible photos and videos—without cloud accounts, rate-throttled web wrappers, or lossy recompression.
+**XakuMedia** is a local-first Windows 10/11 desktop **bulk media downloader** built for archiving entire creators, channels, profiles, albums, playlists, and stories—not just one link at a time.
 
-Paste creator profiles, channels, albums, playlists, stories, or direct media URLs; inspect results inside virtualized 60 FPS media grids synced against local `xakumedia-library.json` manifests; skip what you don't need; and batch-download cleanly into organized `<Platform>/<Creator>/Videos|Images` folders.
+### Why I Built It
+Downloading videos or photos from a specific creator or channel **one by one** wastes hours. Most web downloaders only let you paste a **single video or image URL** instead of scanning a whole profile, and the few sites that claim "bulk download" usually impose tight caps, watermarks, or cut off most of a user's media behind limits.
+
+**XakuMedia solves this directly on your PC**—and instead of limiting it to one site, it brings together **YouTube, Facebook, Instagram, TikTok, and X (Twitter)** (plus `gallery-dl` web galleries and direct links) inside one fast desktop app with no arbitrary item limits, cloud accounts, or lossy recompression.
+
+### Built for Full-Profile Bulk Archiving
+- **More than a single-link downloader:** Paste a creator profile, channel, playlist, album, highlights, or 24h story URL to discover all available videos and photos in one scan.
+- **Preview, filter, and download cleanly:** Inspect results inside virtualized 60 FPS media grids synced against local `xakumedia-library.json` manifests, skip duplicates or unwanted clips, and batch-save into organized `<Platform>/<Creator>/Videos|Images` folders.
+- **Unlock full platform access with your own cookies:** Strict platforms like **Facebook, Instagram, TikTok, and X** restrict profile tabs, stories, highlights, higher bitrates, or full timelines behind login gates. XakuMedia lets you import your own local Netscape `.txt` cookies (**Settings → Cookies & Sessions**) to unlock their full potential—supporting multi-cookie failover while keeping every credential 100% local on your machine.
 
 ---
 
