@@ -29,31 +29,13 @@ export const AppShowcaseWindow: React.FC = () => {
 
   return (
     <div className="mt-14 sm:mt-16">
-      {/* Carousel navigation controls */}
+      {/* Tab label and dot indicators */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handlePrev}
-            aria-label="Previous app view"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-muted transition-colors hover:border-accent/40 hover:bg-raised hover:text-ink"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleNext}
-            aria-label="Next app view"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-muted transition-colors hover:border-accent/40 hover:bg-raised hover:text-ink"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
-          <span className="font-mono text-xs text-muted">
-            <span className="font-semibold text-ink">{tabIndex + 1}</span> / {SHOWCASE_TABS.length}
-            {" · "}
-            <span className="text-ink">{currentTab.label}</span>
-          </span>
-        </div>
+        <span className="font-mono text-xs text-muted">
+          <span className="font-semibold text-ink">{tabIndex + 1}</span> / {SHOWCASE_TABS.length}
+          {" · "}
+          <span className="text-ink">{currentTab.label}</span>
+        </span>
 
         <div className="flex items-center gap-1.5" role="tablist" aria-label="App interface tabs">
           {SHOWCASE_TABS.map((tab, idx) => (
@@ -74,8 +56,27 @@ export const AppShowcaseWindow: React.FC = () => {
         </div>
       </div>
 
-      {/* Desktop app window chrome matching v2.0.0 App.tsx */}
-      <div className="overflow-hidden rounded-2xl border border-hairline bg-page shadow-pop">
+      {/* Desktop app window chrome matching v2.1.0 App.tsx with left/right arrows */}
+      <div className="relative">
+        <button
+          type="button"
+          onClick={handlePrev}
+          aria-label="Previous app view"
+          className="absolute -left-3 top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-hairline bg-page/95 text-muted shadow-lg backdrop-blur-sm transition-all hover:scale-105 hover:border-accent/50 hover:text-accent lg:-left-14"
+        >
+          <ChevronLeft className="h-5 w-5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={handleNext}
+          aria-label="Next app view"
+          className="absolute -right-3 top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-hairline bg-page/95 text-muted shadow-lg backdrop-blur-sm transition-all hover:scale-105 hover:border-accent/50 hover:text-accent lg:-right-14"
+        >
+          <ChevronRight className="h-5 w-5" />
+        </button>
+
+        <div className="overflow-hidden rounded-2xl border border-hairline bg-page shadow-pop">
         {/* Titlebar */}
         <div className="flex h-10 items-center justify-between border-b border-hairline bg-band pl-4 pr-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -102,8 +103,8 @@ export const AppShowcaseWindow: React.FC = () => {
           </div>
         </div>
 
-        {/* Non-interactive shell UI preview (use Left/Right controls above to browse) */}
-        <div className="pointer-events-none flex min-h-[540px] select-none">
+        {/* Non-interactive shell UI preview (use Left/Right buttons beside the window to browse) */}
+        <div className="pointer-events-none flex min-h-[580px] select-none sm:h-[600px]">
           {/* Persistent Sidebar matching App.tsx */}
           <aside className="hidden w-52 shrink-0 flex-col border-r border-hairline bg-band/70 p-2.5 lg:flex">
             <div className="mb-4 overflow-hidden rounded-xl border border-hairline bg-surface/85 px-2.5 py-2 shadow-sm">
@@ -186,16 +187,17 @@ export const AppShowcaseWindow: React.FC = () => {
               </div>
             </header>
 
-            <div className="flex-1 p-5">
+            <div className="flex flex-1 flex-col overflow-hidden p-4 sm:p-5">
               <ShowcaseTabContent tab={currentTab.id} />
             </div>
           </div>
         </div>
+        </div>
       </div>
 
       <p className="mt-4 text-center font-mono text-xs text-faint">
-        UI showcase of the {RELEASE_CONFIG.latestTag} desktop app — use the Left/Right arrows above
-        to preview every tab.
+        UI showcase of the {RELEASE_CONFIG.latestTag} desktop app — use the Left and Right buttons
+        beside the window to preview every tab.
       </p>
     </div>
   );

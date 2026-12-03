@@ -24,9 +24,9 @@ export const FeaturesSection: React.FC = () => {
     },
     {
       icon: Sparkles,
-      title: "Smart filters & Shift-Click",
+      title: "Favorites, Auto Rescan & SQLite cache",
       description:
-        "Virtualized 60 FPS grids with New only, Skipped Only, Long Videos, and Large Files filters plus cross-tab Shift-Click selection.",
+        "Star favorite creators by platform, run polite sequential Auto Rescan with Only New filtering and SQLite early-stop caching, and clear completed scan lists in 1 click.",
     },
     {
       icon: Film,
