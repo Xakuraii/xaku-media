@@ -267,7 +267,7 @@ class XProvider(GalleryDlProvider):
         gdl_config.set(("extractor", "twitter"), "cards", True)
         gdl_config.set(("extractor", "twitter"), "previews", True)
         gdl_config.set(("extractor", "twitter"), "retweets", False)
-        gdl_config.set(("extractor", "twitter"), "sleep-request", (0.5, 1.0))
+        gdl_config.set(("extractor", "twitter"), "sleep-request", (0.0, 0.2))
         return super()._prepare_extractor(safe_url)
 
     def _build_post_from_tweet(
@@ -547,8 +547,6 @@ class XProvider(GalleryDlProvider):
                 page += 1
                 on_page(page)
                 state.page_reported = True
-                if index > 1:
-                    cancel_event.wait(0.25)
 
             post = self._build_post_from_tweet(
                 raw_tweet,
@@ -560,6 +558,17 @@ class XProvider(GalleryDlProvider):
             if post is None:
                 continue
             state.posts_emitted += 1
+
+            fav_ctx = getattr(options, "_favorite_cache_ctx", None)
+            if fav_ctx is not None and getattr(fav_ctx, "has_warm_cache", False):
+                setattr(fav_ctx, "_enumerated_with_cache", True)
+                entry_settled = fav_ctx.is_post_settled(post)
+                tripped = fav_ctx.record_section_post(f"x:{source_url}", post)
+                if entry_settled:
+                    if tripped:
+                        break
+                    continue
+
             state.media_count += len(post.media_items)
             yield post
 
