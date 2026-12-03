@@ -139,9 +139,14 @@ def infer_source_identity(url: str) -> tuple[str | None, str | None]:
         first = segments[0]
         if first.startswith("@"):
             author = first.lstrip("@")
+        elif first.lower() == "profile.php":
+            from urllib.parse import parse_qs
+
+            pid = (parse_qs(parts.query).get("id") or [""])[0].strip()
+            author = pid or None
         elif first in ("channel", "c", "user") and len(segments) > 1:
             author = segments[1].lstrip("@")
-        elif first not in (
+        elif first.lower() not in (
             "watch",
             "playlist",
             "shorts",
@@ -152,6 +157,8 @@ def infer_source_identity(url: str) -> tuple[str | None, str | None]:
             "share",
             "photo",
             "video",
+            "story.php",
+            "profile.php",
         ):
             author = first.lstrip("@")
     return platform, author or None
@@ -293,7 +300,9 @@ def enrich_source_metadata(
             source.title = fb_title
         elif source.author:
             source.title = (
-                f"@{source.author}" if not source.author.startswith("@") else source.author
+                source.author
+                if source.author.startswith("@") or source.author.isdigit()
+                else f"@{source.author}"
             )
 
     is_tt = "tiktok.com" in (source.url or "").lower()
