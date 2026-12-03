@@ -1539,7 +1539,10 @@ class YtDlpProvider(BaseProvider):
                             emitted_any = True
                             attempt_warnings.activate_live()
                         yield post
-                if emitted_any:
+                fav_ctx = getattr(options, "_favorite_cache_ctx", None)
+                if emitted_any or (
+                    fav_ctx is not None and getattr(fav_ctx, "_enumerated_with_cache", False)
+                ):
                     attempt_warnings.activate_live()
                     return
                 last_attempt_warnings = attempt_warnings
@@ -1644,32 +1647,44 @@ class YtDlpProvider(BaseProvider):
             return
 
         limit = options.max_posts or SAFETY_MAX_POSTS
+        fav_ctx = getattr(options, "_favorite_cache_ctx", None)
+        warm_cache = bool(fav_ctx is not None and getattr(fav_ctx, "has_warm_cache", False))
+        warm_probe = int(getattr(fav_ctx, "probe_limit", 35)) if fav_ctx is not None else 35
+        probe_limit = min(limit, warm_probe) if warm_cache else limit
         enum_opts = self._base_opts() | {
             "extract_flat": "in_playlist",
             "playlistend": limit,
             "ignoreerrors": "only_download",
         }
+        probe_enum_opts = (
+            (enum_opts | {"playlistend": probe_limit}) if probe_limit < limit else enum_opts
+        )
         hydrate_opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
         self._apply_auth(safe_url, enum_opts, cookie_file_override=cookie_file_override)
+        self._apply_auth(safe_url, probe_enum_opts, cookie_file_override=cookie_file_override)
         self._apply_auth(safe_url, hydrate_opts, cookie_file_override=cookie_file_override)
 
         entries: list[dict[str, Any]] = []
+        raw_enumerated_count = 0
         seen_entries: set[str] = set()
         failed_tabs: list[str] = []
         first_error: Exception | None = None
         tab_urls = collection_urls(safe_url)
 
         try:
-            def _fetch_tab(enum_url: str) -> tuple[dict[str, Any] | None, Exception | None]:
+            def _fetch_tab(
+                enum_url: str, tab_opts: dict[str, Any] | None = None
+            ) -> tuple[dict[str, Any] | None, Exception | None]:
                 if cancel_event.is_set():
                     return None, None
+                active_opts = tab_opts or probe_enum_opts
                 try:
-                    tab_info = self._enumerate_tab(enum_opts, enum_url)
+                    tab_info = self._enumerate_tab(active_opts, enum_url)
                     return tab_info, None
                 except (DownloadError, ExtractorError) as exc:
                     if is_tiktok(enum_url):
                         try:
-                            with yt_dlp.YoutubeDL(enum_opts) as waf_ydl:
+                            with yt_dlp.YoutubeDL(active_opts) as waf_ydl:
                                 strip_stale_waf_cookies(waf_ydl, enum_url)
                                 tab_info = self._resolve_tiktok_profile_via_waf(
                                     waf_ydl, enum_url
@@ -1686,13 +1701,15 @@ class YtDlpProvider(BaseProvider):
                     max_workers=min(3, len(tab_urls)),
                     thread_name_prefix="xaku-tabs",
                 ) as tab_pool:
-                    tab_results = list(tab_pool.map(_fetch_tab, tab_urls))
+                    tab_results = list(
+                        tab_pool.map(lambda u: _fetch_tab(u, probe_enum_opts), tab_urls)
+                    )
             else:
                 tab_results = []
                 for enum_url in tab_urls:
                     if cancel_event.is_set():
                         return
-                    tab_results.append(_fetch_tab(enum_url))
+                    tab_results.append(_fetch_tab(enum_url, probe_enum_opts))
 
             for tab_index, (info, tab_exc) in enumerate(tab_results):
                 if cancel_event.is_set():
@@ -1706,11 +1723,26 @@ class YtDlpProvider(BaseProvider):
                 if not info:
                     failed_tabs.append(f"No metadata returned for {enum_url}")
                     continue
+
+                raw_tab_entries = [e for e in (info.get("entries") or []) if e]
+                if (
+                    warm_cache
+                    and limit > probe_limit
+                    and len(raw_tab_entries) >= probe_limit
+                    and not any(
+                        fav_ctx.is_settled(
+                            e.get("id"), e.get("url"), e.get("webpage_url")
+                        )
+                        for e in raw_tab_entries
+                    )
+                ):
+                    deep_info, deep_exc = _fetch_tab(enum_url, enum_opts)
+                    if deep_exc is None and deep_info:
+                        raw_tab_entries = [e for e in (deep_info.get("entries") or []) if e]
+
                 if on_page:
                     on_page(tab_index + 1, len(tab_urls))
-                for entry in info.get("entries") or []:
-                    if not entry:
-                        continue
+                for entry in raw_tab_entries:
                     key = str(
                         entry.get("id")
                         or entry.get("url")
@@ -1721,13 +1753,29 @@ class YtDlpProvider(BaseProvider):
                         continue
                     if key:
                         seen_entries.add(key)
+                    raw_enumerated_count += 1
+                    if warm_cache:
+                        entry_settled = fav_ctx.is_settled(
+                            entry.get("id"), entry.get("url"), entry.get("webpage_url")
+                        )
+                        tripped = fav_ctx.record_section_keys(
+                            f"ytdlp:{enum_url}",
+                            (entry.get("id"), entry.get("url"), entry.get("webpage_url")),
+                        )
+                        if entry_settled:
+                            if tripped:
+                                break
+                            continue
                     entries.append(entry)
                     if len(entries) >= limit:
                         break
                 if len(entries) >= limit:
                     break
 
-            if not entries:
+            if warm_cache and raw_enumerated_count > 0:
+                setattr(fav_ctx, "_enumerated_with_cache", True)
+
+            if not entries and raw_enumerated_count == 0:
                 if first_error is not None:
                     err_text = str(first_error)
                     if is_tiktok(safe_url) and "secondary user id" in err_text.lower():
@@ -1746,7 +1794,7 @@ class YtDlpProvider(BaseProvider):
                     raise parse_yt_dlp_error(err_text, safe_url) from first_error
                 raise MediaUnavailableError(f"No posts found in collection: {raw_url}")
 
-            if on_total:
+            if on_total and entries:
                 on_total(min(limit, len(entries)), None)
 
             if failed_tabs:
@@ -1755,15 +1803,16 @@ class YtDlpProvider(BaseProvider):
                     + " | ".join(message[:180] for message in failed_tabs[:3])
                 )
 
-            yield from self._hydrate_entries(
-                entries,
-                hydrate_opts,
-                limit,
-                cancel_event,
-                warn,
-                safe_url,
-                options,
-            )
+            if entries:
+                yield from self._hydrate_entries(
+                    entries,
+                    hydrate_opts,
+                    limit,
+                    cancel_event,
+                    warn,
+                    safe_url,
+                    options,
+                )
 
             if is_tiktok(safe_url) and not cancel_event.is_set() and len(entries) < limit:
                 tt_user = author_hint(safe_url)

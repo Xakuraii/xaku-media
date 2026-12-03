@@ -879,3 +879,61 @@ def test_save_source_preserves_and_caches_chosen_tiktok_video_or_image_thumbnail
         assert src_row["thumbnail_url"] == chosen_cover
         prefetch_missing_avatars_async([repo.get_source(src_row["id"])], repository=repo)
         assert repo.get_source(src_row["id"]).thumbnail_url == chosen_cover
+
+
+def test_saved_source_favorite_toggle_and_numeric_fb_identity(repo: MediaRepository) -> None:
+    """Favorites persist cleanly via RPC and numeric profile.php URLs display ID safely."""
+    from xakumedia.server.dispatcher import RpcDispatcher
+    from xakumedia.server.protocol import JsonRpcRequest
+    from xakumedia.sources.rescan import enrich_source_metadata, infer_source_identity
+
+    platform, author = infer_source_identity(
+        "https://www.facebook.com/profile.php?id=100065861130788"
+    )
+    assert platform == "Facebook"
+    assert author == "100065861130788"
+
+    id_only = SavedSource(
+        id="fb-id-only",
+        url="https://www.facebook.com/profile.php?id=100065861130788",
+        title="https://www.facebook.com/profile.php?id=100065861130788",
+    )
+    enriched = enrich_source_metadata(id_only, repo, fetch_remote=False)
+    assert enriched.url == "https://www.facebook.com/100065861130788"
+    assert enriched.author == "100065861130788"
+    assert enriched.title == "100065861130788"
+
+    saved = repo.save_source(enriched)
+    assert saved.is_favorite is False
+
+    dispatcher = RpcDispatcher(repository=repo)
+    fav_on = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="fav-1",
+            method="set_source_favorite",
+            params={"source_id": saved.id, "is_favorite": True},
+        )
+    )
+    assert fav_on.error is None
+    assert fav_on.result["source"]["is_favorite"] is True
+
+    # Re-saving same URL without explicit is_favorite must not erase favorite status.
+    resaved = repo.save_source(
+        SavedSource(
+            id="fb-id-only-new",
+            url="https://www.facebook.com/100065861130788",
+            title="100065861130788",
+            is_favorite=False,
+        )
+    )
+    assert resaved.is_favorite is True
+
+    fav_off = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="fav-2",
+            method="set_source_favorite",
+            params={"source_id": saved.id, "is_favorite": False},
+        )
+    )
+    assert fav_off.error is None
+    assert fav_off.result["source"]["is_favorite"] is False

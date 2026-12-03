@@ -901,6 +901,7 @@ class RpcDispatcher:
                 author=params.get("author"),
                 thumbnail_url=params.get("thumbnail_url"),
                 tags=tags,
+                is_favorite=bool(params.get("is_favorite", False)),
                 last_scanned_at=params.get("last_scanned_at"),
                 last_item_count=params.get("last_item_count", 0),
             )
@@ -918,6 +919,8 @@ class RpcDispatcher:
             if existing is not None and existing.id != source.id:
                 source.id = existing.id
                 source.tags = list(dict.fromkeys([*(existing.tags or []), *(source.tags or [])]))
+                if "is_favorite" not in params:
+                    source.is_favorite = existing.is_favorite
                 source.created_at = existing.created_at
                 if not source.last_scanned_at:
                     source.last_scanned_at = existing.last_scanned_at
@@ -1004,6 +1007,30 @@ class RpcDispatcher:
                 raise TypeError("Parameter 'source_id' is required.")
             deleted = repo.delete_saved_source(str(source_id))
             return {"deleted": deleted, "source_id": source_id}
+
+        def set_source_favorite_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..sources.avatars import get_cached_avatar_path
+
+            repo = self.repository or default_repository
+            source_id = params.get("source_id")
+            if not source_id:
+                raise TypeError("Parameter 'source_id' is required.")
+            is_favorite = bool(params.get("is_favorite", False))
+            updated = repo.set_source_favorite(str(source_id), is_favorite)
+            if updated is not None and not updated.cached_avatar_path:
+                updated.cached_avatar_path = get_cached_avatar_path(updated.url)
+            return {"source": updated.model_dump() if updated else None}
+
+        def clear_favorite_cache_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            url = params.get("url")
+            if not url or not isinstance(url, str):
+                raise TypeError("Parameter 'url' is required and must be a string.")
+            cleared = repo.clear_favorite_cache(url)
+            return {"cleared": cleared, "url": url}
 
         def rescan_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -1174,6 +1201,8 @@ class RpcDispatcher:
         self.register("get_saved_sources", get_saved_sources_handler)
         self.register("get_source", get_source_handler)
         self.register("delete_saved_source", delete_saved_source_handler)
+        self.register("set_source_favorite", set_source_favorite_handler)
+        self.register("clear_favorite_cache", clear_favorite_cache_handler)
         self.register("rescan_source", rescan_source_handler)
         self.register("rescan_all_sources", rescan_all_sources_handler)
         self.register("refresh_source_avatar", refresh_source_avatar_handler)

@@ -793,6 +793,44 @@ def test_story_creation_time_and_canonical_saved_source() -> None:
         == "https://www.facebook.com/61557041364418"
     )
 
+    # Numeric profile.php?id=... without a username must keep its real ID URL and NEVER
+    # grab another user's vanity/profile_url (e.g. a friend/commenter in page HTML).
+    numeric_html = (
+        '<html><title>Facebook</title>'
+        '<link rel="canonical" href="https://www.facebook.com/profile.php?id=100065861130788" />'
+        '"profile_url":"https://www.facebook.com/apple.gril.92",'
+        '"vanity":"apple.gril.92"</html>'
+    )
+    num_ext = FakeExtractor(
+        {"https://www.facebook.com/100065861130788": FakeResponse(numeric_html)}
+    )
+    u_num, a_num, t_num = canonicalize_facebook_source_url(
+        "https://www.facebook.com/profile.php?id=100065861130788",
+        fetch_remote=True,
+        extractor=num_ext,
+    )
+    assert u_num == "https://www.facebook.com/100065861130788"
+    assert a_num == "100065861130788"
+    assert t_num is None
+
+    # Only match a JSON vanity if it is scoped to the matching user ID node.
+    scoped_html = (
+        '<html><title>Real Creator | Facebook</title>'
+        '"other":{"id":"99999","vanity":"apple.gril.92"},'
+        '"target":{"id":"100065861130788","vanity":"real.creator.slug"}</html>'
+    )
+    scoped_ext = FakeExtractor(
+        {"https://www.facebook.com/100065861130788": FakeResponse(scoped_html)}
+    )
+    u_sc, a_sc, t_sc = canonicalize_facebook_source_url(
+        "https://www.facebook.com/profile.php?id=100065861130788",
+        fetch_remote=True,
+        extractor=scoped_ext,
+    )
+    assert u_sc == "https://www.facebook.com/real.creator.slug"
+    assert a_sc == "real.creator.slug"
+    assert t_sc == "Real Creator"
+
 
 def test_photos_of_and_album_grid_graphql_pagination() -> None:
     """`/photos_of` and `/media/set/?set=a....` paginate completely via GraphQL."""

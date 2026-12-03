@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .media import MediaItem, MediaType
 from .url import ClassifiedUrl
@@ -84,6 +84,9 @@ class ScanOptions(BaseModel):
     max_media: int | None = Field(default=None, ge=1)
     include_images: bool = True
     include_videos: bool = True
+    only_new: bool = False
+    use_favorite_cache: bool = False
+    _favorite_cache_ctx: Any = PrivateAttr(default=None)
 
 
 class ScanStatus(StrEnum):

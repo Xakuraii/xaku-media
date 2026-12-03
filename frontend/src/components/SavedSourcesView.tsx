@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
+  Heart,
   RefreshCw,
   Plus,
   Trash2,
@@ -10,12 +11,16 @@ import {
   Image as ImageIcon,
   Clock,
   CheckCircle2,
+  CheckSquare,
+  Square,
   AlertCircle,
   Search,
   ArrowRight,
   Filter,
   X,
   ZoomIn,
+  Play,
+  RotateCcw,
 } from "lucide-react";
 import type {
   DiscoveredMediaItem,
@@ -23,78 +28,20 @@ import type {
   RescanAllSummary,
   SavedSourceRecord,
 } from "../../../desktop/shared/types";
+import {
+  PLATFORM_CATEGORY_TABS,
+  classifySourcePlatform,
+  formatSourceAuthorHandle,
+  groupSourcesByPlatform,
+  type PlatformCategory,
+} from "./savedSourcesUtils";
 
 interface SavedSourcesViewProps {
+  mode?: "saved" | "favorites";
   onScanUrl: (url: string) => void;
+  onAutoRescanFavorites?: (sources: SavedSourceRecord[]) => void;
   onBatchDownload?: (items: DiscoveredMediaItem[]) => void;
   onNavigateToDownloads?: () => void;
-}
-
-type PlatformCategory = "all" | "facebook" | "instagram" | "tiktok" | "x" | "youtube" | "others";
-
-const PLATFORM_CATEGORY_TABS: ReadonlyArray<{ id: PlatformCategory; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "facebook", label: "FB" },
-  { id: "instagram", label: "IG" },
-  { id: "tiktok", label: "TikTok" },
-  { id: "x", label: "X" },
-  { id: "youtube", label: "YT" },
-  { id: "others", label: "Others" },
-];
-
-function classifySourcePlatform(source: SavedSourceRecord): Exclude<PlatformCategory, "all"> {
-  const platformText = (source.platform || "").trim().toLowerCase();
-  let host = "";
-  try {
-    host = new URL(source.url).hostname.toLowerCase();
-  } catch {
-    host = source.url.toLowerCase();
-  }
-
-  if (
-    platformText === "tiktok" ||
-    host === "tiktok.com" ||
-    host.endsWith(".tiktok.com")
-  ) {
-    return "tiktok";
-  }
-  if (
-    platformText === "instagram" ||
-    host === "instagram.com" ||
-    host.endsWith(".instagram.com") ||
-    host === "instagr.am"
-  ) {
-    return "instagram";
-  }
-  if (
-    platformText === "facebook" ||
-    host === "facebook.com" ||
-    host.endsWith(".facebook.com") ||
-    host === "fb.com" ||
-    host.endsWith(".fb.com") ||
-    host === "fb.watch"
-  ) {
-    return "facebook";
-  }
-  if (
-    platformText === "x" ||
-    platformText === "twitter" ||
-    host === "x.com" ||
-    host.endsWith(".x.com") ||
-    host === "twitter.com" ||
-    host.endsWith(".twitter.com")
-  ) {
-    return "x";
-  }
-  if (
-    platformText === "youtube" ||
-    host === "youtube.com" ||
-    host.endsWith(".youtube.com") ||
-    host === "youtu.be"
-  ) {
-    return "youtube";
-  }
-  return "others";
 }
 
 function isVideoAvatarUrl(url: string): boolean {
@@ -197,16 +144,21 @@ const SourceAvatar: React.FC<{
 };
 
 export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
+  mode = "saved",
   onScanUrl,
+  onAutoRescanFavorites,
   onBatchDownload,
   onNavigateToDownloads,
 }) => {
+  const isFavoritesMode = mode === "favorites";
   const [sources, setSources] = useState<SavedSourceRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>("all");
   const [selectedTag, setSelectedTag] = useState<string>("all");
+  const [selectedSourceIds, setSelectedSourceIds] = useState<Set<string>>(new Set());
+  const [togglingFavoriteId, setTogglingFavoriteId] = useState<string | null>(null);
   const [previewAvatar, setPreviewAvatar] = useState<SavedSourceRecord | null>(null);
   const refreshedAvatarIdsRef = React.useRef<Set<string>>(new Set());
 
@@ -282,13 +234,33 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [previewAvatar]);
 
-  // Compute unique tags from all sources
+  const baseSources = useMemo(
+    () => (isFavoritesMode ? sources.filter((s) => Boolean(s.is_favorite)) : sources),
+    [isFavoritesMode, sources]
+  );
+
+  // Prune stale selection IDs if sources change or unfavorite occurs.
+  useEffect(() => {
+    const validIds = new Set(baseSources.map((s) => s.id));
+    setSelectedSourceIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [baseSources]);
+
+  // Compute unique tags from current view sources
   const allTags = Array.from(
-    new Set(sources.flatMap((s) => s.tags || []).filter(Boolean))
+    new Set(baseSources.flatMap((s) => s.tags || []).filter(Boolean))
   ).sort();
 
   const platformCounts: Record<PlatformCategory, number> = {
-    all: sources.length,
+    all: baseSources.length,
     facebook: 0,
     instagram: 0,
     tiktok: 0,
@@ -296,12 +268,12 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     youtube: 0,
     others: 0,
   };
-  for (const s of sources) {
+  for (const s of baseSources) {
     platformCounts[classifySourcePlatform(s)] += 1;
   }
 
   // Filter sources based on platform category, query, and selected tag
-  const filteredSources = sources.filter((s) => {
+  const filteredSources = baseSources.filter((s) => {
     const matchesPlatform =
       selectedPlatform === "all" || classifySourcePlatform(s) === selectedPlatform;
 
@@ -317,6 +289,71 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 
     return matchesPlatform && matchesQuery && matchesTag;
   });
+
+  const groupedSources = useMemo(
+    () => groupSourcesByPlatform(filteredSources),
+    [filteredSources]
+  );
+
+  const toggleSelectSource = (sourceId: string) => {
+    setSelectedSourceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sourceId)) next.delete(sourceId);
+      else next.add(sourceId);
+      return next;
+    });
+  };
+
+  const toggleSelectGroup = (groupSources: SavedSourceRecord[]) => {
+    const groupIds = groupSources.map((s) => s.id);
+    const allSelected = groupIds.length > 0 && groupIds.every((id) => selectedSourceIds.has(id));
+    setSelectedSourceIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of groupIds) next.delete(id);
+      } else {
+        for (const id of groupIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleFavorite = async (source: SavedSourceRecord) => {
+    const nextFavorite = !source.is_favorite;
+    if (!window.api?.setSourceFavorite) {
+      if (!window.api?.saveSource) return;
+    }
+    setTogglingFavoriteId(source.id);
+    // Optimistic update for snappy feedback across Saved Sources & Favorites
+    setSources((prev) =>
+      prev.map((s) => (s.id === source.id ? { ...s, is_favorite: nextFavorite } : s))
+    );
+    try {
+      const res = window.api?.setSourceFavorite
+        ? await window.api.setSourceFavorite(source.id, nextFavorite)
+        : await window.api?.saveSource?.({
+            id: source.id,
+            url: source.url,
+            title: source.title,
+            is_favorite: nextFavorite,
+          });
+      if (res?.source) {
+        setSources((prev) => prev.map((s) => (s.id === source.id ? res.source! : s)));
+      }
+      showFeedback(
+        nextFavorite
+          ? `Added '${source.title}' to Favorites`
+          : `Removed '${source.title}' from Favorites`
+      );
+    } catch (err: any) {
+      setSources((prev) =>
+        prev.map((s) => (s.id === source.id ? { ...s, is_favorite: source.is_favorite } : s))
+      );
+      showFeedback(err?.message || "Failed to update favorite status", "error");
+    } finally {
+      setTogglingFavoriteId(null);
+    }
+  };
 
   const handleAddSource = async () => {
     if (!addUrl.trim()) {
@@ -337,6 +374,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
         url: addUrl.trim(),
         title,
         tags: parsedTags,
+        is_favorite: isFavoritesMode,
       });
 
       showFeedback(`Source '${res.source.title}' bookmarked successfully!`);
@@ -406,6 +444,25 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     }
   };
 
+  const handleClearFavoriteCache = async (source: SavedSourceRecord) => {
+    if (!window.api?.clearFavoriteCache) return;
+    try {
+      await window.api.clearFavoriteCache(source.url);
+      setSources((prev) =>
+        prev.map((item) =>
+          item.id === source.id
+            ? { ...item, favorite_cache_count: 0, last_favorite_scan_at: null }
+            : item
+        )
+      );
+      showFeedback(
+        `Cleared Favorites cache for '${source.title}'. Next Auto Rescan will run a full baseline scan.`
+      );
+    } catch (err: any) {
+      showFeedback(err?.message || "Failed to clear Favorites cache", "error");
+    }
+  };
+
   const formatDate = (isoStr?: string | null): string => {
     if (!isoStr) return "Never scanned";
     try {
@@ -427,17 +484,23 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-hairline pb-5">
         <div className="flex items-center space-x-3">
           <div className="h-10 w-10 rounded-xl bg-accent/10 border border-accent/25 flex items-center justify-center text-accent shadow-card">
-            <Bookmark className="h-5 w-5" />
+            {isFavoritesMode ? (
+              <Heart className="h-5 w-5 fill-current" />
+            ) : (
+              <Bookmark className="h-5 w-5" />
+            )}
           </div>
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-ink flex items-center space-x-2.5">
-              <span>Saved Sources</span>
+              <span>{isFavoritesMode ? "Favorites" : "Saved Sources"}</span>
               <span className="px-2.5 py-0.5 rounded-full text-xs font-mono bg-raised border border-hairline text-accent">
-                {sources.length} {sources.length === 1 ? "Source" : "Sources"}
+                {baseSources.length} {baseSources.length === 1 ? "Source" : "Sources"}
               </span>
             </h1>
             <p className="text-sm text-muted mt-1">
-              Bookmark channels, artist portfolios, and galleries. Run 1-click rescans to discover only new items.
+              {isFavoritesMode
+                ? "Select favorite creators in a platform category and click Auto Rescan to stream only new posts in Scan Media."
+                : "Bookmark channels, artist portfolios, and galleries. Click the heart icon to pin creators to Favorites."}
             </p>
           </div>
         </div>
@@ -454,16 +517,18 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             <span>Refresh</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleRescanAll}
-            disabled={isRescanningAll || sources.length === 0}
-            className="whitespace-nowrap px-3.5 py-2 bg-surface hover:bg-raised border border-hairline text-ink/80 rounded-xl text-xs font-mono transition-colors flex items-center space-x-2 disabled:opacity-50"
-            title="Rescan all saved sources to discover new uploads"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isRescanningAll ? "animate-spin" : ""}`} />
-            <span>{isRescanningAll ? "Rescanning All..." : "Rescan All"}</span>
-          </button>
+          {!isFavoritesMode && (
+            <button
+              type="button"
+              onClick={handleRescanAll}
+              disabled={isRescanningAll || baseSources.length === 0}
+              className="whitespace-nowrap px-3.5 py-2 bg-surface hover:bg-raised border border-hairline text-ink/80 rounded-xl text-xs font-mono transition-colors flex items-center space-x-2 disabled:opacity-50"
+              title="Rescan all saved sources to discover new uploads"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRescanningAll ? "animate-spin" : ""}`} />
+              <span>{isRescanningAll ? "Rescanning All..." : "Rescan All"}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -471,7 +536,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             className="whitespace-nowrap px-4 py-2 bg-accent hover:bg-accent-vivid text-on-accent font-semibold rounded-xl text-xs transition-colors flex items-center space-x-1.5 shadow-sm shadow-accent/25"
           >
             <Plus className="h-4 w-4" />
-            <span>Add Source</span>
+            <span>{isFavoritesMode ? "Add Favorite" : "Add Source"}</span>
           </button>
         </div>
       </div>
@@ -579,7 +644,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   : "bg-page border border-hairline text-muted hover:text-ink"
               }`}
             >
-              All ({sources.length})
+              All ({baseSources.length})
             </button>
             {allTags.map((tag) => (
               <button
@@ -599,20 +664,28 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
         </div>
       </div>
 
-      {/* Sources Grid */}
+      {/* Sources Grid Grouped by Platform Category */}
       {loading ? (
         <div className="py-24 text-center text-xs font-mono text-muted flex flex-col items-center space-y-3">
           <RefreshCw className="h-6 w-6 animate-spin text-amber-600 dark:text-amber-400" />
-          <span>Loading bookmarked sources...</span>
+          <span>{isFavoritesMode ? "Loading favorite sources..." : "Loading bookmarked sources..."}</span>
         </div>
-      ) : filteredSources.length === 0 ? (
+      ) : groupedSources.length === 0 ? (
         <div className="py-24 text-center border border-dashed border-hairline rounded-2xl bg-raised/40 p-8 space-y-3">
-          <Bookmark className="h-8 w-8 text-faint mx-auto" />
-          <h3 className="text-sm font-bold text-ink/80">No Saved Sources Found</h3>
+          {isFavoritesMode ? (
+            <Heart className="h-8 w-8 text-faint mx-auto" />
+          ) : (
+            <Bookmark className="h-8 w-8 text-faint mx-auto" />
+          )}
+          <h3 className="text-sm font-bold text-ink/80">
+            {isFavoritesMode ? "No Favorite Sources Yet" : "No Saved Sources Found"}
+          </h3>
           <p className="text-xs text-faint font-mono max-w-md mx-auto">
             {searchQuery || selectedTag !== "all" || selectedPlatform !== "all"
               ? "No sources match your active filter. Try resetting your search or category."
-              : "Bookmark artist profiles, galleries, and channels to track new uploads and run differential rescans."}
+              : isFavoritesMode
+                ? "Click the heart icon on any card in Saved Sources to pin it here for batch Auto Rescan."
+                : "Bookmark artist profiles, galleries, and channels to track new uploads and run differential rescans."}
           </p>
           {selectedPlatform !== "all" ? (
             <button
@@ -628,116 +701,255 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
               onClick={() => setAddModalOpen(true)}
               className="mt-2 px-3 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline text-accent text-xs font-mono rounded-lg transition-colors"
             >
-              + Add Your First Source
+              {isFavoritesMode ? "+ Add a Favorite Source" : "+ Add Your First Source"}
             </button>
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredSources.map((source) => {
-            const isRescanning = activeRescanId === source.id;
+        <div className="space-y-6">
+          {groupedSources.map((group) => {
+            const selectedInGroup = group.sources.filter((s) => selectedSourceIds.has(s.id));
+            const allGroupSelected =
+              group.sources.length > 0 && selectedInGroup.length === group.sources.length;
             return (
-              <div
-                key={source.id}
-                className="bg-surface hover:bg-surface border border-hairline rounded-2xl p-5 space-y-4 shadow-card transition-all flex flex-col justify-between"
-              >
-                <div className="space-y-3">
-                  {/* Top Bar: Platform & Category */}
-                  <div className="flex items-center justify-between text-[11px] font-mono">
-                    <span className="px-2 py-0.5 rounded bg-page border border-hairline text-amber-700 dark:text-amber-300 font-bold capitalize">
-                      {source.platform || "Custom Source"}
+              <section key={group.platform} className="space-y-3">
+                {/* Platform Category Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-surface/80 px-4 py-2.5">
+                  <div className="flex items-center gap-2.5 font-mono">
+                    <span className="text-xs font-bold uppercase tracking-wide text-ink">
+                      {group.label}
                     </span>
-                    <span className="text-faint capitalize">
-                      {source.category || "Collection"}
+                    <span className="rounded-full border border-hairline bg-page px-2 py-0.5 text-[11px] text-muted">
+                      {group.sources.length}
                     </span>
+                    {isFavoritesMode && selectedInGroup.length > 0 && (
+                      <span className="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-bold text-accent">
+                        {selectedInGroup.length} selected
+                      </span>
+                    )}
                   </div>
 
-                  {/* PFP, Title & Author */}
-                  <div className="flex items-center gap-3">
-                    <SourceAvatar
-                      sourceId={source.id}
-                      thumbnailUrl={source.thumbnail_url}
-                      cachedAvatarPath={source.cached_avatar_path}
-                      author={source.author}
-                      title={source.title}
-                      onPreview={() => setPreviewAvatar(source)}
-                      onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-bold text-ink line-clamp-1" title={source.title}>
-                        {source.title}
-                      </h3>
-                      {source.author && (
-                        <span className="block truncate text-xs text-muted font-mono">
-                          @{source.author.replace(/^@/, "")}
+                  {isFavoritesMode && (
+                    <div className="flex items-center gap-2 font-mono text-xs">
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectGroup(group.sources)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 transition-colors hover:bg-raised hover:text-ink"
+                      >
+                        {allGroupSelected ? (
+                          <CheckSquare className="h-3.5 w-3.5 text-accent" />
+                        ) : (
+                          <Square className="h-3.5 w-3.5 text-muted" />
+                        )}
+                        <span>{allGroupSelected ? "Deselect All" : "Select All"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={selectedInGroup.length === 0 || !onAutoRescanFavorites}
+                        onClick={() => onAutoRescanFavorites?.(selectedInGroup)}
+                        title={
+                          selectedInGroup.length === 0
+                            ? `Select users in ${group.label} first`
+                            : `Auto rescan ${selectedInGroup.length} selected ${group.label} user${selectedInGroup.length === 1 ? "" : "s"} in Scan Media (New Only)`
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-bold transition-colors ${
+                          selectedInGroup.length > 0 && onAutoRescanFavorites
+                            ? "bg-accent text-on-accent shadow-sm shadow-accent/25 hover:bg-accent-vivid"
+                            : "cursor-not-allowed border border-hairline bg-raised text-faint"
+                        }`}
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        <span>
+                          Auto Rescan{selectedInGroup.length > 0 ? ` (${selectedInGroup.length})` : ""}
                         </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Target URL */}
-                  <div className="bg-raised border border-hairline rounded-xl p-2.5 text-[11px] font-mono text-muted truncate flex items-center justify-between">
-                    <span className="truncate pr-2" title={source.url}>
-                      {source.url}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onScanUrl(source.url)}
-                      className="text-cyan-600 dark:text-cyan-400 hover:text-cyan-600 dark:hover:text-cyan-300 p-1 hover:bg-cyan-500/10 rounded transition-colors shrink-0"
-                      title="Load in Scan Media view"
-                    >
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Tags */}
-                  {source.tags && source.tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {source.tags.map((t) => (
-                        <span
-                          key={t}
-                          className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300"
-                        >
-                          #{t}
-                        </span>
-                      ))}
+                      </button>
                     </div>
                   )}
                 </div>
 
-                {/* Bottom Metadata & Actions */}
-                <div className="space-y-3 pt-3 border-t border-hairline">
-                  <div className="flex items-center justify-between text-[11px] font-mono text-muted">
-                    <div className="flex items-center space-x-1.5">
-                      <Clock className="h-3 w-3 text-faint" />
-                      <span>{formatDate(source.last_scanned_at)}</span>
-                    </div>
-                    <span className="text-cyan-700 dark:text-cyan-300 font-bold">
-                      {source.last_item_count} {source.last_item_count === 1 ? "item" : "items"}
-                    </span>
-                  </div>
+                {/* Cards Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {group.sources.map((source) => {
+                    const isRescanning = activeRescanId === source.id;
+                    const isSelected = selectedSourceIds.has(source.id);
+                    const isFav = Boolean(source.is_favorite);
+                    const authorHandle = formatSourceAuthorHandle(source.author);
+                    return (
+                      <div
+                        key={source.id}
+                        className={`bg-surface hover:bg-surface border rounded-2xl p-5 space-y-4 shadow-card transition-all flex flex-col justify-between ${
+                          isFavoritesMode && isSelected
+                            ? "border-accent ring-1 ring-accent/30"
+                            : "border-hairline"
+                        }`}
+                      >
+                        <div className="space-y-3">
+                          {/* Top Bar: Select (Favorites) + Platform + Category + Heart */}
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isFavoritesMode && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSelectSource(source.id)}
+                                  aria-label={isSelected ? `Deselect ${source.title}` : `Select ${source.title}`}
+                                  className="shrink-0 text-muted hover:text-accent transition-colors"
+                                  title={isSelected ? "Deselect user" : "Select user for Auto Rescan"}
+                                >
+                                  {isSelected ? (
+                                    <CheckSquare className="h-4 w-4 text-accent" />
+                                  ) : (
+                                    <Square className="h-4 w-4" />
+                                  )}
+                                </button>
+                              )}
+                              <span className="px-2 py-0.5 rounded bg-page border border-hairline text-amber-700 dark:text-amber-300 font-bold capitalize truncate">
+                                {source.platform || "Custom Source"}
+                              </span>
+                            </div>
 
-                  <div className="flex items-center space-x-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => handleRescanSingle(source.id)}
-                      disabled={isRescanning}
-                      className="flex-1 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 rounded-xl text-xs font-mono transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${isRescanning ? "animate-spin" : ""}`} />
-                      <span>{isRescanning ? "Rescanning..." : "Rescan Now"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteSource(source.id, source.title)}
-                      className="p-1.5 bg-page hover:bg-red-500/10 border border-hairline hover:border-red-500/30 text-muted hover:text-red-600 dark:hover:text-red-300 rounded-xl transition-colors"
-                      title="Delete saved source"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-faint capitalize">
+                                {source.category || "Collection"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleFavorite(source)}
+                                disabled={togglingFavoriteId === source.id}
+                                aria-label={isFav ? `Remove ${source.title} from Favorites` : `Add ${source.title} to Favorites`}
+                                title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                                className={`p-1 rounded-lg border transition-colors ${
+                                  isFav
+                                    ? "border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
+                                    : "border-hairline bg-page text-faint hover:border-rose-500/30 hover:text-rose-500"
+                                }`}
+                              >
+                                <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-current" : ""}`} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* PFP, Title & Author */}
+                          <div className="flex items-center gap-3">
+                            <SourceAvatar
+                              sourceId={source.id}
+                              thumbnailUrl={source.thumbnail_url}
+                              cachedAvatarPath={source.cached_avatar_path}
+                              author={source.author}
+                              title={source.title}
+                              onPreview={() => setPreviewAvatar(source)}
+                              onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <h3 className="text-sm font-bold text-ink line-clamp-1" title={source.title}>
+                                {source.title}
+                              </h3>
+                              {authorHandle && (
+                                <span className="block truncate text-xs text-muted font-mono">
+                                  {authorHandle}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Target URL */}
+                          <div className="bg-raised border border-hairline rounded-xl p-2.5 text-[11px] font-mono text-muted truncate flex items-center justify-between">
+                            <span className="truncate pr-2" title={source.url}>
+                              {source.url}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onScanUrl(source.url)}
+                              className="text-cyan-600 dark:text-cyan-400 hover:text-cyan-600 dark:hover:text-cyan-300 p-1 hover:bg-cyan-500/10 rounded transition-colors shrink-0"
+                              title="Load in Scan Media view"
+                            >
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Tags */}
+                          {source.tags && source.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {source.tags.map((t) => (
+                                <span
+                                  key={t}
+                                  className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300"
+                                >
+                                  #{t}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Bottom Metadata & Actions */}
+                        <div className="space-y-3 pt-3 border-t border-hairline">
+                          <div className="flex items-center justify-between text-[11px] font-mono text-muted">
+                            <div className="flex items-center space-x-1.5">
+                              <Clock className="h-3 w-3 text-faint" />
+                              <span>{formatDate(source.last_scanned_at)}</span>
+                            </div>
+                            {isFavoritesMode ? (
+                              <span
+                                className={`font-bold ${
+                                  source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : "text-amber-600 dark:text-amber-400"
+                                }`}
+                                title={
+                                  source.last_favorite_scan_at
+                                    ? `Last Favorites cache check: ${formatDate(source.last_favorite_scan_at)}`
+                                    : "First Auto Rescan will run a full baseline scan and cache downloaded/skipped items in SQLite."
+                                }
+                              >
+                                {source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
+                                  ? `Cached (${source.favorite_cache_count ?? 0})`
+                                  : "Uncached · Full 1st scan"}
+                              </span>
+                            ) : (
+                              <span className="text-cyan-700 dark:text-cyan-300 font-bold">
+                                {source.last_item_count} {source.last_item_count === 1 ? "item" : "items"}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center space-x-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => handleRescanSingle(source.id)}
+                              disabled={isRescanning}
+                              className="flex-1 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 rounded-xl text-xs font-mono transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${isRescanning ? "animate-spin" : ""}`} />
+                              <span>{isRescanning ? "Rescanning..." : "Rescan Now"}</span>
+                            </button>
+                            {isFavoritesMode &&
+                              (source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleClearFavoriteCache(source)}
+                                  className="p-1.5 bg-page hover:bg-amber-500/10 border border-hairline hover:border-amber-500/30 text-muted hover:text-amber-600 dark:hover:text-amber-300 rounded-xl transition-colors"
+                                  title="Clear Favorites SQLite cache (next Auto Rescan will do a full scan)"
+                                  aria-label={`Reset cache for ${source.title}`}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSource(source.id, source.title)}
+                              className="p-1.5 bg-page hover:bg-red-500/10 border border-hairline hover:border-red-500/30 text-muted hover:text-red-600 dark:hover:text-red-300 rounded-xl transition-colors"
+                              title="Delete saved source"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
+              </section>
             );
           })}
         </div>
@@ -1048,7 +1260,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                 </div>
                 {previewAvatar.author && (
                   <div className="truncate text-zinc-400">
-                    @{previewAvatar.author.replace(/^@/, "")}
+                    {formatSourceAuthorHandle(previewAvatar.author)}
                   </div>
                 )}
               </div>

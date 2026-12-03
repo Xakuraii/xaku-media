@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, CheckSquare, Layers, RefreshCw, X } from "lucide-react";
+import { AlertCircle, CheckSquare, Layers, Loader2, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import type {
   DiscoveredMediaItem,
   ScanOptionsPayload,
@@ -21,13 +21,12 @@ import {
   createInitialScanWorkspaceState,
   type PersistentScanWorkspaceState,
 } from "./selectionUtils";
-import { useScanJobs } from "./useScanJobs";
 import { useScanSelection } from "./useScanSelection";
 import {
   chooseFormat,
   countPosts,
   filterPosts,
-  hostOf,
+  formatScanSourceLabel,
   orderItemsOldestFirst,
   parseUrls,
 } from "./utils";
@@ -36,6 +35,7 @@ import {
  * Bulk-first discovery workspace.
  */
 export function BulkScanView({
+  scanJobs,
   prefillUrl,
   onPrefillConsumed,
   onDownloadStarted,
@@ -51,19 +51,23 @@ export function BulkScanView({
     runningJobs,
     totalProgress,
     stats,
+    autoQueue,
     starting,
     start,
+    stopSequentialQueue,
+    dismissAutoQueue,
     cancel,
     removeJob,
     refreshStats,
     markItemsStatus,
-  } = useScanJobs();
+  } = scanJobs;
 
   const [fallbackWorkspace, setFallbackWorkspace] = useState<PersistentScanWorkspaceState>(
     createInitialScanWorkspaceState
   );
   const workspace = workspaceState ?? fallbackWorkspace;
   const setWorkspace = onWorkspaceStateChange ?? setFallbackWorkspace;
+  const [deletingAll, setDeletingAll] = useState(false);
 
   const {
     filter,
@@ -218,6 +222,7 @@ export function BulkScanView({
   const [maxMedia, setMaxMedia] = useState<string>("");
   const [includeImages, setIncludeImages] = useState<boolean>(true);
   const [includeVideos, setIncludeVideos] = useState<boolean>(true);
+  const [onlyNew, setOnlyNew] = useState<boolean>(false);
   const [downloading, setDownloading] = useState<boolean>(false);
   const [showOptions, setShowOptions] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
@@ -226,6 +231,7 @@ export function BulkScanView({
   const [bookmarking, setBookmarking] = useState<boolean>(false);
   const [savedLinks, setSavedLinks] = useState<Set<string>>(new Set());
   const [savedAvatars, setSavedAvatars] = useState<Map<string, string>>(new Map());
+  const [savedTitles, setSavedTitles] = useState<Map<string, string>>(new Map());
   const [preferredResolution, setPreferredResolution] = useState<string>("1080p");
   const [refreshingStats, setRefreshingStats] = useState<boolean>(false);
   const [savingUrls, setSavingUrls] = useState<Set<string>>(new Set());
@@ -331,12 +337,23 @@ export function BulkScanView({
       if (result) {
         const links = new Set<string>();
         const avatars = new Map<string, string>();
+        const titles = new Map<string, string>();
         for (const source of result.sources || []) {
+          const cleanUrl = source.url.replace(/\/+$/, "");
           links.add(source.url);
-          if (source.thumbnail_url) avatars.set(source.url, source.thumbnail_url);
+          links.add(cleanUrl);
+          if (source.thumbnail_url) {
+            avatars.set(source.url, source.thumbnail_url);
+            avatars.set(cleanUrl, source.thumbnail_url);
+          }
+          if (source.title) {
+            titles.set(source.url, source.title);
+            titles.set(cleanUrl, source.title);
+          }
         }
         setSavedLinks(links);
         setSavedAvatars(avatars);
+        setSavedTitles(titles);
       }
     } catch {
       // Non-fatal; Save buttons simply start unset.
@@ -386,6 +403,15 @@ export function BulkScanView({
           return next;
         });
       }
+      const savedTitle = res?.source?.title || title;
+      if (savedTitle) {
+        setSavedTitles((prev) => {
+          const next = new Map(prev);
+          next.set(url, savedTitle);
+          next.set(canonicalUrl, savedTitle);
+          return next;
+        });
+      }
       setNotice(
         alreadySaved && extra?.thumbnail_url
           ? `Updated profile avatar for ${res?.source?.title || title || canonicalUrl} in Saved Sources.`
@@ -405,8 +431,15 @@ export function BulkScanView({
   const focusedScanLabel = useMemo(() => {
     if (!focusedJobId) return null;
     const job = activeJobs.find((entry) => entry.snapshot.job_id === focusedJobId);
-    return job ? hostOf(job.snapshot.url) : null;
-  }, [activeJobs, focusedJobId]);
+    if (!job) return null;
+    return formatScanSourceLabel(job.snapshot.url, {
+      savedTitle:
+        savedTitles.get(job.snapshot.url) ??
+        savedTitles.get(job.snapshot.url.replace(/\/+$/, "")),
+      classified: job.snapshot.classified_url,
+      posts: job.posts,
+    });
+  }, [activeJobs, focusedJobId, savedTitles]);
 
   const {
     selected,
@@ -469,8 +502,18 @@ export function BulkScanView({
         }
       }
       try {
-        const seg = new URL(url).pathname.split("/").filter(Boolean)[0];
-        if (seg && !["watch", "playlist", "shorts", "reel", "reels", "p", "explore"].includes(seg)) {
+        const parsedUrl = new URL(url);
+        const seg = parsedUrl.pathname.split("/").filter(Boolean)[0];
+        if (seg?.toLowerCase() === "profile.php") {
+          const pid = parsedUrl.searchParams.get("id")?.trim();
+          if (pid) return pid;
+        }
+        if (
+          seg &&
+          !["watch", "playlist", "shorts", "reel", "reels", "p", "explore", "profile.php", "story.php"].includes(
+            seg.toLowerCase()
+          )
+        ) {
           return seg.replace(/^@/, "");
         }
       } catch {
@@ -536,7 +579,11 @@ export function BulkScanView({
     } catch {
       // keep raw url
     }
-    const title = inferredAuthor ? `@${inferredAuthor}` : host;
+    const title = inferredAuthor
+      ? /^\d+$/.test(inferredAuthor)
+        ? inferredAuthor
+        : `@${inferredAuthor}`
+      : host;
     return {
       title,
       author: inferredAuthor || undefined,
@@ -638,6 +685,7 @@ export function BulkScanView({
     const options: ScanOptionsPayload = {
       include_images: includeImages,
       include_videos: includeVideos,
+      only_new: onlyNew,
     };
     const parsedMaxPosts = Number.parseInt(maxPosts, 10);
     const parsedMaxMedia = Number.parseInt(maxMedia, 10);
@@ -691,6 +739,52 @@ export function BulkScanView({
       setNotice("Scan removed from Scan Media (entry retained in Scan History).");
     } catch (err) {
       setError(explainStartFailure(err));
+    }
+  };
+
+  const deleteAllScans = async (jobsToDelete: JobEntry[], dismissQueueAfter = false) => {
+    const targets = jobsToDelete.filter(
+      (entry) => entry.snapshot.status !== "running" && entry.snapshot.status !== "queued"
+    );
+    if (targets.length === 0) {
+      if (dismissQueueAfter) dismissAutoQueue();
+      return;
+    }
+    setDeletingAll(true);
+    setError(null);
+    try {
+      await Promise.allSettled(
+        targets.map(async (job) => {
+          const scanId = job.snapshot.scan_id ?? null;
+          const jobId = job.snapshot.job_id;
+          if (window.api?.deleteScan) {
+            await window.api.deleteScan({ job_id: jobId, scan_id: scanId });
+          } else if (scanId && window.api?.clearScanHistory) {
+            await window.api.clearScanHistory(scanId);
+          }
+        })
+      );
+      const removedIds = new Set<string>();
+      for (const job of targets) {
+        const jobId = job.snapshot.job_id;
+        removedIds.add(jobId);
+        removeJob(jobId);
+        pruneJobSelection(jobId);
+      }
+      if (focusedJobId && removedIds.has(focusedJobId)) {
+        setFocusedJobId(null);
+      }
+      if (dismissQueueAfter) {
+        dismissAutoQueue();
+      }
+      refreshStats();
+      setNotice(
+        `Removed ${targets.length} scan${targets.length === 1 ? "" : "s"} from Scan Media (entries retained in Scan History).`
+      );
+    } catch (err) {
+      setError(explainStartFailure(err));
+    } finally {
+      setDeletingAll(false);
     }
   };
 
@@ -896,11 +990,97 @@ export function BulkScanView({
         maxMedia={maxMedia}
         includeImages={includeImages}
         includeVideos={includeVideos}
+        onlyNew={onlyNew}
         onMaxPostsChange={setMaxPosts}
         onMaxMediaChange={setMaxMedia}
         onIncludeImagesChange={setIncludeImages}
         onIncludeVideosChange={setIncludeVideos}
+        onOnlyNewChange={setOnlyNew}
       />
+
+      {autoQueue && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 text-xs font-mono ${
+            autoQueue.active
+              ? "border-accent/40 bg-accent/10 text-ink"
+              : autoQueue.stoppedReason === "session_halted" || autoQueue.failures.length > 0
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            {autoQueue.active ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
+            ) : (
+              <Sparkles className="h-4 w-4 shrink-0 text-accent" />
+            )}
+            <div className="min-w-0">
+              {autoQueue.active ? (
+                <span>
+                  <strong className="font-bold">
+                    Auto Rescan ({Math.min(autoQueue.currentIndex + 1, autoQueue.total)}/{autoQueue.total})
+                  </strong>
+                  {" · "}Scanning{" "}
+                  <span className="font-semibold text-accent">
+                    {autoQueue.currentTarget?.title || autoQueue.currentTarget?.url}
+                  </span>
+                  {" · "}Only new posts (videos, photos, stories)
+                </span>
+              ) : (
+                <span>
+                  <strong className="font-bold">
+                    {autoQueue.stoppedReason === "cancelled"
+                      ? "Auto Rescan stopped"
+                      : autoQueue.stoppedReason === "session_halted"
+                        ? "Auto Rescan halted for session safety"
+                        : "Auto Rescan completed"}
+                  </strong>
+                  {" · "}Scanned {autoQueue.completedCount}/{autoQueue.total} favorites (only new items)
+                  {autoQueue.failures.length > 0 && ` · ${autoQueue.failures.length} failed`}
+                </span>
+              )}
+            </div>
+          </div>
+          {autoQueue.active ? (
+            <button
+              type="button"
+              onClick={() => void stopSequentialQueue()}
+              className="shrink-0 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[11px] font-semibold text-red-600 transition-colors hover:bg-red-500/20 dark:text-red-300"
+            >
+              Stop Queue
+            </button>
+          ) : (
+            <div className="flex shrink-0 items-center gap-2">
+              {activeJobs.some(
+                (j) => j.snapshot.status !== "running" && j.snapshot.status !== "queued"
+              ) && (
+                <button
+                  type="button"
+                  onClick={() => void deleteAllScans(activeJobs, true)}
+                  disabled={deletingAll}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-600 transition-colors hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
+                  title="Delete all finished scan cards from Scan Media (retained in Scan History)"
+                >
+                  {deletingAll ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5" />
+                  )}
+                  Delete all scans
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={dismissAutoQueue}
+                aria-label="Dismiss auto rescan summary"
+                className="shrink-0 p-1 text-muted hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {error && (
         <ScanErrorPanel
@@ -925,12 +1105,15 @@ export function BulkScanView({
         jobs={activeJobs}
         focusedJobId={focusedJobId}
         savedLinks={savedLinks}
+        savedTitles={savedTitles}
         savingUrls={savingUrls}
+        deletingAll={deletingAll}
         onCancel={(jobId) => void cancelJob(jobId)}
         onFocus={(jobId) => setFocusedJobId((prev) => (prev === jobId ? null : jobId))}
         onShowAll={() => setFocusedJobId(null)}
         onSaveSource={(job) => void saveScanJobSource(job)}
         onDelete={(job) => void deleteScan(job)}
+        onDeleteAll={(jobsToDelete) => void deleteAllScans(jobsToDelete)}
         onOpenSettings={onOpenSettings}
         onOpenExternal={onOpenExternal}
       />

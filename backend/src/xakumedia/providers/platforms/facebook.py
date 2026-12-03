@@ -5131,6 +5131,7 @@ def _extract_profile_slug_or_url_from_html(
     final_url: str | None = None,
     *,
     allow_actor_fallback: bool = True,
+    expected_uid: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Extract canonical Facebook profile URL + display title from profile or media HTML."""
     clean = html_text.replace("\\/", "/") if html_text else ""
@@ -5164,22 +5165,49 @@ def _extract_profile_slug_or_url_from_html(
                 return f"https://www.facebook.com/{pid}"
         return None
 
-    # Prefer explicit vanity slug / profile_url / canonical link on profile pages.
+    # 1. Trust page-level canonical / og:url first: if they carry a vanity slug, return it;
+    # if they carry a numeric profile ID matching the page, stop here rather than grabbing
+    # another user's vanity/profile_url from mutual friends or comments elsewhere in HTML.
     for pat in (
-        r'"profile_url":"(https://(?:www\.)?facebook\.com/[^"]+)"',
         r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?facebook\.com/[^"\']+)["\']',
         r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\'](https://(?:www\.)?facebook\.com/[^"\']+)["\']',
     ):
         for match in re.findall(pat, clean, re.IGNORECASE):
             prof = _clean_profile_url(match)
-            if prof and not prof.rsplit("/", 1)[-1].isdigit():
+            if not prof:
+                continue
+            tail = prof.rsplit("/", 1)[-1]
+            if not tail.isdigit():
+                return prof, display_name
+            if not expected_uid or tail == expected_uid:
                 return prof, display_name
 
-    m_vanity = re.search(r'"vanity":"([A-Za-z0-9_.]+)"', clean)
-    if m_vanity and m_vanity.group(1).lower() not in _RE_NON_PROFILE_SEGMENTS:
-        return f"https://www.facebook.com/{m_vanity.group(1)}", display_name
+    # 2. Follow final redirect URL if it resolved cleanly to a vanity slug.
+    final_prof = _clean_profile_url(final_url) if final_url else None
+    if final_prof and not final_prof.rsplit("/", 1)[-1].isdigit():
+        return final_prof, display_name
 
-    # Owner / actor / story_bucket_owner objects on album / photo / reel / story pages.
+    # 3. For known numeric IDs without canonical/og:url, inspect only matching user node.
+    if expected_uid and expected_uid.isdigit():
+        uid_esc = re.escape(expected_uid)
+        for pat in (
+            rf'"id"\s*:\s*"{uid_esc}"[^}}]{{0,400}}?"vanity"\s*:\s*"([A-Za-z0-9_.]+)"',
+            rf'"vanity"\s*:\s*"([A-Za-z0-9_.]+)"[^}}]{{0,400}}?"id"\s*:\s*"{uid_esc}"',
+        ):
+            m_uv = re.search(pat, clean)
+            if m_uv and m_uv.group(1).lower() not in _RE_NON_PROFILE_SEGMENTS:
+                return f"https://www.facebook.com/{m_uv.group(1)}", display_name
+        for pat in (
+            rf'"id"\s*:\s*"{uid_esc}"[^}}]{{0,400}}?"profile_url"\s*:\s*"(https://(?:www\.)?facebook\.com/[^"]+)"',
+            rf'"profile_url"\s*:\s*"(https://(?:www\.)?facebook\.com/[^"]+)"[^}}]{{0,400}}?"id"\s*:\s*"{uid_esc}"',
+        ):
+            m_up = re.search(pat, clean)
+            if m_up:
+                prof = _clean_profile_url(m_up.group(1))
+                if prof and not prof.rsplit("/", 1)[-1].isdigit():
+                    return prof, display_name
+
+    # 4. Owner / actor / story_bucket_owner objects on album / photo / reel / story pages.
     if allow_actor_fallback:
         for key in ("story_bucket_owner", "video_owner", "owner", "user"):
             obj = _extract_json_object_after(clean, key)
@@ -5205,10 +5233,8 @@ def _extract_profile_slug_or_url_from_html(
             if prof:
                 return prof, display_name
 
-    if final_url:
-        prof = _clean_profile_url(final_url)
-        if prof:
-            return prof, display_name
+    if final_prof:
+        return final_prof, display_name
 
     return None, display_name
 
@@ -5249,6 +5275,11 @@ def canonicalize_facebook_source_url(
                 "https://www.facebook.com/reel/0"
             )
             probe_target = candidate or stripped
+            expected_uid = (
+                candidate.rsplit("/", 1)[-1]
+                if (candidate and candidate.rsplit("/", 1)[-1].isdigit())
+                else None
+            )
             resp = ext.request(probe_target, fatal=False)
             html_text = getattr(resp, "text", "") or ""
             final_url = str(getattr(resp, "url", "") or probe_target)
@@ -5256,6 +5287,7 @@ def canonicalize_facebook_source_url(
                 html_text,
                 final_url=final_url,
                 allow_actor_fallback=(parsed.profile_base is None),
+                expected_uid=expected_uid,
             )
             if resolved_name:
                 display_title = resolved_name
@@ -5269,6 +5301,7 @@ def canonicalize_facebook_source_url(
                         getattr(resp2, "text", "") or "",
                         final_url=str(getattr(resp2, "url", "") or candidate),
                         allow_actor_fallback=False,
+                        expected_uid=candidate.rsplit("/", 1)[-1],
                     )
                     if prof2:
                         candidate = prof2

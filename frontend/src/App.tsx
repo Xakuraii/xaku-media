@@ -4,6 +4,7 @@ import {
   FolderArchive,
   Download,
   Bookmark,
+  Heart,
   History,
   Settings,
   ExternalLink,
@@ -60,6 +61,7 @@ import { SettingsView } from "./components/SettingsView";
 import { SavedSourcesView } from "./components/SavedSourcesView";
 import { DownloadLibraryView } from "./components/DownloadLibraryView";
 import { BulkScanView } from "./components/bulk-scan/BulkScanView";
+import { useScanJobs } from "./components/bulk-scan/useScanJobs";
 import {
   createInitialScanWorkspaceState,
   type PersistentScanWorkspaceState,
@@ -101,6 +103,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>("scan");
   const [settingsSection, setSettingsSection] = useState<"cookies" | undefined>(undefined);
   const [scanPrefillUrl, setScanPrefillUrl] = useState<string>("");
+  const scanJobs = useScanJobs();
   const [scanWorkspaceState, setScanWorkspaceState] = useState<PersistentScanWorkspaceState>(
     createInitialScanWorkspaceState
   );
@@ -1334,6 +1337,7 @@ export const App: React.FC = () => {
     {
       label: "Sources",
       items: [
+        { id: "favorites", label: "Favorites", icon: Heart },
         { id: "saved", label: "Saved Sources", icon: Bookmark },
         { id: "history", label: "Scan History", icon: History },
       ],
@@ -1366,7 +1370,7 @@ export const App: React.FC = () => {
                   Xaku<span className="text-accent">Media</span>
                 </span>
                 <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                  V{RELEASE_CONFIG.version || "2.0.1"}
+                  V{RELEASE_CONFIG.version || "2.1.0"}
                 </span>
               </div>
             </div>
@@ -1490,6 +1494,7 @@ export const App: React.FC = () => {
         >
           {activeTab === "scan" && (window.api?.startScan ? (
             <BulkScanView
+              scanJobs={scanJobs}
               prefillUrl={scanPrefillUrl}
               onPrefillConsumed={() => setScanPrefillUrl("")}
               onDownloadStarted={() => setActiveTab("downloads")}
@@ -2970,11 +2975,32 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* TAB 5: SAVED SOURCES & DIFFERENTIAL RESCAN */}
-          {activeTab === "saved" && (
+          {/* TAB 5: FAVORITES & SAVED SOURCES */}
+          {(activeTab === "favorites" || activeTab === "saved") && (
             <SavedSourcesView
+              key={activeTab}
+              mode={activeTab === "favorites" ? "favorites" : "saved"}
               onScanUrl={(url) => {
                 handleReScan(url);
+              }}
+              onAutoRescanFavorites={(selectedSources) => {
+                if (selectedSources.length === 0) return;
+                setScanWorkspaceState((prev) => ({ ...prev, focusedJobId: null }));
+                setActiveTab("scan");
+                void scanJobs.startSequentialQueue(
+                  selectedSources.map((s) => ({
+                    id: s.id,
+                    url: s.url,
+                    title: s.title,
+                    platform: s.platform,
+                  })),
+                  {
+                    include_images: true,
+                    include_videos: true,
+                    only_new: true,
+                    use_favorite_cache: true,
+                  }
+                );
               }}
               onBatchDownload={(items) => {
                 handleStartBatchDownload(items);
@@ -3011,6 +3037,7 @@ export const App: React.FC = () => {
           {activeTab !== "scan" &&
             activeTab !== "history" &&
             activeTab !== "library" &&
+            activeTab !== "favorites" &&
             activeTab !== "saved" &&
             activeTab !== "downloads" &&
             activeTab !== "settings" && (
@@ -3683,7 +3710,7 @@ export const App: React.FC = () => {
                       : "XakuMedia Updates"}
                   </h3>
                   <p className="text-xs font-mono text-muted">
-                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.0.1"}
+                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.1.0"}
                   </p>
                 </div>
               </div>

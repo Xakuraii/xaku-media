@@ -1597,13 +1597,15 @@ class MediaRepository:
         """Persist or update a bookmarked media source in the saved_sources table."""
         now = datetime.now(UTC).isoformat()
         tags_json = json.dumps(source.tags if hasattr(source, "tags") else [])
+        is_fav = 1 if getattr(source, "is_favorite", False) else 0
         with get_db_session(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO saved_sources (
                     id, url, title, platform, category, author, thumbnail_url,
-                    tags_json, last_scanned_at, last_item_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tags_json, is_favorite, last_scanned_at, last_item_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
                     title = excluded.title,
@@ -1612,6 +1614,7 @@ class MediaRepository:
                     author = excluded.author,
                     thumbnail_url = excluded.thumbnail_url,
                     tags_json = excluded.tags_json,
+                    is_favorite = excluded.is_favorite,
                     last_scanned_at = excluded.last_scanned_at,
                     last_item_count = excluded.last_item_count,
                     updated_at = excluded.updated_at
@@ -1622,6 +1625,10 @@ class MediaRepository:
                     author = excluded.author,
                     thumbnail_url = excluded.thumbnail_url,
                     tags_json = excluded.tags_json,
+                    is_favorite = CASE
+                        WHEN excluded.is_favorite = 1 THEN 1
+                        ELSE saved_sources.is_favorite
+                    END,
                     last_scanned_at = excluded.last_scanned_at,
                     last_item_count = excluded.last_item_count,
                     updated_at = excluded.updated_at
@@ -1635,17 +1642,40 @@ class MediaRepository:
                     source.author,
                     source.thumbnail_url,
                     tags_json,
+                    is_fav,
                     source.last_scanned_at,
                     source.last_item_count,
                     source.created_at or now,
                     now,
                 ),
             )
-        return self.get_source(source.id) or source
+        return self.get_source(source.id) or self.get_source_by_url(source.url) or source
 
-    def _row_to_saved_source(self, row: Any) -> Any:
+    def set_source_favorite(self, source_id: str, is_favorite: bool) -> Any | None:
+        """Toggle favorite status for a saved source."""
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE saved_sources
+                SET is_favorite = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (1 if is_favorite else 0, now, source_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_source(source_id)
+
+    def _row_to_saved_source(
+        self,
+        row: Any,
+        cache_counts: dict[str, int] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> Any:
         """Helper to deserialize a sqlite3.Row into a SavedSource model."""
         from ..models.source import SavedSource
+        from ..scanning.favorite_cache import canonical_source_cache_key
 
         tags = []
         if row["tags_json"]:
@@ -1653,6 +1683,29 @@ class MediaRepository:
                 tags = json.loads(row["tags_json"])
             except Exception:
                 tags = []
+
+        is_fav = False
+        try:
+            is_fav = bool(row["is_favorite"])
+        except (KeyError, IndexError):
+            is_fav = False
+
+        last_fav_scan: str | None = None
+        try:
+            last_fav_scan = row["last_favorite_scan_at"]
+        except (KeyError, IndexError):
+            last_fav_scan = None
+
+        source_key = canonical_source_cache_key(row["url"])
+        fav_cache_count = 0
+        if cache_counts is not None:
+            fav_cache_count = cache_counts.get(source_key, 0)
+        elif conn is not None and source_key:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) FROM favorite_scan_cache WHERE source_key = ?",
+                (source_key,),
+            ).fetchone()
+            fav_cache_count = int(cnt_row[0]) if cnt_row else 0
 
         return SavedSource(
             id=row["id"],
@@ -1663,7 +1716,10 @@ class MediaRepository:
             author=row["author"],
             thumbnail_url=row["thumbnail_url"],
             tags=tags,
+            is_favorite=is_fav,
             last_scanned_at=row["last_scanned_at"],
+            last_favorite_scan_at=last_fav_scan,
+            favorite_cache_count=fav_cache_count,
             last_item_count=row["last_item_count"] or 0,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -1676,7 +1732,7 @@ class MediaRepository:
             row = cursor.fetchone()
             if not row:
                 return None
-            return self._row_to_saved_source(row)
+            return self._row_to_saved_source(row, conn=conn)
 
     def get_source_by_url(self, url: str) -> Any | None:
         """Retrieve a saved source by its URL."""
@@ -1685,13 +1741,22 @@ class MediaRepository:
             row = cursor.fetchone()
             if not row:
                 return None
-            return self._row_to_saved_source(row)
+            return self._row_to_saved_source(row, conn=conn)
 
     def list_saved_sources(self, tag: str | None = None) -> list[Any]:
         """List all saved sources, optionally filtered by tag."""
         with get_db_read_session(self.db_path) as conn:
+            counts_cursor = conn.execute(
+                "SELECT source_key, COUNT(*) AS cnt FROM favorite_scan_cache GROUP BY source_key"
+            )
+            cache_counts = {
+                str(r["source_key"]): int(r["cnt"]) for r in counts_cursor.fetchall()
+            }
             cursor = conn.execute("SELECT * FROM saved_sources ORDER BY updated_at DESC")
-            sources = [self._row_to_saved_source(row) for row in cursor.fetchall()]
+            sources = [
+                self._row_to_saved_source(row, cache_counts=cache_counts)
+                for row in cursor.fetchall()
+            ]
             if tag:
                 tag_lower = tag.lower().strip()
                 return [s for s in sources if any(t.lower() == tag_lower for t in s.tags)]
@@ -1741,6 +1806,174 @@ class MediaRepository:
                 if row["source_url"] and row["source_url"].rstrip("/") != root_normalized:
                     urls.add(row["source_url"])
             return urls
+
+    # =========================================================================
+    # Favorites Scan Cache (Incremental Rescan State)
+    # =========================================================================
+
+    def _matching_saved_source_ids(
+        self, conn: sqlite3.Connection, source_key: str
+    ) -> tuple[list[str], bool]:
+        """Return matching ``saved_sources.id`` rows and baseline status."""
+        from ..scanning.favorite_cache import canonical_source_cache_key
+
+        rows = conn.execute(
+            "SELECT id, url, last_favorite_scan_at FROM saved_sources"
+        ).fetchall()
+        matched_ids: list[str] = []
+        initialized = False
+        for row in rows:
+            if canonical_source_cache_key(row["url"]) == source_key:
+                matched_ids.append(str(row["id"]))
+                if row["last_favorite_scan_at"]:
+                    initialized = True
+        return matched_ids, initialized
+
+    def get_favorite_cache_state(self, source_url: str) -> Any:
+        """Load cached settled keys and pending post snapshots for a Favorite source."""
+        from ..models.post import Post
+        from ..scanning.favorite_cache import (
+            FavoriteEarlyStopContext,
+            canonical_source_cache_key,
+        )
+
+        source_key = canonical_source_cache_key(source_url)
+        ctx = FavoriteEarlyStopContext(source_key=source_key)
+        if not source_key:
+            return ctx
+
+        with get_db_read_session(self.db_path) as conn:
+            _, has_baseline = self._matching_saved_source_ids(conn, source_key)
+            rows = conn.execute(
+                """
+                SELECT post_key, state, post_json, first_seen_at
+                FROM favorite_scan_cache
+                WHERE source_key = ?
+                """,
+                (source_key,),
+            ).fetchall()
+
+            for row in rows:
+                post_key = str(row["post_key"])
+                state = str(row["state"] or "settled")
+                raw_json = row["post_json"]
+                if state == "pending" and raw_json:
+                    try:
+                        post = Post.model_validate_json(raw_json)
+                        ctx.pending_entries[post_key] = (post, row["first_seen_at"])
+                    except Exception:
+                        continue
+                elif state == "settled":
+                    ctx.settled_keys.add(post_key)
+                    if raw_json:
+                        try:
+                            payload = json.loads(raw_json)
+                            for alias in payload.get("aliases") or []:
+                                if isinstance(alias, str) and alias:
+                                    ctx.settled_keys.add(alias)
+                        except Exception:
+                            pass
+
+            ctx.initialized = bool(has_baseline or len(rows) > 0)
+        return ctx
+
+    def save_favorite_cache_results(
+        self,
+        source_url: str,
+        provider: str,
+        *,
+        settled_entries: list[tuple[str, str, list[str]]],
+        pending_entries: list[tuple[str, str, Any]],
+        remove_pending_keys: list[str] | None = None,
+        mark_initialized: bool = True,
+    ) -> None:
+        """Persist Favorite rescan settled/pending entries in SQLite."""
+        from ..scanning.favorite_cache import canonical_source_cache_key
+
+        source_key = canonical_source_cache_key(source_url)
+        if not source_key:
+            return
+
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            if remove_pending_keys:
+                for pkey in remove_pending_keys:
+                    conn.execute(
+                        "DELETE FROM favorite_scan_cache "
+                        "WHERE source_key = ? AND post_key = ? AND state = 'pending'",
+                        (source_key, pkey),
+                    )
+
+            for post_key, section, aliases in settled_entries:
+                meta_json = json.dumps({"aliases": aliases[:24]}) if aliases else None
+                conn.execute(
+                    """
+                    INSERT INTO favorite_scan_cache (
+                        source_key, provider, post_key, section, state,
+                        post_json, first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'settled', ?, ?, ?)
+                    ON CONFLICT(source_key, post_key) DO UPDATE SET
+                        provider = excluded.provider,
+                        section = CASE
+                            WHEN excluded.section != '' THEN excluded.section
+                            ELSE favorite_scan_cache.section
+                        END,
+                        state = 'settled',
+                        post_json = COALESCE(excluded.post_json, favorite_scan_cache.post_json),
+                        updated_at = excluded.updated_at
+                    """,
+                    (source_key, provider, post_key, section, meta_json, now, now),
+                )
+
+            for post_key, section, post in pending_entries:
+                post_json = post.model_dump_json()
+                conn.execute(
+                    """
+                    INSERT INTO favorite_scan_cache (
+                        source_key, provider, post_key, section, state,
+                        post_json, first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+                    ON CONFLICT(source_key, post_key) DO UPDATE SET
+                        provider = excluded.provider,
+                        section = CASE
+                            WHEN excluded.section != '' THEN excluded.section
+                            ELSE favorite_scan_cache.section
+                        END,
+                        state = 'pending',
+                        post_json = excluded.post_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (source_key, provider, post_key, section, post_json, now, now),
+                )
+
+            if mark_initialized:
+                matched_ids, _ = self._matching_saved_source_ids(conn, source_key)
+                for sid in matched_ids:
+                    conn.execute(
+                        "UPDATE saved_sources SET last_favorite_scan_at = ? WHERE id = ?",
+                        (now, sid),
+                    )
+
+    def clear_favorite_cache(self, source_url: str) -> int:
+        """Delete cached Favorite rescan entries for ``source_url``."""
+        from ..scanning.favorite_cache import canonical_source_cache_key
+
+        source_key = canonical_source_cache_key(source_url)
+        if not source_key:
+            return 0
+        with get_db_session(self.db_path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM favorite_scan_cache WHERE source_key = ?",
+                (source_key,),
+            )
+            deleted = int(cursor.rowcount or 0)
+            matched_ids, _ = self._matching_saved_source_ids(conn, source_key)
+            for sid in matched_ids:
+                conn.execute(
+                    "UPDATE saved_sources SET last_favorite_scan_at = NULL WHERE id = ?",
+                    (sid,),
+                )
+        return deleted
 
 
 # Default singleton instance bound to default_config.database_path

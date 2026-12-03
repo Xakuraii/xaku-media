@@ -543,6 +543,17 @@ const api: DesktopApi = {
   ): Promise<{ deleted: boolean; source_id: string }> => {
     return ipcRenderer.invoke("python:deleteSavedSource", sourceId);
   },
+  setSourceFavorite: async (
+    sourceId: string,
+    isFavorite: boolean
+  ): Promise<{ source: SavedSourceRecord | null }> => {
+    return ipcRenderer.invoke("python:setSourceFavorite", sourceId, isFavorite);
+  },
+  clearFavoriteCache: async (
+    url: string
+  ): Promise<{ cleared: number; url: string }> => {
+    return ipcRenderer.invoke("python:clearFavoriteCache", url);
+  },
   rescanSource: async (
     sourceId: string
   ): Promise<{ result: IncrementalScanResult }> => {

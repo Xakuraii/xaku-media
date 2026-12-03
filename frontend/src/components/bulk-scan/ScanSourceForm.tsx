@@ -18,10 +18,12 @@ interface ScanSourceFormProps {
   maxMedia: string;
   includeImages: boolean;
   includeVideos: boolean;
+  onlyNew: boolean;
   onMaxPostsChange: (value: string) => void;
   onMaxMediaChange: (value: string) => void;
   onIncludeImagesChange: (value: boolean) => void;
   onIncludeVideosChange: (value: boolean) => void;
+  onOnlyNewChange: (value: boolean) => void;
 }
 
 export function ScanSourceForm({
@@ -41,10 +43,12 @@ export function ScanSourceForm({
   maxMedia,
   includeImages,
   includeVideos,
+  onlyNew,
   onMaxPostsChange,
   onMaxMediaChange,
   onIncludeImagesChange,
   onIncludeVideosChange,
+  onOnlyNewChange,
 }: ScanSourceFormProps) {
   return (
     <div className="space-y-4 rounded-xl border border-hairline bg-surface p-5 shadow-lg">
@@ -108,9 +112,13 @@ export function ScanSourceForm({
         <button
           type="button"
           onClick={onToggleOptions}
-          className="rounded-lg border border-hairline px-3 py-2.5 text-xs font-mono text-ink/80 transition-colors hover:bg-raised"
+          className={`rounded-lg border px-3 py-2.5 text-xs font-mono transition-colors ${
+            onlyNew
+              ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
+              : "border-hairline text-ink/80 hover:bg-raised"
+          }`}
         >
-          {showOptions ? "Hide options" : "Scan options"}
+          {showOptions ? "Hide options" : onlyNew ? "Scan options (Only new)" : "Scan options"}
         </button>
         <span className="ml-auto font-mono text-[11px] text-muted">
           {detectedCount} URL{detectedCount === 1 ? "" : "s"} detected
@@ -118,7 +126,7 @@ export function ScanSourceForm({
       </div>
 
       {showOptions && (
-        <div className="grid gap-3 rounded-lg border border-hairline bg-page p-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3 rounded-lg border border-hairline bg-page p-4 sm:grid-cols-2 lg:grid-cols-5">
           <label className="space-y-1 text-[11px] font-mono text-muted">
             <span>Max posts per source</span>
             <input
@@ -158,6 +166,18 @@ export function ScanSourceForm({
               className="h-3.5 w-3.5 accent-current"
             />
             <span>Include videos</span>
+          </label>
+          <label
+            className="flex items-center gap-2 pt-5 text-xs font-medium text-ink/90"
+            title="Skip items already downloaded or marked as skipped so only new posts appear"
+          >
+            <input
+              type="checkbox"
+              checked={onlyNew}
+              onChange={(event) => onOnlyNewChange(event.target.checked)}
+              className="h-3.5 w-3.5 accent-current"
+            />
+            <span>Only new</span>
           </label>
         </div>
       )}

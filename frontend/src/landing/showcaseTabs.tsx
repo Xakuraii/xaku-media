@@ -16,6 +16,7 @@ import {
   Gauge,
   Globe,
   HardDrive,
+  Heart,
   History,
   Image as ImageIcon,
   Layers,
@@ -32,7 +33,14 @@ import {
   Trash2,
 } from "lucide-react";
 
-export type ShowcaseTabId = "scan" | "library" | "downloads" | "saved" | "history" | "settings";
+export type ShowcaseTabId =
+  | "scan"
+  | "library"
+  | "downloads"
+  | "favorites"
+  | "saved"
+  | "history"
+  | "settings";
 
 export interface ShowcaseTabMeta {
   id: ShowcaseTabId;
@@ -46,6 +54,7 @@ export const SHOWCASE_TABS: ShowcaseTabMeta[] = [
   { id: "scan", group: "Workspace", label: "Scan Media", icon: Search },
   { id: "library", group: "Workspace", label: "Download Library", icon: HardDrive },
   { id: "downloads", group: "Workspace", label: "Downloads", icon: Download, badge: "2" },
+  { id: "favorites", group: "Sources", label: "Favorites", icon: Heart },
   { id: "saved", group: "Sources", label: "Saved Sources", icon: Bookmark },
   { id: "history", group: "Sources", label: "Scan History", icon: History },
   { id: "settings", group: "System", label: "Settings", icon: Settings },
@@ -96,13 +105,12 @@ const VIDEO_MOCKS = [
 export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) => {
   if (tab === "scan") {
     return (
-      <div className="space-y-3.5">
-        <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="flex h-full flex-col justify-between gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-1.5">
           <div>
-            <h2 className="text-lg font-bold tracking-tight text-ink">Scan Sources</h2>
+            <h2 className="text-base font-bold tracking-tight text-ink sm:text-lg">Scan Sources</h2>
             <p className="text-[11px] text-muted">
-              Paste a profile, channel, playlist, gallery, or direct media URL. Results appear as a
-              gallery grid you can select and download in bulk.
+              Paste a profile, channel, playlist, gallery, or direct media URL to scan and download in bulk.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9px] text-muted">
@@ -126,39 +134,55 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
         </div>
 
         {/* ScanSourceForm match */}
-        <div className="space-y-2.5 rounded-xl border border-hairline bg-surface p-3.5 shadow-sm">
-          <div className="rounded-lg border border-hairline bg-page px-3 py-2 font-mono text-[11px] text-ink">
+        <div className="space-y-2 rounded-xl border border-hairline bg-surface p-3 shadow-sm">
+          <div className="rounded-lg border border-hairline bg-page px-3 py-1.5 font-mono text-[11px] text-ink">
             https://www.tiktok.com/@xakuraii
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[11px] font-medium text-on-accent shadow-sm shadow-accent/25">
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[11px] font-medium text-on-accent shadow-sm shadow-accent/25">
               <Search className="h-3 w-3" />
               Start scan
             </span>
-            <span className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2.5 py-1.5 font-mono text-[10px] text-ink/80">
+            <span className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2.5 py-1 font-mono text-[10px] text-ink/80">
               <Bookmark className="h-3 w-3" />
               Bookmark link
             </span>
-            <span className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2.5 py-1.5 font-mono text-[10px] text-muted">
+            <span className="inline-flex items-center gap-1 rounded-lg border border-hairline px-2.5 py-1 font-mono text-[10px] text-muted">
               <SlidersHorizontal className="h-3 w-3" />
               Scan options
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 font-mono text-[10px] text-accent">
+              <CheckSquare className="h-3 w-3" />
+              Only new
             </span>
             <span className="ml-auto font-mono text-[10px] text-muted">1 URL detected</span>
           </div>
         </div>
 
         {/* JobStatusList match */}
-        <div className="space-y-1.5">
-          <span className="font-mono text-[9px] uppercase tracking-wide text-muted">Scans</span>
-          <div className="space-y-1.5 rounded-lg border border-hairline bg-surface px-3 py-2">
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[9px] uppercase tracking-wide text-muted">
+              Scans (1)
+            </span>
+            <span className="inline-flex items-center gap-1 rounded border border-red-500/30 bg-red-500/5 px-2 py-0.5 font-mono text-[9px] text-red-700 dark:text-red-300">
+              <Trash2 className="h-2.5 w-2.5" />
+              Delete all (1)
+            </span>
+          </div>
+          <div className="space-y-1.5 rounded-lg border border-hairline bg-surface px-3 py-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[8px] uppercase text-emerald-700 dark:text-emerald-300">
                 completed
               </span>
               <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink/85">
-                tiktok.com
+                <span className="font-semibold text-ink">@xakuraii</span>
+                <span className="ml-1 text-[9px] text-faint">(tiktok.com)</span>
                 <span className="ml-1.5 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[8px] text-emerald-700 dark:text-emerald-300">
                   cookies saved
+                </span>
+                <span className="ml-1 rounded bg-accent/10 px-1.5 py-0.5 text-[8px] text-accent">
+                  only new
                 </span>
               </span>
               <span className="font-mono text-[9px] text-muted">33 posts · 39 media</span>
@@ -182,7 +206,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
         </div>
 
         {/* Filter & batch bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-surface px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-surface px-3 py-1.5">
           <div className="flex flex-wrap items-center gap-1">
             <span className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 font-mono text-[9px] text-accent">
               All 39
@@ -207,7 +231,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent/5 px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent/5 px-3 py-1.5">
           <span className="font-mono text-[10px] text-ink/85">
             <span className="font-semibold text-accent">2</span> selected · 33 posts · 39 media
           </span>
@@ -230,7 +254,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             <span className="text-[11px] font-semibold text-ink">Videos</span>
             <span className="font-mono text-[9px] text-muted">· 7 videos in one grid</span>
           </div>
-          <div className="grid grid-cols-2 gap-2.5 p-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 p-2 sm:grid-cols-4">
             {VIDEO_MOCKS.map((vid, idx) => (
               <div
                 key={vid.title}
@@ -294,7 +318,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
 
   if (tab === "library") {
     return (
-      <div className="space-y-3.5">
+      <div className="flex h-full flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
@@ -419,13 +443,18 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             </div>
           ))}
         </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
+          <span>Non-destructive sync · Cross-device xakumedia-library.json active</span>
+          <span className="font-semibold text-ink/85">Delete · Merge Folder · Unskip</span>
+        </div>
       </div>
     );
   }
 
   if (tab === "downloads") {
     return (
-      <div className="space-y-3.5">
+      <div className="flex h-full flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div>
             <h2 className="text-lg font-bold tracking-tight text-ink">Download Manager</h2>
@@ -501,13 +530,169 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             </span>
           </div>
         </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
+          <span>Queue summary · 1 downloading · 1 merging · 1 completed</span>
+          <span className="font-semibold text-accent">HTTP Range .part resume active</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (tab === "favorites") {
+    return (
+      <div className="flex h-full flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
+              <Heart className="h-4 w-4 fill-current" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-lg font-bold tracking-tight text-ink">Favorites</h2>
+                <span className="rounded-full border border-hairline bg-raised px-2 py-0.5 font-mono text-[9px] text-accent">
+                  3 Favorites
+                </span>
+              </div>
+              <p className="text-[11px] text-muted">
+                Pick creators by platform and launch sequential Auto Rescan with SQLite early-stop caching.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 font-mono text-[9px]">
+            <span className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-ink/80">
+              <RefreshCw className="h-3 w-3" />
+              Refresh
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1.5 font-semibold text-on-accent">
+              <Play className="h-3 w-3" />
+              Auto Rescan (2)
+            </span>
+          </div>
+        </div>
+
+        {/* Platform category pills + group header */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9px]">
+            <span className="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 font-semibold text-accent">
+              All (3)
+            </span>
+            <span className="rounded-lg border border-hairline bg-surface px-2.5 py-1 text-muted">
+              Facebook (1)
+            </span>
+            <span className="rounded-lg border border-hairline bg-surface px-2.5 py-1 text-muted">
+              TikTok (1)
+            </span>
+            <span className="rounded-lg border border-hairline bg-surface px-2.5 py-1 text-muted">
+              Instagram (1)
+            </span>
+          </div>
+          <span className="font-mono text-[9px] text-accent">Select All</span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {[
+            {
+              platform: "Facebook",
+              title: "Creator Studio",
+              handle: "ID: 100065861130788",
+              url: "https://www.facebook.com/profile.php?id=100065861130788",
+              cache: "Cached (48)",
+              selected: true,
+              initials: "CS",
+            },
+            {
+              platform: "TikTok",
+              title: "@xakuraii",
+              handle: "@xakuraii",
+              url: "https://www.tiktok.com/@xakuraii",
+              cache: "Cached (39)",
+              selected: true,
+              initials: "XA",
+            },
+            {
+              platform: "Instagram",
+              title: "@nasa",
+              handle: "@nasa",
+              url: "https://www.instagram.com/nasa/",
+              cache: "Uncached · Full 1st scan",
+              selected: false,
+              initials: "NA",
+            },
+          ].map((fav, idx) => (
+            <div
+              key={fav.title}
+              className={`flex flex-col justify-between space-y-2.5 rounded-2xl border bg-surface p-3.5 shadow-sm ${
+                fav.selected ? "border-accent ring-1 ring-accent/30" : "border-hairline"
+              }`}
+            >
+              <div className="flex items-center justify-between font-mono text-[9px]">
+                <div className="flex items-center gap-1.5">
+                  {fav.selected ? (
+                    <CheckSquare className="h-3.5 w-3.5 text-accent" />
+                  ) : (
+                    <Square className="h-3.5 w-3.5 text-muted" />
+                  )}
+                  <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+                    {fav.platform}
+                  </span>
+                </div>
+                <span className="rounded-md border border-rose-500/35 bg-rose-500/10 p-1 text-rose-500">
+                  <Heart className="h-2.5 w-2.5 fill-current" />
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <div
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-accent/30 bg-gradient-to-br ${CARD_WASH[idx % CARD_WASH.length]} font-mono text-[10px] font-bold text-accent`}
+                >
+                  {fav.initials}
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-bold text-ink">{fav.title}</p>
+                  <p className="truncate font-mono text-[9px] text-muted">{fav.handle}</p>
+                </div>
+              </div>
+              <div className="truncate rounded-lg border border-hairline bg-page px-2 py-1 font-mono text-[9px] text-muted">
+                {fav.url}
+              </div>
+              <div className="flex items-center justify-between font-mono text-[9px]">
+                <span className="text-muted">Today</span>
+                <span
+                  className={`font-semibold ${
+                    fav.cache.startsWith("Cached")
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  {fav.cache}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="flex-1 rounded-lg border border-accent/30 bg-accent/10 py-1 text-center font-mono text-[9px] font-semibold text-accent">
+                  Rescan Now
+                </span>
+                <span className="rounded-lg border border-hairline p-1 text-muted">
+                  <RotateCcw className="h-3 w-3" />
+                </span>
+                <span className="rounded-lg border border-hairline p-1 text-muted">
+                  <Trash2 className="h-3 w-3" />
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2 font-mono text-[9px] text-emerald-700 dark:text-emerald-300">
+          <span>Sequential Auto Rescan · 2s social cooldown · Skips settled SQLite cache entries</span>
+          <span className="font-semibold">Only new enabled</span>
+        </div>
       </div>
     );
   }
 
   if (tab === "saved") {
     return (
-      <div className="space-y-3.5">
+      <div className="flex h-full flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
@@ -576,7 +761,12 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
                 <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
                   {src.platform}
                 </span>
-                <span className="text-faint">Collection</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-faint">Collection</span>
+                  <span className="rounded border border-rose-500/35 bg-rose-500/10 p-0.5 text-rose-500">
+                    <Heart className="h-2.5 w-2.5 fill-current" />
+                  </span>
+                </div>
               </div>
               <div className="flex items-center gap-2.5">
                 <div
@@ -611,13 +801,18 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             </div>
           ))}
         </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
+          <span>Grouped by platform · Click Heart to pin any source into Favorites</span>
+          <span className="font-semibold text-ink/85">Local SQLite bookmarks</span>
+        </div>
       </div>
     );
   }
 
   if (tab === "history") {
     return (
-      <div className="space-y-3.5">
+      <div className="flex h-full flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div>
             <h2 className="text-lg font-bold tracking-tight text-ink">Scan History</h2>
@@ -682,12 +877,17 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             </div>
           ))}
         </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
+          <span>Deleted Scan Media jobs remain audited here until cleared manually</span>
+          <span className="font-semibold text-ink/85">100% local SQLite</span>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-3.5">
+    <div className="flex h-full flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
         <div>
           <h2 className="text-lg font-bold tracking-tight text-ink">Settings &amp; Preferences</h2>
@@ -773,6 +973,14 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
             </span>
           </div>
         </div>
+      </div>
+
+      <div className="mt-auto flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2 font-mono text-[9px] text-amber-800 dark:text-amber-200">
+        <span>
+          Account Safety Active · Chrome BoringSSL TLS (chrome136), polite pacing &amp; checkpoint
+          circuit breaker
+        </span>
+        <span className="font-semibold">Local-only</span>
       </div>
     </div>
   );
