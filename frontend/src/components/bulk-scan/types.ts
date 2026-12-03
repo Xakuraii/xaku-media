@@ -39,11 +39,6 @@ export interface AutoRescanTarget {
   platform?: string | null;
 }
 
-export interface AutoRescanBatch {
-  batchId: string;
-  sources: AutoRescanTarget[];
-}
-
 export interface AutoRescanQueueStatus {
   active: boolean;
   total: number;

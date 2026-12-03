@@ -54,20 +54,6 @@ _HOST_PLATFORM_LABELS = {
     "twitter.com": "X",
 }
 
-_META_IMAGE_PATTERNS = (
-    re.compile(
-        r'<meta[^>]+(?:property|name)=["\']'
-        r'(?:og:image(?::secure_url)?|twitter:image(?::src)?)["\']'
-        r'[^>]+content=["\']([^"\']+)["\']',
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']'
-        r'(?:og:image(?::secure_url)?|twitter:image(?::src)?)["\']',
-        re.IGNORECASE,
-    ),
-)
-
 
 _BAD_AVATAR_PATH_RE = re.compile(
     r"/(?:avatar|posts|photos|videos|reels|likes|reposts)/?$",
