@@ -345,7 +345,8 @@ class GalleryDlProvider(BaseProvider):
                         len(cookie_paths),
                         safe_url,
                     )
-                    cancel_event.wait(0.25)
+                    if getattr(self, "platform_name", "") in ("facebook", "instagram"):
+                        cancel_event.wait(0.25)
             except UnsupportedSourceError:
                 raise
             except (
@@ -372,7 +373,8 @@ class GalleryDlProvider(BaseProvider):
                         safe_url,
                         exc,
                     )
-                    cancel_event.wait(0.25)
+                    if getattr(self, "platform_name", "") in ("facebook", "instagram"):
+                        cancel_event.wait(0.25)
                     continue
                 attempt_warnings.flush()
                 raise

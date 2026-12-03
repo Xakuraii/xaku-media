@@ -273,10 +273,10 @@ export function useScanJobs() {
     }
 
     const nextTarget = q.targets[nextIdx];
-    const isAuthSocial = /(?:facebook|fb|instagram|tiktok|x|twitter)\.(?:com|watch)/i.test(
+    const isAuthSocial = /(?:facebook|fb|instagram)\.(?:com|watch)/i.test(
       nextTarget?.url || ""
     );
-    const delayMs = isAuthSocial ? 2000 : 300;
+    const delayMs = isAuthSocial ? 2000 : 250;
     if (queueTimerRef.current !== null) {
       window.clearTimeout(queueTimerRef.current);
     }

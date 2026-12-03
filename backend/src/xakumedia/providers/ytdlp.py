@@ -75,7 +75,7 @@ VIDEO_HOSTS = {
     "www.bilibili.com",
 }
 SAFETY_MAX_POSTS = 10000
-HYDRATE_WORKERS = 6
+HYDRATE_WORKERS = 10
 
 _CHANNEL_ROOT_PATH = re.compile(
     r"^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)(?:/featured)?/?$",
@@ -514,11 +514,7 @@ class YtDlpProvider(BaseProvider):
         if not entries:
             return
 
-        workers = (
-            2
-            if (is_tiktok(source_url) and hydrate_opts.get("cookiefile"))
-            else min(HYDRATE_WORKERS, max(2, len(entries)))
-        )
+        workers = min(HYDRATE_WORKERS, max(2, len(entries)))
         hydrator = self._build_hydrator(hydrate_opts)
         hydrator._cancel_event = cancel_event
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="xaku-hydrate")
@@ -974,34 +970,24 @@ class YtDlpProvider(BaseProvider):
                 },
             )
 
+        if data:
+            return None
+
         return self._tiktok_gallery_image_post(
             page_url, source_url, info, video_id, warn
         )
 
-    def _resolve_tiktok_identity(
+    def _resolve_tiktok_profile_meta(
         self,
         ydl: yt_dlp.YoutubeDL,
         username: str,
-    ) -> tuple[str | None, str | None]:
-        """Resolve numeric author ID and ``secUid`` for TikTok story enumeration."""
+    ) -> tuple[str | None, str | None, int | None, bool]:
+        """Resolve ``(author_id, sec_uid, video_count, is_private)`` for a TikTok profile."""
         uid: str | None = None
         sec_uid: str | None = None
-        try:
-            res = ydl.urlopen(f"https://www.tiktok.com/embed/@{username}")
-            html = res.read().decode("utf-8", errors="replace")
-            m = re.search(
-                r'"uid":"(\d+)"|"userInfo":\{"user":\{"id":"(\d+)"|"authorId":"(\d+)"',
-                html,
-            )
-            if m:
-                uid = next((g for g in m.groups() if g), None)
-            m_sec = re.search(r'"secUid":"([^"]+)"', html)
-            if m_sec and m_sec.group(1):
-                sec_uid = m_sec.group(1)
-            if uid and sec_uid:
-                return uid, sec_uid
-        except Exception:
-            pass
+        video_count: int | None = None
+        is_private = False
+
         try:
             extractor = ydl.get_info_extractor("TikTokUser")
             if extractor:
@@ -1020,11 +1006,14 @@ class YtDlpProvider(BaseProvider):
                     )
                     or ""
                 )
-                universal = extractor._get_universal_data(webpage, username) if webpage else None
+                universal = (
+                    extractor._get_universal_data(webpage, username) if webpage else None
+                )
                 solve_waf = getattr(extractor, "_solve_challenge_and_set_cookies", None)
                 if not universal and webpage and callable(solve_waf):
+                    cookie_names: tuple[str | None, ...] = ()
                     try:
-                        solve_waf(webpage)
+                        cookie_names = solve_waf(webpage)
                         webpage = (
                             extractor._download_webpage(
                                 user_url,
@@ -1043,31 +1032,509 @@ class YtDlpProvider(BaseProvider):
                             else None
                         )
                     except ExtractorError as exc:
-                        logger.debug("TikTok story WAF solve failed for @%s: %s", username, exc)
-                user_obj = (
-                    ((universal or {}).get("webapp.user-detail") or {})
-                    .get("userInfo", {})
-                    .get("user", {})
+                        logger.debug("TikTok profile WAF solve skipped for @%s: %s", username, exc)
+                    finally:
+                        cookiejar = getattr(extractor, "cookiejar", None)
+                        if cookiejar is not None:
+                            for cn in filter(None, cookie_names):
+                                try:
+                                    cookiejar.clear(domain=".tiktok.com", path="/", name=cn)
+                                except Exception:
+                                    pass
+                detail = (
+                    universal.get("webapp.user-detail")
                     if isinstance(universal, dict)
-                    else {}
+                    else None
                 )
-                if isinstance(user_obj, dict):
-                    if user_obj.get("id"):
-                        uid = str(user_obj["id"])
-                    if user_obj.get("secUid"):
-                        sec_uid = str(user_obj["secUid"])
+                if isinstance(detail, dict):
+                    user_info = detail.get("userInfo")
+                    user_obj = (
+                        user_info.get("user")
+                        if isinstance(user_info, dict)
+                        else {}
+                    )
+                    if isinstance(user_obj, dict):
+                        if user_obj.get("id"):
+                            uid = str(user_obj["id"])
+                        if user_obj.get("secUid"):
+                            sec_uid = str(user_obj["secUid"])
+                    stats = (
+                        user_info.get("stats") or user_info.get("statsV2")
+                        if isinstance(user_info, dict)
+                        else None
+                    )
+                    if isinstance(stats, dict):
+                        raw_cnt = stats.get("videoCount")
+                        if isinstance(raw_cnt, int):
+                            video_count = raw_cnt
+                    if detail.get("statusCode") == 10222 and not video_count:
+                        is_private = True
+                    if sec_uid:
+                        return uid, sec_uid, video_count, is_private
         except Exception:
             pass
-        return uid, sec_uid
 
-    def _resolve_tiktok_author_id(
+        try:
+            res = ydl.urlopen(f"https://www.tiktok.com/embed/@{username}")
+            html = res.read().decode("utf-8", errors="replace")
+            m = re.search(
+                r'"uid":"(\d+)"|"userInfo":\{"user":\{"id":"(\d+)"|"authorId":"(\d+)"',
+                html,
+            )
+            if m:
+                uid = uid or next((g for g in m.groups() if g), None)
+            m_sec = re.search(r'"secUid":"([^"]+)"', html)
+            if m_sec and m_sec.group(1):
+                sec_uid = sec_uid or m_sec.group(1)
+        except Exception:
+            pass
+        return uid, sec_uid, video_count, is_private
+
+    def _resolve_tiktok_identity(
         self,
         ydl: yt_dlp.YoutubeDL,
         username: str,
-    ) -> str | None:
-        """Resolve a numeric TikTok user/author ID for story enumeration."""
-        uid, _sec_uid = self._resolve_tiktok_identity(ydl, username)
-        return uid
+    ) -> tuple[str | None, str | None]:
+        """Resolve numeric author ID and ``secUid`` for TikTok story enumeration."""
+        uid, sec_uid, _cnt, _priv = self._resolve_tiktok_profile_meta(ydl, username)
+        return uid, sec_uid
+
+    @staticmethod
+    def _tiktok_jar_cookie_header(ext: Any) -> str | None:
+        """Build a Cookie header for TikTok from the active YoutubeDL cookiejar."""
+        downloader = getattr(ext, "_downloader", None)
+        jar = getattr(downloader, "cookiejar", None)
+        if not jar:
+            return None
+        pairs: list[str] = []
+        try:
+            for cookie in jar:
+                domain = (getattr(cookie, "domain", "") or "").lower()
+                if "tiktok" in domain and cookie.name and cookie.value is not None:
+                    pairs.append(f"{cookie.name}={cookie.value}")
+        except Exception:
+            return None
+        return "; ".join(pairs) if pairs else None
+
+    @staticmethod
+    def _inject_tiktok_playable_formats(
+        parsed_info: dict[str, Any],
+        raw_item: dict[str, Any],
+        post_url: str,
+        *,
+        cookie_hdr: str | None = None,
+    ) -> None:
+        """Promote ``www.tiktok.com/aweme/v1/play/`` format URLs ahead of ``webapp-prime``.
+
+        Direct ``v16/v19-webapp-prime.tiktok.com`` URLs from ``item_list`` routinely
+        return HTTP 403 to Electron's remote preview proxy, whereas the companion
+        ``www.tiktok.com/aweme/v1/play/`` URLs in ``bitrateInfo.PlayAddr.UrlList``
+        redirect to valid MP4 streams (206 Partial Content). Keeping H.264 playable
+        URLs available alongside higher-bitrate streams makes previews work reliably.
+        """
+        headers: dict[str, str] = {"Referer": post_url}
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+
+        existing_hdrs = parsed_info.get("http_headers")
+        if isinstance(existing_hdrs, dict):
+            parsed_info["http_headers"] = {**existing_hdrs, **headers}
+        else:
+            parsed_info["http_headers"] = dict(headers)
+
+        video_obj = raw_item.get("video") if isinstance(raw_item.get("video"), dict) else {}
+        bitrate_info = video_obj.get("bitrateInfo")
+        if not isinstance(bitrate_info, list):
+            bitrate_info = []
+
+        www_formats: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for idx, entry in enumerate(bitrate_info):
+            if not isinstance(entry, dict):
+                continue
+            play_addr = entry.get("PlayAddr")
+            if not isinstance(play_addr, dict):
+                continue
+            url_list = play_addr.get("UrlList")
+            if not isinstance(url_list, list):
+                continue
+            www_urls = [
+                str(u)
+                for u in url_list
+                if isinstance(u, str) and "www.tiktok.com" in u and u not in seen_urls
+            ]
+            if not www_urls:
+                continue
+
+            raw_codec = str(entry.get("CodecType") or entry.get("GearName") or "").lower()
+            is_h264 = "h264" in raw_codec or "avc" in raw_codec
+            if is_h264:
+                vcodec = "h264"
+            elif "265" in raw_codec or "hvc" in raw_codec:
+                vcodec = "hevc"
+            else:
+                vcodec = raw_codec or "h264"
+            width = play_addr.get("Width") or video_obj.get("width")
+            height = play_addr.get("Height") or video_obj.get("height")
+            raw_bitrate = entry.get("Bitrate")
+            tbr = (
+                round(float(raw_bitrate) / 1000.0, 2)
+                if isinstance(raw_bitrate, (int, float)) and raw_bitrate > 0
+                else None
+            )
+            filesize = play_addr.get("DataSize")
+            codec_tag = "h264" if is_h264 else "hevc"
+
+            for u_idx, www_url in enumerate(www_urls):
+                seen_urls.add(www_url)
+                www_formats.append(
+                    {
+                        "format_id": f"tt_play_{codec_tag}_{height or 0}p_{idx}_{u_idx}",
+                        "url": www_url,
+                        "ext": "mp4",
+                        "vcodec": vcodec,
+                        "acodec": "aac",
+                        "width": width if isinstance(width, int) else None,
+                        "height": height if isinstance(height, int) else None,
+                        "tbr": tbr,
+                        "filesize": filesize if isinstance(filesize, int) else None,
+                        "preference": 50,
+                        "source_preference": 50,
+                        "http_headers": dict(headers),
+                    }
+                )
+
+        existing_formats = [
+            f for f in (parsed_info.get("formats") or []) if isinstance(f, dict)
+        ]
+        for fmt in existing_formats:
+            fmt_hdrs = fmt.get("http_headers")
+            fmt["http_headers"] = (
+                {**fmt_hdrs, **headers} if isinstance(fmt_hdrs, dict) else dict(headers)
+            )
+            url_str = str(fmt.get("url") or "")
+            if www_formats and "webapp-prime.tiktok.com" in url_str:
+                fmt["preference"] = -50
+                fmt["source_preference"] = -50
+
+        if www_formats:
+            # Prefer highest-resolution H.264/HEVC www.tiktok.com URLs first so
+            # both Chromium preview (H.264) and quality selection get non-403 streams.
+            parsed_info["formats"] = www_formats + existing_formats
+            h264_www = [f for f in www_formats if f.get("vcodec") == "h264"]
+            best_preview = max(
+                h264_www or www_formats,
+                key=lambda f: (int(f.get("height") or 0), float(f.get("tbr") or 0.0)),
+            )
+            parsed_info["url"] = best_preview["url"]
+
+    def _tiktok_direct_post_from_item(
+        self,
+        ext: Any,
+        raw_item: dict[str, Any],
+        *,
+        username: str,
+        source_url: str,
+        options: ScanOptions,
+        hydrate_opts: dict[str, Any],
+        warn: Callable[[str], None],
+    ) -> Post | None:
+        """Build a full video or slideshow Post directly from TikTok ``item_list`` JSON."""
+        item_id = str(raw_item.get("id") or "")
+        if not item_id:
+            return None
+        author_obj = raw_item.get("author") if isinstance(raw_item.get("author"), dict) else {}
+        item_author = str(author_obj.get("uniqueId") or username)
+        avatar = (
+            author_obj.get("avatarLarger")
+            or author_obj.get("avatarMedium")
+            or author_obj.get("avatarThumb")
+        )
+        is_slideshow = bool(raw_item.get("imagePost"))
+
+        if is_slideshow:
+            if not options.include_images:
+                return None
+            post_url = f"https://www.tiktok.com/@{item_author}/photo/{item_id}"
+            published_ts = extract_published_timestamp(raw_item)
+            title = raw_item.get("desc")
+            items = self._tiktok_slideshow_items(
+                raw_item,
+                item_author,
+                title,
+                item_id,
+                post_url,
+                published_ts=published_ts,
+            )
+            if items:
+                if isinstance(avatar, str) and avatar.strip():
+                    items[0].metadata_extra["author_avatar"] = avatar.strip()
+                created_at = (
+                    datetime.fromtimestamp(published_ts, tz=UTC)
+                    if published_ts is not None
+                    else None
+                )
+                return make_post(
+                    provider=self.name,
+                    source_url=source_url,
+                    post_key=f"tiktok:{item_id}",
+                    provider_post_id=item_id,
+                    author=item_author,
+                    title=title,
+                    media_items=items,
+                    post_url=post_url,
+                    created_at=created_at,
+                    metadata_extra={
+                        "extractor": "TikTok",
+                        "slideshow": True,
+                        "media_provider": self.name,
+                    },
+                )
+            return self._tiktok_image_post(post_url, source_url, {"uploader": item_author}, warn)
+
+        if not options.include_videos:
+            return None
+
+        post_url = f"https://www.tiktok.com/@{item_author}/video/{item_id}"
+        parsed_info = ext._parse_aweme_video_web(raw_item, post_url, item_id, extract_flat=False)
+        parsed_info["webpage_url"] = post_url
+        if isinstance(avatar, str) and avatar.strip():
+            parsed_info["uploader_avatar"] = avatar.strip()
+        video_obj = raw_item.get("video") if isinstance(raw_item.get("video"), dict) else {}
+        if not parsed_info.get("thumbnail"):
+            thumb = (
+                video_obj.get("originCover")
+                or video_obj.get("cover")
+                or video_obj.get("dynamicCover")
+            )
+            if isinstance(thumb, str) and thumb.startswith("http"):
+                parsed_info["thumbnail"] = thumb
+        video_fmts = [
+            f
+            for f in (parsed_info.get("formats") or [])
+            if isinstance(f, dict) and f.get("vcodec") and f.get("vcodec") != "none"
+        ]
+        if not video_fmts:
+            # TikTok item_list sometimes returns removed/restricted videos with
+            # duration > 0 and empty playAddr/downloadAddr/bitrateInfo. Skipping
+            # them immediately avoids a 20s single-page + gallery-dl stall.
+            if (video_obj.get("duration") or 0) > 0 and not (
+                video_obj.get("playAddr")
+                or video_obj.get("downloadAddr")
+                or video_obj.get("bitrateInfo")
+            ):
+                return None
+            hydrated = self._extract_single_info(hydrate_opts, post_url)
+            if isinstance(hydrated, dict):
+                parsed_info = hydrated
+        cookie_hdr = self._tiktok_jar_cookie_header(ext)
+        self._inject_tiktok_playable_formats(
+            parsed_info, raw_item, post_url, cookie_hdr=cookie_hdr
+        )
+        return self._post_from_info(parsed_info, source_url, warn)
+
+    def _iter_tiktok_profile_direct(
+        self,
+        safe_url: str,
+        options: ScanOptions,
+        cancel_event: threading.Event,
+        on_page: PageCallback | None,
+        warn: Callable[[str], None],
+        on_total: TotalCallback | None,
+        *,
+        cookie_file_override: str | None = None,
+    ) -> tuple[bool, Iterator[Post]]:
+        """Stream a TikTok ``/@user`` profile directly from ``/api/post/item_list/``.
+
+        Returns ``(handled, iterator)``: if profile identity resolves cleanly, pages
+        stream live with full video formats & slideshow images (avoiding synchronous
+        500-item ``yt-dlp`` blocking, per-video HTTP fetches, and slow empty-week loops).
+        """
+        path_match = re.match(r"^/@([^/?#]+)(?:/videos)?/?$", urlsplit(safe_url).path)
+        if not path_match:
+            return False, iter(())
+        username = path_match.group(1)
+
+        limit = options.max_posts or SAFETY_MAX_POSTS
+        fav_ctx = getattr(options, "_favorite_cache_ctx", None)
+        warm_cache = bool(fav_ctx is not None and getattr(fav_ctx, "has_warm_cache", False))
+        opts = self._base_opts() | {"noplaylist": True, "extract_flat": False}
+        self._apply_auth(safe_url, opts, cookie_file_override=cookie_file_override)
+
+        ydl = yt_dlp.YoutubeDL(opts)
+
+        def _close_ydl() -> None:
+            close_fn = getattr(ydl, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        try:
+            strip_stale_waf_cookies(ydl, safe_url)
+            uid, sec_uid, video_count, is_private = self._resolve_tiktok_profile_meta(
+                ydl, username
+            )
+        except Exception:
+            _close_ydl()
+            return False, iter(())
+
+        if is_private:
+            _close_ydl()
+            raise PrivateMediaError(
+                f"TikTok profile '@{username}' is private. Log into a following account.",
+                details={"url": safe_url, "site": "tiktok"},
+            )
+        if video_count == 0 and not sec_uid:
+            _close_ydl()
+            raise MediaUnavailableError(
+                f"TikTok user '@{username}' has no public videos posted.",
+                details={"url": safe_url, "site": "tiktok"},
+            )
+        if not sec_uid:
+            _close_ydl()
+            return False, iter(())
+
+        def _stream() -> Iterator[Post]:
+            emitted = 0
+            seen_entries: set[str] = set()
+            try:
+                ext = ydl.get_info_extractor("TikTokUser")
+                if on_total and video_count and video_count > 0:
+                    on_total(min(limit, video_count), None)
+
+                cursor = int(time.time() * 1000)
+                seen_cursors: set[int] = set()
+                consecutive_empty = 0
+                failed_pages = 0
+                early_stopped = False
+
+                for page in range(1, 200):
+                    if cancel_event.is_set() or emitted >= limit or early_stopped:
+                        break
+                    if cursor in seen_cursors or cursor < 1472706000000:
+                        break
+                    seen_cursors.add(cursor)
+
+                    resp = ext._download_json(
+                        ext._API_BASE_URL,
+                        username,
+                        note=False,
+                        errnote=False,
+                        fatal=False,
+                        query=ext._build_web_query(sec_uid, cursor),
+                    )
+                    if cancel_event.is_set():
+                        break
+                    if not isinstance(resp, dict):
+                        failed_pages += 1
+                        if failed_pages >= 2:
+                            break
+                        cursor -= 7 * 86_400_000
+                        continue
+                    failed_pages = 0
+
+                    raw_items = resp.get("itemList") or []
+                    if not isinstance(raw_items, list):
+                        raw_items = []
+                    new_items = [
+                        it
+                        for it in raw_items
+                        if isinstance(it, dict)
+                        and it.get("id")
+                        and str(it["id"]) not in seen_entries
+                    ]
+
+                    if not new_items:
+                        consecutive_empty += 1
+                        if consecutive_empty >= 4 or not resp.get("hasMorePrevious"):
+                            break
+                        cursor -= 7 * 86_400_000
+                        continue
+
+                    consecutive_empty = 0
+                    if on_page:
+                        on_page(page)
+
+                    for raw_item in new_items:
+                        if cancel_event.is_set() or emitted >= limit:
+                            break
+                        item_id = str(raw_item["id"])
+                        seen_entries.add(item_id)
+                        author_obj = (
+                            raw_item.get("author")
+                            if isinstance(raw_item.get("author"), dict)
+                            else {}
+                        )
+                        item_author = str(author_obj.get("uniqueId") or username)
+                        post_url = f"https://www.tiktok.com/@{item_author}/video/{item_id}"
+
+                        if warm_cache:
+                            setattr(fav_ctx, "_enumerated_with_cache", True)
+                            entry_settled = fav_ctx.is_settled(item_id, post_url)
+                            tripped = fav_ctx.record_section_keys(
+                                f"ytdlp:{safe_url}", (item_id, post_url)
+                            )
+                            if entry_settled:
+                                if tripped:
+                                    early_stopped = True
+                                    break
+                                continue
+
+                        try:
+                            post = self._tiktok_direct_post_from_item(
+                                ext,
+                                raw_item,
+                                username=username,
+                                source_url=safe_url,
+                                options=options,
+                                hydrate_opts=opts,
+                                warn=warn,
+                            )
+                        except Exception as exc:
+                            warn(f"Skipped TikTok item {item_id}: {exc}")
+                            continue
+                        if post is None or not post.media_items:
+                            continue
+
+                        emitted += 1
+                        if on_total and (not video_count or video_count <= 0):
+                            on_total(emitted, None)
+                        yield post
+
+                    if early_stopped or emitted >= limit or not resp.get("hasMorePrevious"):
+                        break
+
+                    last_ts = raw_items[-1].get("createTime") if raw_items else None
+                    try:
+                        next_cursor = int(float(last_ts) * 1000) if last_ts else 0
+                    except (TypeError, ValueError):
+                        next_cursor = 0
+                    if not next_cursor or next_cursor >= cursor:
+                        next_cursor = cursor - 7 * 86_400_000
+                    cursor = next_cursor
+
+                if not cancel_event.is_set() and emitted < limit:
+                    for story_post in self._iter_tiktok_stories(
+                        username,
+                        source_url=safe_url,
+                        ydl_opts=opts,
+                        options=options,
+                        cancel_event=cancel_event,
+                        warn=warn,
+                        seen_ids=seen_entries,
+                        known_author_id=uid,
+                        known_sec_uid=sec_uid,
+                        best_effort=True,
+                    ):
+                        if warm_cache:
+                            setattr(fav_ctx, "_enumerated_with_cache", True)
+                        yield story_post
+                        emitted += 1
+                        if emitted >= limit:
+                            break
+            finally:
+                _close_ydl()
+
+        return True, _stream()
 
     def _tiktok_story_post(
         self,
@@ -1645,6 +2112,22 @@ class YtDlpProvider(BaseProvider):
                 )
             yield post
             return
+
+        if is_tiktok(safe_url):
+            with self._using_cookie_override(cookie_file_override):
+                handled, direct_stream = self._iter_tiktok_profile_direct(
+                    safe_url,
+                    options,
+                    cancel_event,
+                    on_page,
+                    warn,
+                    on_total,
+                    cookie_file_override=cookie_file_override,
+                )
+            if handled:
+                with self._using_cookie_override(cookie_file_override):
+                    yield from direct_stream
+                return
 
         limit = options.max_posts or SAFETY_MAX_POSTS
         fav_ctx = getattr(options, "_favorite_cache_ctx", None)

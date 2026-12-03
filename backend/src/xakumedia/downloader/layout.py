@@ -95,7 +95,7 @@ def _host_platform(url: str | None) -> str | None:
         host = (urlsplit(url).hostname or "").lower()
     except ValueError:
         return None
-    if host.startswith("www.") or host.startswith("m."):
+    if host.startswith(("www.", "m.")):
         host = host.split(".", 1)[1]
     for domain, platform in _HOST_ALIASES.items():
         if host == domain or host.endswith(f".{domain}"):

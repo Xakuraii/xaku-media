@@ -1492,22 +1492,24 @@ export const App: React.FC = () => {
           }}
           className="flex-1 overflow-y-auto px-8 py-7"
         >
-          {activeTab === "scan" && (window.api?.startScan ? (
-            <BulkScanView
-              scanJobs={scanJobs}
-              prefillUrl={scanPrefillUrl}
-              onPrefillConsumed={() => setScanPrefillUrl("")}
-              onDownloadStarted={() => setActiveTab("downloads")}
-              onOpenSettings={(section) => {
-                setSettingsSection(section ?? "cookies");
-                setActiveTab("settings");
-              }}
-              onOpenExternal={openExternal}
-              workspaceState={scanWorkspaceState}
-              onWorkspaceStateChange={setScanWorkspaceState}
-              onPreviewItem={(item, opts) => void handleOpenPreview(item, null, opts)}
-            />
-          ) : (
+          {window.api?.startScan ? (
+            <div className={activeTab === "scan" ? "" : "hidden"}>
+              <BulkScanView
+                scanJobs={scanJobs}
+                prefillUrl={scanPrefillUrl}
+                onPrefillConsumed={() => setScanPrefillUrl("")}
+                onDownloadStarted={() => setActiveTab("downloads")}
+                onOpenSettings={(section) => {
+                  setSettingsSection(section ?? "cookies");
+                  setActiveTab("settings");
+                }}
+                onOpenExternal={openExternal}
+                workspaceState={scanWorkspaceState}
+                onWorkspaceStateChange={setScanWorkspaceState}
+                onPreviewItem={(item, opts) => void handleOpenPreview(item, null, opts)}
+              />
+            </div>
+          ) : activeTab === "scan" ? (
             <div className="max-w-4xl mx-auto space-y-6">
               <div>
                 <h1 className="text-2xl font-bold tracking-tight text-ink">
@@ -2150,7 +2152,7 @@ export const App: React.FC = () => {
                 )}
               </div>
             </div>
-          ))}
+          ) : null}
 
           {/* Scan History View */}
           {activeTab === "history" && (

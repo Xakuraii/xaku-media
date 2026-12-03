@@ -102,7 +102,7 @@ def _detect_image_extension(content_type: str, image_url: str, body: bytes) -> s
         return ".jpg"
     if body.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
-    if body.startswith(b"GIF87a") or body.startswith(b"GIF89a"):
+    if body.startswith((b"GIF87a", b"GIF89a")):
         return ".gif"
     if len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] == b"WEBP":
         return ".webp"
