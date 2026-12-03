@@ -4,4 +4,4 @@ import xakumedia
 
 
 def test_package_version() -> None:
-    assert xakumedia.__version__ == "2.0.1"
+    assert xakumedia.__version__ == "2.1.0"

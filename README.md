@@ -8,8 +8,8 @@
 *Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
 
 <p>
-  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.1">
-    <img src="https://img.shields.io/badge/release-v2.0.1-e11d48?style=flat-square" alt="Release v2.0.1" />
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.1.0">
+    <img src="https://img.shields.io/badge/release-v2.1.0-e11d48?style=flat-square" alt="Release v2.1.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
 <p>
   <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
-  <a href="#whats-new-in-v201">What&apos;s New in v2.0.1</a> •
+  <a href="#whats-new-in-v210">What&apos;s New in v2.1.0</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#development--build-from-source">Build from Source</a> •
@@ -48,10 +48,13 @@ Downloading videos or photos from a specific creator or channel **one by one** w
 
 ---
 
-## What's New in v2.0.1
+## What's New in v2.1.0
 
-Patch **2.0.1** hardens session safety across all 5 platforms, upgrades video preview compatibility, restores TikTok creator avatars, unifies Facebook creator folders, and groups standalone photos into one compact grid on top of the **v2.0.0** Rust + Python foundation:
+Version **2.1.0** introduces **Favorites & Auto Rescan** with a dedicated **SQLite incremental cache**, **Only New** scan filtering, **1-click Delete All** cleanup, and Facebook `profile.php?id=` / 24h Stories improvements on top of the **v2.0.x** Rust + Python session-safe foundation:
 
+- **❤️ Favorites Tab, Platform Categories & Sequential Auto Rescan:** Star bookmarked creators into **Favorites**, filter both Saved Sources & Favorites by platform (`Facebook`, `TikTok`, `Instagram`, `X`, `YouTube`, `Others`), pick users or click **Select All**, and run sequential **Auto Rescan** with 1-click **Delete all scans** cleanup when finished.
+- **⚡ Favorites-Only SQLite Cache (`Migration V8`) & `Only New` Scan Option:** First Favorite scan builds a full baseline; follow-up Favorite rescans cache `downloaded`/`skipped` posts for fast chronological early-stop (and skip redundant `yt-dlp` hydration) while keeping ignored/unhandled items visible until downloaded or skipped—leaving default **Scan Media** untouched.
+- **🏷️ Smarter Identity & Resilient UI State:** Active scans and Auto Rescan queues survive tab switching, scan cards display creator names/IDs instead of bare platform domains, and numeric Facebook IDs (`profile.php?id=...`) resolve accurately alongside live 24h Facebook Stories.
 - **🛡️ Chrome TLS & Session Protection (`curl_cffi` `chrome136`):** Replaces HTTP/1.1 non-browser extractors with BoringSSL Chrome HTTP/2 TLS + Windows headers, adds Facebook GraphQL `jazoest`/CORS headers, enforces human-paced delays, removes background/CDN cookie leaks, and triggers an instant circuit-breaker halt on checkpoints or HTTP `429`.
 - **🖼️ Standalone Photos Grid & Smart Failover:** Groups single-photo posts across all platforms into one paginated `Photos` grid while preserving multi-image albums, plus friend/private early-failover across Facebook, Instagram, X, and cookieless TikTok SlardarWAF fallback.
 - **🎬 Playback & Library Fixes:** Prefers H.264/MP4 over incompatible codecs, adds HTTP `Range` (`206`) local streaming + H.264/AAC preview fallback, restores TikTok `avatarLarger` thumbnails, and unifies Facebook creator folders.
@@ -90,10 +93,10 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.0.1.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.0.1.exe` | ~155 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.1.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.1.0.exe` | ~155 MB | Single-file zero-install binary |
 
-Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.0.1)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.1.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 
 ### Windows SmartScreen Notice
 Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
@@ -213,8 +216,8 @@ npm run package:win
 ```
 
 Output installers are written to `dist-package/`:
-- `XakuMedia-Setup-2.0.1.exe` (NSIS Installer)
-- `XakuMedia-Portable-2.0.1.exe` (Portable Executable)
+- `XakuMedia-Setup-2.1.0.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.1.0.exe` (Portable Executable)
 - `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
@@ -224,11 +227,11 @@ Output installers are written to `dist-package/`:
 | Document | Description |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.0.1 changes, and verified test benchmarks |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.1.0 changes, and verified test benchmarks |
 | **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, covering indexes, and maintenance CLI |
 | **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.0.1 changelog, architecture highlights, and installer artifacts |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.1.0 changelog, architecture highlights, and installer artifacts |
 | **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
 | **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 

@@ -63,28 +63,28 @@ This creates verified distribution assets in `dist-package/`:
 
 | Asset File | Distribution Format | Verified Size | Description |
 | :--- | :--- | :--- | :--- |
-| `XakuMedia-Setup-2.0.1.exe` | NSIS Windows Setup Wizard | ~176 MB | Desktop shortcuts, Start menu icon, auto-uninstaller |
-| `XakuMedia-Portable-2.0.1.exe` | Single Standalone Binary | ~155 MB | Zero installation, registry-free portable executable |
+| `XakuMedia-Setup-2.1.0.exe` | NSIS Windows Setup Wizard | ~176 MB | Desktop shortcuts, Start menu icon, auto-uninstaller |
+| `XakuMedia-Portable-2.1.0.exe` | Single Standalone Binary | ~155 MB | Zero installation, registry-free portable executable |
 
 ### Publishing via GitHub CLI (`gh`)
 
 ```powershell
-gh release create v2.0.1 `
-  dist-package/XakuMedia-Setup-2.0.1.exe `
-  dist-package/XakuMedia-Portable-2.0.1.exe `
-  --title "XakuMedia v2.0.1 Patch Release" `
+gh release create v2.1.0 `
+  dist-package/XakuMedia-Setup-2.1.0.exe `
+  dist-package/XakuMedia-Portable-2.1.0.exe `
+  --title "XakuMedia v2.1.0 — Favorites, Auto Rescan & Incremental Cache" `
   --notes-file docs/RELEASE_NOTES.md
 ```
 
 ### Publishing via GitHub Web Interface
 
 1. Navigate to: `https://github.com/Xakuraii/xaku-media/releases/new`
-2. Set **Tag version:** `v2.0.1` (create tag on publish).
-3. Set **Release title:** `XakuMedia v2.0.1 — Session Safety & Patch Release`.
+2. Set **Tag version:** `v2.1.0` (create tag on publish).
+3. Set **Release title:** `XakuMedia v2.1.0 — Favorites, Auto Rescan & Incremental Cache`.
 4. Copy the contents of `docs/RELEASE_NOTES.md` into the release description.
 5. Drag and drop both executables from `dist-package/`:
-   - `XakuMedia-Setup-2.0.1.exe`
-   - `XakuMedia-Portable-2.0.1.exe`
+   - `XakuMedia-Setup-2.1.0.exe`
+   - `XakuMedia-Portable-2.1.0.exe`
 6. Click **Publish release**.
 
 ---
@@ -94,6 +94,6 @@ gh release create v2.0.1 `
 - [x] Landing page builds statically without Python dependencies (`npm run build:frontend`).
 - [x] TypeScript compiler passes without errors (`npm run typecheck`).
 - [x] Desktop smoke test verifies unchanged Electron application behavior (`npm run test:desktop`).
-- [x] Landing page provides verified download links pointing directly to `v2.0.1` release assets.
+- [x] Landing page provides verified download links pointing directly to `v2.1.0` release assets.
 - [x] Unused placeholder directories in `frontend/src` removed.
 - [x] `vercel.json` files removed for clean manual deployments.
