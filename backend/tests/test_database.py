@@ -32,7 +32,7 @@ def test_schema_initialization(temp_db: Path) -> None:
     conn = get_db_connection(temp_db)
     try:
         init_schema(conn)
-        assert get_current_version(conn) == 6
+        assert get_current_version(conn) == 8
 
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -50,6 +50,7 @@ def test_schema_initialization(temp_db: Path) -> None:
             "saved_sources",
             "posts",
             "scan_history_posts",
+            "favorite_scan_cache",
         }
         assert expected_tables.issubset(tables)
 
@@ -60,6 +61,8 @@ def test_schema_initialization(temp_db: Path) -> None:
             "idx_download_tasks_media_id",
             "idx_media_items_author",
             "idx_download_tasks_updated_at",
+            "idx_saved_sources_favorite",
+            "idx_fav_cache_source_state",
         }
         assert expected_indexes.issubset(indexes)
     finally:

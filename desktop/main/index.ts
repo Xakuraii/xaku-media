@@ -1365,6 +1365,20 @@ function safeHttpsUrl(raw: unknown): string | null {
     return pythonBridge.sendRequest("delete_saved_source", { source_id: sourceId });
   });
 
+  ipcMain.handle(
+    "python:setSourceFavorite",
+    async (_event, sourceId: string, isFavorite: boolean) => {
+      return pythonBridge.sendRequest("set_source_favorite", {
+        source_id: sourceId,
+        is_favorite: Boolean(isFavorite),
+      });
+    }
+  );
+
+  ipcMain.handle("python:clearFavoriteCache", async (_event, url: string) => {
+    return pythonBridge.sendRequest("clear_favorite_cache", { url });
+  });
+
   ipcMain.handle("python:rescanSource", async (_event, sourceId: string) => {
     return pythonBridge.sendRequest("rescan_source", { source_id: sourceId }, 300000);
   });

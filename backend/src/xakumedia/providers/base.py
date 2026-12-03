@@ -96,9 +96,21 @@ class StageProgressTracker:
     def track(self, stage: str, items: Iterable[Any], state: Any) -> Iterator[Any]:
         """Yield ``items`` for ``stage`` while updating monotonic stage progress."""
         self.enter(stage)
+        fav_ctx = (
+            getattr(self._options, "_favorite_cache_ctx", None)
+            if self._options is not None
+            else None
+        )
+        allow_early_stop = (
+            fav_ctx is not None
+            and getattr(fav_ctx, "has_warm_cache", False)
+            and stage not in ("stories", "highlights")
+        )
         for item in items:
             self.note_emitted(state.posts_emitted, state.media_count)
             yield item
+            if allow_early_stop and fav_ctx.record_section_post(stage, item):
+                break
         self.complete(stage)
 
 

@@ -929,6 +929,13 @@ class GalleryDlProvider(BaseProvider):
                     post = flush()
                     if post is not None:
                         yield post
+                        fav_ctx = getattr(state.options, "_favorite_cache_ctx", None)
+                        if (
+                            fav_ctx is not None
+                            and getattr(fav_ctx, "has_warm_cache", False)
+                            and fav_ctx.record_section_post(f"gdl:{safe_url}", post)
+                        ):
+                            return
                 if group_key != key:
                     group_key = key
 

@@ -5,6 +5,7 @@ import type {
   ScanPost,
 } from "../../../../desktop/shared/types";
 import type { PersistentScanWorkspaceState } from "./selectionUtils";
+import type { useScanJobs } from "./useScanJobs";
 
 export type MediaFilter = "all" | "image" | "video" | "album";
 
@@ -31,7 +32,33 @@ export interface ScanErrorInfo {
   code?: string | null;
 }
 
+export interface AutoRescanTarget {
+  id?: string;
+  url: string;
+  title?: string;
+  platform?: string | null;
+}
+
+export interface AutoRescanBatch {
+  batchId: string;
+  sources: AutoRescanTarget[];
+}
+
+export interface AutoRescanQueueStatus {
+  active: boolean;
+  total: number;
+  completedCount: number;
+  currentIndex: number;
+  currentTarget: AutoRescanTarget | null;
+  currentJobId: string | null;
+  failures: Array<{ title: string; url: string; reason: string }>;
+  stoppedReason?: string | null;
+}
+
+export type ScanJobsController = ReturnType<typeof useScanJobs>;
+
 export interface BulkScanViewProps {
+  scanJobs: ScanJobsController;
   prefillUrl?: string;
   onPrefillConsumed?: () => void;
   onDownloadStarted?: () => void;

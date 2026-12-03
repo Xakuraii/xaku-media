@@ -1,4 +1,5 @@
 import type {
+  ClassifiedUrlInfo,
   DiscoveredMediaItem,
   MediaFormatInfoPayload,
   ScanJobSnapshot,
@@ -29,6 +30,109 @@ export function hostOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+const GENERIC_SCAN_NAMES = new Set([
+  "media",
+  "gallery",
+  "unknown",
+  "none",
+  "user",
+  "facebook",
+  "tiktok",
+  "instagram",
+  "youtube",
+  "x",
+  "twitter",
+  "watch",
+  "playlist",
+  "shorts",
+  "reel",
+  "reels",
+  "p",
+  "explore",
+  "share",
+  "photo",
+  "video",
+  "stories",
+  "story.php",
+  "profile.php",
+]);
+
+function cleanCandidateName(raw?: string | null): string | null {
+  if (!raw) return null;
+  let cleaned = raw.trim().replace(/\s*\(profile\)$/i, "").trim();
+  if (!cleaned) return null;
+  if (/^https?:\/\//i.test(cleaned)) return null;
+  const bare = cleaned.replace(/^@/, "").toLowerCase();
+  if (!bare || GENERIC_SCAN_NAMES.has(bare)) return null;
+  if (/^\d+$/.test(cleaned)) return `ID: ${cleaned}`;
+  return cleaned;
+}
+
+export function formatScanSourceLabel(
+  url: string,
+  options?: {
+    savedTitle?: string | null;
+    classified?: ClassifiedUrlInfo | null;
+    posts?: PostWithScan[];
+  }
+): string {
+  const saved = cleanCandidateName(options?.savedTitle);
+  if (saved) return saved;
+
+  for (const post of options?.posts || []) {
+    const postAuthor = cleanCandidateName(post.author);
+    if (postAuthor) {
+      return postAuthor.startsWith("@") || postAuthor.startsWith("ID: ") || /\s/.test(postAuthor)
+        ? postAuthor
+        : `@${postAuthor}`;
+    }
+    for (const item of post.media_items || []) {
+      const itemAuthor = cleanCandidateName(item.author);
+      if (itemAuthor) {
+        return itemAuthor.startsWith("@") || itemAuthor.startsWith("ID: ") || /\s/.test(itemAuthor)
+          ? itemAuthor
+          : `@${itemAuthor}`;
+      }
+    }
+  }
+
+  const authorHint = cleanCandidateName(options?.classified?.author_hint);
+  if (authorHint) {
+    return authorHint.startsWith("@") || authorHint.startsWith("ID: ")
+      ? authorHint
+      : `@${authorHint}`;
+  }
+  const titleHint = cleanCandidateName(options?.classified?.title_hint);
+  if (titleHint) return titleHint;
+
+  try {
+    const parsed = new URL(url);
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    if (segs.length > 0) {
+      const first = segs[0];
+      if (first.toLowerCase() === "profile.php") {
+        const pid = parsed.searchParams.get("id")?.trim();
+        if (pid) return `ID: ${pid}`;
+      } else if (
+        (first.toLowerCase() === "channel" || first.toLowerCase() === "c" || first.toLowerCase() === "user") &&
+        segs.length > 1
+      ) {
+        const sub = cleanCandidateName(segs[1]);
+        if (sub) return sub.startsWith("@") ? sub : `@${sub}`;
+      } else {
+        const segName = cleanCandidateName(first);
+        if (segName) {
+          return segName.startsWith("@") || segName.startsWith("ID: ") ? segName : `@${segName}`;
+        }
+      }
+    }
+  } catch {
+    // fallback to hostOf below
+  }
+
+  return hostOf(url);
 }
 
 export function formatBytes(value?: number | null): string {

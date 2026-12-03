@@ -184,3 +184,118 @@ def test_rescan_all_sources_parallel_cross_host_and_serialized_same_host(tmp_pat
     assert summary.total_new_items == 2
     assert alpha_peak == 1
     assert global_peak >= 2
+
+
+def test_scan_manager_only_new_filters_downloaded_and_skipped(tmp_path: Path) -> None:
+    """ScanOptions(only_new=True) drops already downloaded/skipped items during discovery."""
+    from xakumedia.models.media import MediaItem, MediaType
+    from xakumedia.models.post import Post, ProviderCapabilities, ScanOptions
+    from xakumedia.models.url import ClassifiedUrl, UrlCategory
+    from xakumedia.providers.base import BaseProvider
+    from xakumedia.scanning.manager import ScanManager
+
+    repo = MediaRepository(tmp_path / "only_new.db")
+
+    posts_fixture = [
+        Post(
+            id="p-old-dl",
+            provider="mock",
+            source_url="https://example.com/u",
+            author="u",
+            media_items=[
+                MediaItem(
+                    id="m-dl",
+                    original_url="https://cdn.example.com/dl.jpg",
+                    media_type=MediaType.IMAGE,
+                    source_url="https://example.com/u",
+                    provider="mock",
+                    provider_media_id="dl1",
+                    post_id="p-old-dl",
+                )
+            ],
+        ),
+        Post(
+            id="p-old-skip",
+            provider="mock",
+            source_url="https://example.com/u",
+            author="u",
+            media_items=[
+                MediaItem(
+                    id="m-skip",
+                    original_url="https://cdn.example.com/skip.jpg",
+                    media_type=MediaType.IMAGE,
+                    source_url="https://example.com/u",
+                    provider="mock",
+                    provider_media_id="skip1",
+                    post_id="p-old-skip",
+                )
+            ],
+        ),
+        Post(
+            id="p-new",
+            provider="mock",
+            source_url="https://example.com/u",
+            author="u",
+            media_items=[
+                MediaItem(
+                    id="m-new",
+                    original_url="https://cdn.example.com/new.mp4",
+                    media_type=MediaType.VIDEO,
+                    source_url="https://example.com/u",
+                    provider="mock",
+                    provider_media_id="new1",
+                    post_id="p-new",
+                )
+            ],
+        ),
+    ]
+
+    class _MockProvider(BaseProvider):
+        name = "mock"
+        capabilities = ProviderCapabilities(provider="mock", label="Mock")
+
+        @classmethod
+        def match(cls, url: str) -> bool:
+            return "example.com" in url
+
+        def classify(self, url: str) -> ClassifiedUrl:
+            return ClassifiedUrl(raw_url=url, normalized_url=url, category=UrlCategory.CHANNEL)
+
+        def iter_posts(self, url, options, cancel_event, **kwargs):
+            yield from posts_fixture
+
+    def fake_annotate(items, context=None):
+        del context
+        for item in items:
+            if item.id == "m-dl":
+                item.library_status = "downloaded"
+            elif item.id == "m-skip":
+                item.library_status = "skipped"
+            else:
+                item.library_status = None
+
+    mgr = ScanManager(repository=repo, max_workers=1)
+    try:
+        with (
+            patch("xakumedia.scanning.manager.resolve_provider", return_value=_MockProvider()),
+            patch(
+                "xakumedia.scanning.manager.provider_capabilities",
+                return_value=ProviderCapabilities(provider="mock", label="Mock"),
+            ),
+            patch("xakumedia.downloader.library.annotate_items", side_effect=fake_annotate),
+        ):
+            started = mgr.start("https://example.com/u", ScanOptions(only_new=True))
+            job_id = started["job_id"]
+            deadline = time.monotonic() + 5.0
+            snap = mgr.get(job_id)
+            while snap["status"] in ("queued", "running") and time.monotonic() < deadline:
+                time.sleep(0.05)
+                snap = mgr.get(job_id)
+
+        assert snap["status"] == "completed"
+        assert [p["id"] for p in snap["posts"]] == ["p-new"]
+        assert snap["progress"]["posts_discovered"] == 1
+        assert snap["progress"]["media_discovered"] == 1
+        assert snap["progress"]["duplicates_skipped"] == 2
+    finally:
+        mgr.shutdown(wait=True)

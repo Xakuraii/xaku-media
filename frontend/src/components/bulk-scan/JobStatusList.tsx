@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Bookmark, Check, Eye, Loader2, Trash2, X } from "lucide-react";
 import { explainScanFailure } from "./errors";
 import type { JobEntry } from "./types";
-import { computeScanProgress, hostOf, statusTone } from "./utils";
+import { computeScanProgress, formatScanSourceLabel, hostOf, statusTone } from "./utils";
 
 function formatElapsed(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
@@ -23,11 +23,14 @@ interface JobStatusListProps {
   jobs: JobEntry[];
   focusedJobId: string | null;
   savedLinks?: Set<string>;
+  savedTitles?: Map<string, string>;
   savingUrls?: Set<string>;
+  deletingAll?: boolean;
   onCancel: (jobId: string) => void;
   onFocus: (jobId: string) => void;
   onShowAll: () => void;
   onDelete: (job: JobEntry) => void;
+  onDeleteAll?: (jobsToDelete: JobEntry[]) => void;
   onSaveSource?: (job: JobEntry) => void;
   onOpenSettings?: (section?: "cookies") => void;
   onOpenExternal?: (url: string) => void;
@@ -37,17 +40,23 @@ export function JobStatusList({
   jobs,
   focusedJobId,
   savedLinks,
+  savedTitles,
   savingUrls,
+  deletingAll = false,
   onCancel,
   onFocus,
   onShowAll,
   onDelete,
+  onDeleteAll,
   onSaveSource,
   onOpenSettings,
   onOpenExternal,
 }: JobStatusListProps) {
   const anyRunning = jobs.some(
     (entry) => entry.snapshot.status === "running" || entry.snapshot.status === "queued"
+  );
+  const finishedJobs = jobs.filter(
+    (entry) => entry.snapshot.status !== "running" && entry.snapshot.status !== "queued"
   );
   const [now, setNow] = useState<number>(() => Date.now());
 
@@ -62,17 +71,39 @@ export function JobStatusList({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="font-mono text-[11px] uppercase tracking-wide text-muted">Scans</span>
-        {focusedJobId && (
-          <button
-            type="button"
-            onClick={onShowAll}
-            className="inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-mono text-ink/80 hover:bg-raised"
-          >
-            <X className="h-3 w-3" />
-            Show all scans
-          </button>
-        )}
+        <span className="font-mono text-[11px] uppercase tracking-wide text-muted">
+          Scans ({jobs.length})
+        </span>
+        <div className="flex items-center gap-2">
+          {focusedJobId && (
+            <button
+              type="button"
+              onClick={onShowAll}
+              className="inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-mono text-ink/80 hover:bg-raised"
+            >
+              <X className="h-3 w-3" />
+              Show all scans
+            </button>
+          )}
+          {onDeleteAll && finishedJobs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onDeleteAll(finishedJobs)}
+              disabled={deletingAll}
+              className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/5 px-2.5 py-1 text-[11px] font-mono text-red-500 transition-colors hover:bg-red-500/15 disabled:opacity-50 dark:text-red-300"
+              title="Remove finished scans from Scan Media (retained in Scan History)"
+            >
+              {deletingAll ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Trash2 className="h-3 w-3" />
+              )}
+              {finishedJobs.length === jobs.length
+                ? `Delete all (${finishedJobs.length})`
+                : `Delete finished (${finishedJobs.length})`}
+            </button>
+          )}
+        </div>
       </div>
       {jobs.map((entry) => {
         const { snapshot } = entry;
@@ -91,6 +122,13 @@ export function JobStatusList({
               : snapshot.status === "cancelled"
                 ? "bg-amber-500"
                 : "bg-accent";
+        const host = hostOf(snapshot.url);
+        const displayLabel = formatScanSourceLabel(snapshot.url, {
+          savedTitle:
+            savedTitles?.get(snapshot.url) ?? savedTitles?.get(snapshot.url.replace(/\/+$/, "")),
+          classified: snapshot.classified_url,
+          posts: entry.posts,
+        });
         return (
           <div
             key={snapshot.job_id}
@@ -104,8 +142,11 @@ export function JobStatusList({
               >
                 {snapshot.status}
               </span>
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink/80">
-                {hostOf(snapshot.url)}
+              <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink/80" title={snapshot.url}>
+                <span className="font-semibold text-ink">{displayLabel}</span>
+                {displayLabel !== host && (
+                  <span className="ml-1.5 text-[10px] text-faint">({host})</span>
+                )}
                 {snapshot.capabilities?.has_cookies && (
                   <span className="ml-2 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
                     cookies saved
@@ -119,6 +160,16 @@ export function JobStatusList({
               </span>
               <span className="font-mono text-[11px] text-muted">
                 {snapshot.progress.posts_discovered} posts · {snapshot.progress.media_discovered} media
+                {snapshot.options?.only_new && (
+                  <span className="ml-1.5 rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                    only new
+                  </span>
+                )}
+                {snapshot.options?.only_new && snapshot.progress.duplicates_skipped > 0 && (
+                  <span className="ml-1 text-[10px] text-faint">
+                    ({snapshot.progress.duplicates_skipped} already saved/skipped)
+                  </span>
+                )}
               </span>
               {running ? (
                 <button
@@ -190,7 +241,7 @@ export function JobStatusList({
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={progress.percent ?? undefined}
-                aria-label={`Scan progress for ${hostOf(snapshot.url)}`}
+                aria-label={`Scan progress for ${displayLabel}`}
               >
                 {progress.percent === null ? (
                   <div className={`absolute inset-y-0 w-1/3 animate-scan-slide rounded-full ${barTone}`} />

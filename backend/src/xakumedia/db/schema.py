@@ -295,7 +295,81 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.commit()
             logger.info("Database migration V6 applied successfully.")
 
+        if current_v < 7:
+            logger.info("Applying database migration V7...")
+            _add_column_if_missing(
+                conn,
+                "saved_sources",
+                "is_favorite",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_saved_sources_favorite "
+                "ON saved_sources(is_favorite)"
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (7)")
+            conn.commit()
+            logger.info("Database migration V7 applied successfully.")
+
+        if current_v < 8:
+            logger.info("Applying database migration V8...")
+            _add_column_if_missing(
+                conn,
+                "saved_sources",
+                "last_favorite_scan_at",
+                "TIMESTAMP",
+            )
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS favorite_scan_cache (
+                    source_key TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    post_key TEXT NOT NULL,
+                    section TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'settled',
+                    post_json TEXT,
+                    first_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (source_key, post_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_fav_cache_source_state
+                    ON favorite_scan_cache(source_key, state, updated_at DESC);
+                """
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (8)")
+            conn.commit()
+            logger.info("Database migration V8 applied successfully.")
+
         # Self-healing column checks for pre-existing local databases
+        _add_column_if_missing(
+            conn,
+            "saved_sources",
+            "is_favorite",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        _add_column_if_missing(
+            conn,
+            "saved_sources",
+            "last_favorite_scan_at",
+            "TIMESTAMP",
+        )
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS favorite_scan_cache (
+                source_key TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT '',
+                post_key TEXT NOT NULL,
+                section TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'settled',
+                post_json TEXT,
+                first_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (source_key, post_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fav_cache_source_state
+                ON favorite_scan_cache(source_key, state, updated_at DESC);
+            """
+        )
         cursor = conn.cursor()
         cursor.execute("PRAGMA table_info(scan_history_items)")
         cols = {row[1] for row in cursor.fetchall()}

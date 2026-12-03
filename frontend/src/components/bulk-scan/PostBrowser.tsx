@@ -70,15 +70,30 @@ function mainSourceFor(post: PostWithScan, item?: DiscoveredMediaItem) {
   let author = cleanCreatorHandle(item?.author) || cleanCreatorHandle(post.author);
   if (!author && url) {
     try {
-      const seg = new URL(url).pathname.split("/").filter(Boolean)[0];
-      if (seg && !["watch", "playlist", "shorts", "reel", "reels", "p", "explore", "share"].includes(seg)) {
+      const parsedUrl = new URL(url);
+      const seg = parsedUrl.pathname.split("/").filter(Boolean)[0];
+      if (seg?.toLowerCase() === "profile.php") {
+        const pid = parsedUrl.searchParams.get("id")?.trim();
+        if (pid) author = cleanCreatorHandle(pid);
+      } else if (
+        seg &&
+        !["watch", "playlist", "shorts", "reel", "reels", "p", "explore", "share", "story.php"].includes(
+          seg.toLowerCase()
+        )
+      ) {
         author = cleanCreatorHandle(seg);
       }
     } catch {
       // ignore invalid url
     }
   }
-  const title = author ? `@${author}` : url ? hostOf(url) : "Saved Source";
+  const title = author
+    ? /^\d+$/.test(author)
+      ? author
+      : `@${author}`
+    : url
+      ? hostOf(url)
+      : "Saved Source";
   return { url, author, title };
 }
 

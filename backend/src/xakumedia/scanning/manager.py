@@ -34,6 +34,11 @@ from ..server.loop import send_notification
 from ..server.protocol import JsonRpcNotification
 from ..utils.links import ensure_scheme, resolve_source_url
 from ..utils.security import validate_url_security
+from .favorite_cache import (
+    extract_post_cache_keys,
+    extract_section_for_post,
+    is_ephemeral_story_expired,
+)
 
 logger = get_logger("scanning.manager")
 
@@ -467,6 +472,51 @@ class ScanManager:
             from ..downloader.library import LibraryLookupContext, annotate_items
 
             library_ctx = LibraryLookupContext()
+            fav_ctx = None
+            settled_to_cache: dict[str, tuple[str, list[str]]] = {}
+            pending_to_cache: dict[str, tuple[str, Post]] = {}
+            remove_pending_keys: list[str] = []
+            seen_live_pending_keys: set[str] = set()
+            if options.use_favorite_cache and hasattr(
+                self.repository, "get_favorite_cache_state"
+            ):
+                try:
+                    fav_ctx = self.repository.get_favorite_cache_state(job.url)
+                    options._favorite_cache_ctx = fav_ctx
+                except Exception as exc:
+                    logger.warning(f"Could not load Favorite cache for {job.url}: {exc}")
+                    fav_ctx = None
+
+            def emit_post(post_obj: Post) -> None:
+                nonlocal order
+                job.posts.append(post_obj)
+                job.progress.posts_discovered += 1
+                job.progress.media_discovered += len(post_obj.media_items)
+                job.progress.images_discovered += sum(
+                    1 for item in post_obj.media_items if item.media_type == MediaType.IMAGE
+                )
+                job.progress.videos_discovered += sum(
+                    1 for item in post_obj.media_items if item.media_type == MediaType.VIDEO
+                )
+
+                try:
+                    pending_persist.append((post_obj, order))
+                    flush_persist()
+                except Exception as exc:  # persistence must not abort discovery
+                    logger.warning(f"Could not persist post {post_obj.id}: {exc}")
+                order += 1
+
+                _broadcast(
+                    "post",
+                    {
+                        "job_id": job.job_id,
+                        "scan_id": job.scan_id,
+                        "post": post_obj.model_dump(mode="json"),
+                        "progress": job.progress.model_dump(),
+                    },
+                )
+                emit_progress()
+
             emit_progress(force=True)
             for post in provider.iter_posts(
                 job.url,
@@ -499,34 +549,39 @@ class ScanManager:
                     seen_media.add(item.id)
 
                 annotate_items(new_items, context=library_ctx)
+                if fav_ctx is not None:
+                    post_pkey, post_aliases = extract_post_cache_keys(post)
+                    post_section = extract_section_for_post(post)
+                    if all(
+                        item.library_status in ("downloaded", "skipped")
+                        for item in new_items
+                    ):
+                        settled_to_cache[post_pkey] = (post_section, post_aliases)
+                        fav_ctx.settled_keys.update(post_aliases)
+                        remove_pending_keys.append(post_pkey)
+                else:
+                    post_pkey, post_section = "", ""
+
+                if options.only_new:
+                    unhandled_items = [
+                        item
+                        for item in new_items
+                        if item.library_status not in ("downloaded", "skipped")
+                    ]
+                    filtered_out = len(new_items) - len(unhandled_items)
+                    if filtered_out > 0:
+                        job.progress.duplicates_skipped += filtered_out
+                    new_items = unhandled_items
+                    if not new_items:
+                        emit_progress()
+                        continue
+
                 post.media_items = new_items
-                job.posts.append(post)
-                job.progress.posts_discovered += 1
-                job.progress.media_discovered += len(new_items)
-                job.progress.images_discovered += sum(
-                    1 for item in new_items if item.media_type == MediaType.IMAGE
-                )
-                job.progress.videos_discovered += sum(
-                    1 for item in new_items if item.media_type == MediaType.VIDEO
-                )
+                if fav_ctx is not None and post_pkey:
+                    pending_to_cache[post_pkey] = (post_section, post.model_copy(deep=True))
+                    seen_live_pending_keys.add(post_pkey)
 
-                try:
-                    pending_persist.append((post, order))
-                    flush_persist()
-                except Exception as exc:  # persistence must not abort discovery
-                    logger.warning(f"Could not persist post {post.id}: {exc}")
-                order += 1
-
-                _broadcast(
-                    "post",
-                    {
-                        "job_id": job.job_id,
-                        "scan_id": job.scan_id,
-                        "post": post.model_dump(mode="json"),
-                        "progress": job.progress.model_dump(),
-                    },
-                )
-                emit_progress()
+                emit_post(post)
 
                 if max_media is not None and job.progress.media_discovered >= max_media:
                     job.progress.limit_applied = True
@@ -539,6 +594,77 @@ class ScanManager:
                     job.progress.limit_applied = True
                     job.stop_reason = "post_limit"
                     break
+
+            # Surface cached unhandled ('pending') posts from earlier Favorite scans
+            # even when early-stop halted above them, and promote newly settled ones.
+            if (
+                fav_ctx is not None
+                and not job.cancel_event.is_set()
+                and not job.progress.limit_applied
+            ):
+                for pkey, (cached_post, first_seen_at) in fav_ctx.pending_entries.items():
+                    if pkey in seen_live_pending_keys or pkey in settled_to_cache:
+                        continue
+                    if is_ephemeral_story_expired(cached_post, first_seen_at):
+                        remove_pending_keys.append(pkey)
+                        continue
+                    if cached_post.id in seen_posts:
+                        continue
+                    rechecked_items = [
+                        item
+                        for item in cached_post.media_items
+                        if item.id not in seen_media
+                        and (options.include_images or item.media_type != MediaType.IMAGE)
+                        and (options.include_videos or item.media_type != MediaType.VIDEO)
+                    ]
+                    if not rechecked_items:
+                        continue
+                    annotate_items(rechecked_items, context=library_ctx)
+                    p_section = extract_section_for_post(cached_post)
+                    _, p_aliases = extract_post_cache_keys(cached_post)
+                    if all(
+                        item.library_status in ("downloaded", "skipped")
+                        for item in rechecked_items
+                    ):
+                        settled_to_cache[pkey] = (p_section, p_aliases)
+                        remove_pending_keys.append(pkey)
+                        continue
+
+                    unhandled_cached = [
+                        item
+                        for item in rechecked_items
+                        if item.library_status not in ("downloaded", "skipped")
+                    ]
+                    if not unhandled_cached:
+                        settled_to_cache[pkey] = (p_section, p_aliases)
+                        remove_pending_keys.append(pkey)
+                        continue
+                    for item in unhandled_cached:
+                        seen_media.add(item.id)
+                    seen_posts.add(cached_post.id)
+                    cached_post.media_items = unhandled_cached
+                    pending_to_cache[pkey] = (p_section, cached_post.model_copy(deep=True))
+                    emit_post(cached_post)
+
+                if hasattr(self.repository, "save_favorite_cache_results"):
+                    try:
+                        self.repository.save_favorite_cache_results(
+                            job.url,
+                            job.provider or "",
+                            settled_entries=[
+                                (pk, sec, aliases)
+                                for pk, (sec, aliases) in settled_to_cache.items()
+                            ],
+                            pending_entries=[
+                                (pk, sec, p_obj)
+                                for pk, (sec, p_obj) in pending_to_cache.items()
+                            ],
+                            remove_pending_keys=remove_pending_keys,
+                            mark_initialized=True,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Could not save Favorite cache for {job.url}: {exc}")
+
             # Persist before the job is marked complete so readers never see a
             # completed scan whose posts are still queued in memory.
             flush_persist(force=True)

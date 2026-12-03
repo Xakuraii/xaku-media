@@ -230,6 +230,8 @@ export interface ScanOptionsPayload {
   max_media?: number | null;
   include_images?: boolean;
   include_videos?: boolean;
+  only_new?: boolean;
+  use_favorite_cache?: boolean;
 }
 
 export interface ScanStartedPayload {
@@ -573,7 +575,10 @@ export interface SavedSourceRecord {
   thumbnail_url?: string | null;
   cached_avatar_path?: string | null;
   tags: string[];
+  is_favorite?: boolean;
   last_scanned_at?: string | null;
+  last_favorite_scan_at?: string | null;
+  favorite_cache_count?: number;
   last_item_count: number;
   created_at: string;
   updated_at: string;
@@ -1168,6 +1173,19 @@ export interface DesktopApi {
    * Delete a saved source from SQLite.
    */
   deleteSavedSource?: (sourceId: string) => Promise<{ deleted: boolean; source_id: string }>;
+
+  /**
+   * Toggle favorite status on a saved source.
+   */
+  setSourceFavorite?: (
+    sourceId: string,
+    isFavorite: boolean
+  ) => Promise<{ source: SavedSourceRecord | null }>;
+
+  /**
+   * Clear SQLite Favorites rescan cache for a source so the next Auto Rescan builds a fresh baseline.
+   */
+  clearFavoriteCache?: (url: string) => Promise<{ cleared: number; url: string }>;
 
   /**
    * Perform an incremental rescan of a saved source to discover new items.

@@ -2,12 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DiscoveredMediaItem,
   LibraryStats,
+  ScanFinishedEventPayload,
   ScanJobSnapshot,
   ScanOptionsPayload,
   ScanPost,
   ScanStartedPayload,
 } from "../../../../desktop/shared/types";
-import { itemKeys, type JobEntry, type PostWithScan } from "./types";
+import {
+  itemKeys,
+  type AutoRescanQueueStatus,
+  type AutoRescanTarget,
+  type JobEntry,
+  type PostWithScan,
+} from "./types";
 import { EMPTY_PROGRESS, dedupePosts } from "./utils";
 
 export interface StartScanResult {
@@ -19,6 +26,8 @@ function tagPosts(posts: ScanPost[], jobId: string, scanId?: string | null): Pos
   return posts.map((post) => ({ ...post, _job_id: jobId, _scan_id: scanId ?? null }));
 }
 
+const TERMINAL_SCAN_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
 /**
  * Owns scan job snapshots, progressive event merging, and live stats.
  */
@@ -27,8 +36,22 @@ export function useScanJobs() {
   const [jobPostsMap, setJobPostsMap] = useState<Record<string, PostWithScan[]>>({});
   const [starting, setStarting] = useState<boolean>(false);
   const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [autoQueue, setAutoQueue] = useState<AutoRescanQueueStatus | null>(null);
   const statsTimerRef = useRef<number | null>(null);
   const statsInFlightRef = useRef<boolean>(false);
+  const queueTimerRef = useRef<number | null>(null);
+  const finishedEventsRef = useRef<Map<string, ScanFinishedEventPayload>>(new Map());
+  const handledQueueJobsRef = useRef<Set<string>>(new Set());
+  const queueRunRef = useRef<{
+    runId: number;
+    active: boolean;
+    targets: AutoRescanTarget[];
+    options: ScanOptionsPayload;
+    currentIndex: number;
+    currentJobId: string | null;
+    completedCount: number;
+    failures: Array<{ title: string; url: string; reason: string }>;
+  } | null>(null);
 
   const refreshStats = useCallback(async () => {
     if (statsInFlightRef.current) return;
@@ -95,6 +118,174 @@ export function useScanJobs() {
       };
     });
   }, []);
+
+  const launchQueueAt = useCallback(
+    async (runId: number, idx: number): Promise<void> => {
+      const api = window.api;
+      const q = queueRunRef.current;
+      if (!api?.startScan || !q || !q.active || q.runId !== runId) return;
+      if (idx >= q.targets.length) {
+        q.active = false;
+        setAutoQueue({
+          active: false,
+          total: q.targets.length,
+          completedCount: q.completedCount,
+          currentIndex: q.targets.length,
+          currentTarget: null,
+          currentJobId: null,
+          failures: [...q.failures],
+          stoppedReason: "completed",
+        });
+        void refreshStats();
+        return;
+      }
+
+      const target = q.targets[idx];
+      q.currentIndex = idx;
+      q.currentJobId = null;
+      setAutoQueue({
+        active: true,
+        total: q.targets.length,
+        completedCount: q.completedCount,
+        currentIndex: idx,
+        currentTarget: target,
+        currentJobId: null,
+        failures: [...q.failures],
+      });
+
+      try {
+        const snapshot = await api.startScan(target.url, q.options);
+        const latest = queueRunRef.current;
+        if (!latest || !latest.active || latest.runId !== runId) {
+          void api.cancelScan?.(snapshot.job_id);
+          return;
+        }
+        latest.currentJobId = snapshot.job_id;
+        upsertStarted({
+          job_id: snapshot.job_id,
+          scan_id: snapshot.scan_id,
+          url: snapshot.url,
+          provider: snapshot.provider,
+          capabilities: snapshot.capabilities,
+          classified_url: snapshot.classified_url,
+        });
+        mergeSnapshot(snapshot);
+        setAutoQueue((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentJobId: snapshot.job_id,
+              }
+            : prev
+        );
+
+        const earlyFinished = finishedEventsRef.current.get(snapshot.job_id);
+        const terminalStatus = earlyFinished?.status ?? snapshot.status;
+        if (TERMINAL_SCAN_STATUSES.has(terminalStatus)) {
+          handleQueueTerminalRef.current(
+            snapshot.job_id,
+            terminalStatus,
+            earlyFinished?.error_category ?? snapshot.error_category,
+            earlyFinished?.error ?? snapshot.error
+          );
+        }
+      } catch (err) {
+        const latest = queueRunRef.current;
+        if (!latest || !latest.active || latest.runId !== runId) return;
+        const reason = err instanceof Error ? err.message : String(err);
+        latest.failures.push({
+          title: target.title || target.url,
+          url: target.url,
+          reason,
+        });
+        latest.completedCount += 1;
+        await launchQueueAt(runId, idx + 1);
+      }
+    },
+    [mergeSnapshot, refreshStats, upsertStarted]
+  );
+
+  const handleQueueTerminalRef = useRef<
+    (
+      jobId: string,
+      status: string,
+      errorCategory?: string | null,
+      errorMsg?: string | null
+    ) => void
+  >(() => undefined);
+
+  handleQueueTerminalRef.current = (jobId, status, errorCategory, errorMsg) => {
+    const q = queueRunRef.current;
+    if (!q || !q.active || q.currentJobId !== jobId) return;
+    if (handledQueueJobsRef.current.has(jobId)) return;
+    handledQueueJobsRef.current.add(jobId);
+
+    const curTarget = q.targets[q.currentIndex];
+    q.completedCount += 1;
+    const haltedSession =
+      errorCategory === "FacebookSessionHaltedError" ||
+      Boolean(errorMsg && /checkpoint|restriction|wait at least 30 minutes/i.test(errorMsg));
+
+    if (status === "cancelled" || haltedSession) {
+      if (status === "failed" && errorMsg && curTarget) {
+        q.failures.push({
+          title: curTarget.title || curTarget.url,
+          url: curTarget.url,
+          reason: errorMsg,
+        });
+      }
+      q.active = false;
+      setAutoQueue({
+        active: false,
+        total: q.targets.length,
+        completedCount: q.completedCount,
+        currentIndex: q.currentIndex,
+        currentTarget: curTarget ?? null,
+        currentJobId: null,
+        failures: [...q.failures],
+        stoppedReason: haltedSession ? "session_halted" : "cancelled",
+      });
+      return;
+    }
+
+    if (status === "failed" && curTarget) {
+      q.failures.push({
+        title: curTarget.title || curTarget.url,
+        url: curTarget.url,
+        reason: errorMsg || "Scan failed",
+      });
+    }
+
+    const nextIdx = q.currentIndex + 1;
+    if (nextIdx >= q.targets.length) {
+      q.active = false;
+      setAutoQueue({
+        active: false,
+        total: q.targets.length,
+        completedCount: q.completedCount,
+        currentIndex: q.targets.length,
+        currentTarget: null,
+        currentJobId: null,
+        failures: [...q.failures],
+        stoppedReason: "completed",
+      });
+      return;
+    }
+
+    const nextTarget = q.targets[nextIdx];
+    const isAuthSocial = /(?:facebook|fb|instagram|tiktok|x|twitter)\.(?:com|watch)/i.test(
+      nextTarget?.url || ""
+    );
+    const delayMs = isAuthSocial ? 2000 : 300;
+    if (queueTimerRef.current !== null) {
+      window.clearTimeout(queueTimerRef.current);
+    }
+    const activeRunId = q.runId;
+    queueTimerRef.current = window.setTimeout(() => {
+      queueTimerRef.current = null;
+      void launchQueueAt(activeRunId, nextIdx);
+    }, delayMs);
+  };
 
   useEffect(() => {
     const api = window.api;
@@ -164,6 +355,7 @@ export function useScanJobs() {
 
     offs.push(
       api.onScanFinished?.((data) => {
+        finishedEventsRef.current.set(data.job_id, data);
         setJobs((prev) => {
           const entry = prev[data.job_id];
           if (!entry) return prev;
@@ -185,8 +377,35 @@ export function useScanJobs() {
           };
         });
         void refreshStats();
+        handleQueueTerminalRef.current(
+          data.job_id,
+          data.status,
+          data.error_category,
+          data.error
+        );
       }) ?? (() => undefined)
     );
+
+    // Watchdog fallback ensures sequential Auto Rescan never stalls even if an IPC finish event
+    // arrived before startScan returned or was coalesced away.
+    const watchdogTimer = window.setInterval(() => {
+      const q = queueRunRef.current;
+      const jid = q?.active ? q.currentJobId : null;
+      if (!jid || handledQueueJobsRef.current.has(jid) || !api.getScanStatus) return;
+      void api
+        .getScanStatus(jid)
+        .then((snap) => {
+          if (!snap || !TERMINAL_SCAN_STATUSES.has(snap.status)) return;
+          mergeSnapshot(snap);
+          handleQueueTerminalRef.current(
+            snap.job_id,
+            snap.status,
+            snap.error_category,
+            snap.error
+          );
+        })
+        .catch(() => undefined);
+    }, 2000);
     let effectDisposed = false;
     const refreshJobs = async () => {
       if (!api?.listScanJobs) return;
@@ -240,13 +459,21 @@ export function useScanJobs() {
     void refreshStats();
     return () => {
       effectDisposed = true;
+      window.clearInterval(watchdogTimer);
       if (statsTimerRef.current !== null) {
         window.clearTimeout(statsTimerRef.current);
         statsTimerRef.current = null;
       }
+      if (queueTimerRef.current !== null) {
+        window.clearTimeout(queueTimerRef.current);
+        queueTimerRef.current = null;
+      }
+      if (queueRunRef.current) {
+        queueRunRef.current.active = false;
+      }
       offs.forEach((off) => off());
     };
-  }, [refreshStats, scheduleRefreshStats, upsertStarted]);
+  }, [mergeSnapshot, refreshStats, scheduleRefreshStats, upsertStarted]);
 
   const start = useCallback(
     async (urls: string[], options: ScanOptionsPayload): Promise<StartScanResult> => {
@@ -288,6 +515,83 @@ export function useScanJobs() {
   const cancel = useCallback(async (jobId: string) => {
     await window.api?.cancelScan?.(jobId);
   }, []);
+
+  const stopSequentialQueue = useCallback(async () => {
+    if (queueTimerRef.current !== null) {
+      window.clearTimeout(queueTimerRef.current);
+      queueTimerRef.current = null;
+    }
+    const q = queueRunRef.current;
+    if (!q || !q.active) return;
+    q.active = false;
+    const jobIdToCancel = q.currentJobId;
+    setAutoQueue({
+      active: false,
+      total: q.targets.length,
+      completedCount: q.completedCount,
+      currentIndex: q.currentIndex,
+      currentTarget: q.targets[q.currentIndex] ?? null,
+      currentJobId: null,
+      failures: [...q.failures],
+      stoppedReason: "cancelled",
+    });
+    if (jobIdToCancel) {
+      try {
+        await window.api?.cancelScan?.(jobIdToCancel);
+      } catch {
+        // ignore cancel failures
+      }
+    }
+  }, []);
+
+  const dismissAutoQueue = useCallback(() => {
+    setAutoQueue(null);
+  }, []);
+
+  const startSequentialQueue = useCallback(
+    async (targets: AutoRescanTarget[], options: ScanOptionsPayload) => {
+      if (targets.length === 0 || !window.api?.startScan) return;
+      if (queueTimerRef.current !== null) {
+        window.clearTimeout(queueTimerRef.current);
+        queueTimerRef.current = null;
+      }
+      const prevJobToCancel = queueRunRef.current?.active
+        ? queueRunRef.current.currentJobId
+        : null;
+      const runId = Date.now() + Math.floor(Math.random() * 10000);
+      const q = {
+        runId,
+        active: true,
+        targets: [...targets],
+        options: { ...options, only_new: true },
+        currentIndex: 0,
+        currentJobId: null as string | null,
+        completedCount: 0,
+        failures: [] as Array<{ title: string; url: string; reason: string }>,
+      };
+      queueRunRef.current = q;
+      setAutoQueue({
+        active: true,
+        total: targets.length,
+        completedCount: 0,
+        currentIndex: 0,
+        currentTarget: targets[0],
+        currentJobId: null,
+        failures: [],
+      });
+
+      if (prevJobToCancel) {
+        try {
+          await window.api.cancelScan?.(prevJobToCancel);
+        } catch {
+          // ignore
+        }
+      }
+
+      await launchQueueAt(runId, 0);
+    },
+    [launchQueueAt]
+  );
 
   const markItemsStatus = useCallback(
     (items: DiscoveredMediaItem[], status: "downloaded" | "skipped" | null) => {
@@ -400,8 +704,12 @@ export function useScanJobs() {
     runningJobs,
     totalProgress,
     stats,
+    autoQueue,
     starting,
     start,
+    startSequentialQueue,
+    stopSequentialQueue,
+    dismissAutoQueue,
     cancel,
     removeJob,
     refreshStats,
