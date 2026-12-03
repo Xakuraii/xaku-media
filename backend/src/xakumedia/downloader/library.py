@@ -739,15 +739,6 @@ def _find_manifest_entry_key(data: dict[str, Any], item: MediaItem) -> str | Non
     return _ManifestIndex(data).match_key(item)
 
 
-def _find_manifest_entry(data: dict[str, Any], item: MediaItem) -> dict[str, Any] | None:
-    """Match an item against a manifest by primary identity, asset URL tokens, or post ID."""
-    key = _find_manifest_entry_key(data, item)
-    if key is None:
-        return None
-    entry = (data.get("items") or {}).get(key)
-    return entry if isinstance(entry, dict) else None
-
-
 def _sibling_kind_indexes(
     directory: Path,
     index_cache: dict[Path, _ManifestIndex],
@@ -929,6 +920,125 @@ def annotate_items(
                 item.library_status = None
         except Exception as exc:
             logger.debug(f"Could not annotate media library status: {exc}")
+
+
+def collect_manifest_settled_for_source(
+    source_url: str,
+    *,
+    context: LibraryLookupContext | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(settled_item_keys, settled_post_keys)`` from manifests for ``source_url``.
+
+    Collects item identities/URLs and post-level keys whose manifest ``status``
+    is ``downloaded`` or ``skipped`` under directories discovered in ``context``
+    (or the configured download directory).
+    """
+    from ..scanning.favorite_cache import canonical_source_cache_key
+
+    source_key = canonical_source_cache_key(source_url)
+    if not source_key:
+        return set(), set()
+
+    host = (urlsplit(source_key).hostname or "").lower()
+    host_prefix = host.split(".")[0] if host else ""
+    platform_aliases: set[str] = set()
+    if host_prefix in ("x", "twitter"):
+        platform_aliases.update({"x", "twitter"})
+    elif host_prefix == "youtu":
+        platform_aliases.add("youtube")
+    elif host_prefix:
+        platform_aliases.add(host_prefix)
+
+    base_dir = (
+        Path(context.base_dir)
+        if context is not None and context.base_dir is not None
+        else Path(default_config.download_dir)
+    )
+    if context is not None and context.root_dirs_cache is not None:
+        dirs = [
+            d
+            for d in context.root_dirs_cache
+            if not platform_aliases
+            or any(part.lower() in platform_aliases for part in d.parts)
+        ]
+    else:
+        scoped_roots = [
+            base_dir / p_name
+            for p_name in sorted(platform_aliases)
+            if (base_dir / p_name).is_dir()
+        ]
+        if scoped_roots:
+            dirs = []
+            for scoped in scoped_roots:
+                dirs.extend(_discover_manifest_dirs(scoped))
+        else:
+            dirs = _discover_manifest_dirs(base_dir)
+
+    settled_items: set[str] = set()
+    settled_posts: set[str] = set()
+    for directory in dirs:
+        try:
+            if context is not None:
+                cached_idx = context.index_cache.get(_dir_key(directory))
+                if cached_idx is not None:
+                    raw_items = cached_idx.items
+                else:
+                    raw_items = (load_manifest(directory).get("items") or {})
+            else:
+                raw_items = (load_manifest(directory).get("items") or {})
+        except Exception:
+            continue
+        if not isinstance(raw_items, dict):
+            continue
+        for entry in raw_items.values():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") not in ("downloaded", "skipped"):
+                continue
+            entry_source = entry.get("source_url")
+            if not isinstance(entry_source, str) or not entry_source:
+                continue
+            if canonical_source_cache_key(entry_source) != source_key:
+                continue
+
+            for key_val in (
+                entry.get("identity"),
+                entry.get("provider_media_id"),
+                entry.get("original_url"),
+            ):
+                if isinstance(key_val, str) and key_val:
+                    settled_items.add(key_val)
+
+            post_url_val = entry.get("post_url")
+            if isinstance(post_url_val, str) and post_url_val:
+                settled_items.add(post_url_val)
+                canon_post = canonical_single_post_key(post_url_val)
+                if canon_post:
+                    settled_items.add(canon_post)
+                    settled_posts.add(canon_post)
+
+            pid = entry.get("provider_media_id")
+            if isinstance(pid, str) and pid:
+                settled_posts.add(pid)
+                if ":" in pid:
+                    prefix, suffix = pid.rsplit(":", 1)
+                    if (
+                        suffix.isdigit()
+                        and len(suffix) <= 3
+                        and prefix
+                        and prefix.lower()
+                        not in {
+                            "tt:post",
+                            "yt:video",
+                            "fb:video",
+                            "fb:photo",
+                            "ig:post",
+                            "x:status",
+                        }
+                    ):
+                        settled_posts.add(prefix)
+
+    return settled_items, settled_posts
 
 
 def remove_file(file_path: Path | str) -> bool:

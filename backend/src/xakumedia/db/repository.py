@@ -1829,11 +1829,24 @@ class MediaRepository:
                     initialized = True
         return matched_ids, initialized
 
-    def get_favorite_cache_state(self, source_url: str) -> Any:
-        """Load cached settled keys and pending post snapshots for a Favorite source."""
+    def get_favorite_cache_state(
+        self,
+        source_url: str,
+        *,
+        manifest_identities: set[str] | None = None,
+        manifest_post_keys: set[str] | None = None,
+    ) -> Any:
+        """Load cached settled keys and pending post snapshots for a Favorite source.
+
+        Also seeds ``settled_keys`` from completed ``download_tasks`` in SQLite
+        and optional disk manifest settled entries so warm Favorite scans skip
+        known downloaded/skipped items immediately before provider hydration.
+        """
+        from ..downloader.library import canonical_single_post_key
         from ..models.post import Post
         from ..scanning.favorite_cache import (
             FavoriteEarlyStopContext,
+            _expand_key_variants,
             canonical_source_cache_key,
         )
 
@@ -1874,8 +1887,195 @@ class MediaRepository:
                         except Exception:
                             pass
 
+            self._seed_settled_keys_from_db_and_manifests(
+                conn,
+                source_key,
+                ctx,
+                manifest_identities=manifest_identities,
+                manifest_post_keys=manifest_post_keys,
+                canonical_source_cache_key=canonical_source_cache_key,
+                canonical_single_post_key=canonical_single_post_key,
+                expand_variants=_expand_key_variants,
+            )
+
             ctx.initialized = bool(has_baseline or len(rows) > 0)
         return ctx
+
+    def _seed_settled_keys_from_db_and_manifests(
+        self,
+        conn: sqlite3.Connection,
+        source_key: str,
+        ctx: Any,
+        *,
+        manifest_identities: set[str] | None,
+        manifest_post_keys: set[str] | None,
+        canonical_source_cache_key: Any,
+        canonical_single_post_key: Any,
+        expand_variants: Any,
+    ) -> None:
+        """Seed ``ctx.settled_keys`` from SQLite completed downloads and manifests."""
+        completed_rows = conn.execute(
+            """
+            SELECT
+                m.id AS media_id,
+                m.source_url AS media_source_url,
+                m.provider_media_id,
+                m.post_id,
+                m.post_url AS media_post_url,
+                p.source_url AS post_source_url,
+                p.provider_post_id,
+                p.post_url AS post_url
+            FROM download_tasks dt
+            JOIN media_items m ON m.id = dt.media_id
+            LEFT JOIN posts p ON p.id = m.post_id
+            WHERE dt.status = 'completed'
+            """
+        ).fetchall()
+
+        completed_media_ids: set[str] = set()
+        post_candidates: dict[str, tuple[str | None, str | None]] = {}
+        standalone_keys: list[str] = []
+
+        for row in completed_rows:
+            matched_source = False
+            for src_col in ("media_source_url", "post_source_url"):
+                src_val = row[src_col]
+                if src_val and canonical_source_cache_key(str(src_val)) == source_key:
+                    matched_source = True
+                    break
+            if not matched_source:
+                continue
+
+            mid = str(row["media_id"])
+            completed_media_ids.add(mid)
+            if row["provider_media_id"]:
+                completed_media_ids.add(str(row["provider_media_id"]))
+
+            pid = row["post_id"]
+            if pid:
+                post_candidates[str(pid)] = (
+                    row["provider_post_id"],
+                    row["post_url"] or row["media_post_url"],
+                )
+            else:
+                standalone_keys.append(mid)
+                if row["provider_media_id"]:
+                    standalone_keys.append(str(row["provider_media_id"]))
+                if row["media_post_url"]:
+                    canon = canonical_single_post_key(str(row["media_post_url"]))
+                    if canon:
+                        standalone_keys.append(canon)
+
+        # Also inspect known DB posts for this source so partial multi-item posts
+        # (e.g. 1 of 4 carousel images settled) never skip remaining unsettled items,
+        # while fully-settled posts (from DB downloads + disk manifests) are seeded.
+        manifest_ids = manifest_identities or set()
+        partial_post_guards: set[str] = set()
+
+        db_post_rows = conn.execute(
+            """
+            SELECT p.id AS post_id, p.provider_post_id, p.post_url, p.source_url
+            FROM posts p
+            """
+        ).fetchall()
+        matched_post_ids: dict[str, tuple[str | None, str | None]] = {}
+        for prow in db_post_rows:
+            p_src = prow["source_url"]
+            if p_src and canonical_source_cache_key(str(p_src)) == source_key:
+                matched_post_ids[str(prow["post_id"])] = (
+                    prow["provider_post_id"],
+                    prow["post_url"],
+                )
+        for pid, meta in post_candidates.items():
+            matched_post_ids.setdefault(pid, meta)
+
+        if matched_post_ids:
+            placeholders = ",".join("?" for _ in matched_post_ids)
+            item_rows = conn.execute(
+                f"""
+                SELECT id, post_id, provider_media_id, post_url, original_url
+                FROM media_items
+                WHERE post_id IN ({placeholders})
+                """,
+                tuple(matched_post_ids.keys()),
+            ).fetchall()
+            items_by_post: dict[str, list[sqlite3.Row]] = {}
+            for irow in item_rows:
+                items_by_post.setdefault(str(irow["post_id"]), []).append(irow)
+
+            for pid, (prov_post_id, p_url) in matched_post_ids.items():
+                p_items = items_by_post.get(pid) or []
+                if not p_items:
+                    if pid in post_candidates:
+                        for raw_k in (
+                            pid,
+                            prov_post_id,
+                            canonical_single_post_key(p_url) if p_url else None,
+                        ):
+                            for var in expand_variants(raw_k):
+                                ctx.settled_keys.add(var)
+                    continue
+
+                all_settled = True
+                for irow in p_items:
+                    mid = str(irow["id"])
+                    pmid = str(irow["provider_media_id"] or "")
+                    ipurl = str(irow["post_url"] or "")
+                    iorig = str(irow["original_url"] or "")
+                    canon_item_post = canonical_single_post_key(ipurl) if ipurl else ""
+                    item_settled = (
+                        mid in completed_media_ids
+                        or (bool(pmid) and pmid in completed_media_ids)
+                        or mid in manifest_ids
+                        or (bool(pmid) and pmid in manifest_ids)
+                        or (bool(iorig) and iorig in manifest_ids)
+                        or (
+                            bool(canon_item_post)
+                            and canon_item_post in manifest_ids
+                            and len(p_items) == 1
+                        )
+                    )
+                    if not item_settled:
+                        all_settled = False
+                        break
+
+                if all_settled:
+                    for raw_k in (
+                        pid,
+                        prov_post_id,
+                        canonical_single_post_key(p_url) if p_url else None,
+                    ):
+                        for var in expand_variants(raw_k):
+                            ctx.settled_keys.add(var)
+                    for irow in p_items:
+                        for raw_k in (
+                            irow["id"],
+                            irow["provider_media_id"],
+                            canonical_single_post_key(irow["post_url"])
+                            if irow["post_url"]
+                            else None,
+                        ):
+                            for var in expand_variants(raw_k):
+                                ctx.settled_keys.add(var)
+                else:
+                    for raw_k in (
+                        pid,
+                        prov_post_id,
+                        canonical_single_post_key(p_url) if p_url else None,
+                    ):
+                        for var in expand_variants(raw_k):
+                            partial_post_guards.add(var)
+
+        for raw_k in standalone_keys:
+            for var in expand_variants(raw_k):
+                ctx.settled_keys.add(var)
+
+        if manifest_post_keys:
+            for mkey in manifest_post_keys:
+                variants = expand_variants(mkey)
+                if any(v in partial_post_guards for v in variants):
+                    continue
+                ctx.settled_keys.update(variants)
 
     def save_favorite_cache_results(
         self,

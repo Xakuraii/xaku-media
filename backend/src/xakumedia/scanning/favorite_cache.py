@@ -26,7 +26,7 @@ from ..downloader.library import canonical_single_post_key
 from ..models.post import Post
 
 FAVORITE_EARLY_STOP_CONSECUTIVE = 6
-INITIAL_WARM_TAB_PROBE = 35
+INITIAL_WARM_TAB_PROBE = 20
 EPHEMERAL_STORY_TTL = timedelta(hours=26)
 
 _HOST_ALIASES = {
@@ -179,16 +179,6 @@ def is_ephemeral_story_expired(
         return False
 
 
-def is_post_settled_in_library(post: Post) -> bool:
-    """True when every item in the post is already downloaded or skipped."""
-    if not post.media_items:
-        return False
-    return all(
-        getattr(item, "library_status", None) in ("downloaded", "skipped")
-        for item in post.media_items
-    )
-
-
 @dataclass
 class FavoriteEarlyStopContext:
     """Runtime early-stop tracker bound to one Favorite scan job."""
@@ -254,7 +244,3 @@ class FavoriteEarlyStopContext:
             return False
         _, aliases = extract_post_cache_keys(post)
         return self.record_section_keys(section, aliases, threshold=threshold)
-
-    def reset_section(self, section: str) -> None:
-        with self._lock:
-            self._consecutive.pop(section, None)

@@ -469,7 +469,11 @@ class ScanManager:
                 )
 
         try:
-            from ..downloader.library import LibraryLookupContext, annotate_items
+            from ..downloader.library import (
+                LibraryLookupContext,
+                annotate_items,
+                collect_manifest_settled_for_source,
+            )
 
             library_ctx = LibraryLookupContext()
             fav_ctx = None
@@ -481,7 +485,20 @@ class ScanManager:
                 self.repository, "get_favorite_cache_state"
             ):
                 try:
-                    fav_ctx = self.repository.get_favorite_cache_state(job.url)
+                    manifest_identities, manifest_post_keys = (
+                        collect_manifest_settled_for_source(job.url, context=library_ctx)
+                    )
+                    try:
+                        fav_ctx = self.repository.get_favorite_cache_state(
+                            job.url,
+                            manifest_identities=manifest_identities,
+                            manifest_post_keys=manifest_post_keys,
+                        )
+                    except TypeError:
+                        # Fallback for mocked/test repositories accepting only (source_url).
+                        fav_ctx = self.repository.get_favorite_cache_state(job.url)
+                        for mkey in manifest_post_keys:
+                            fav_ctx.settled_keys.add(mkey)
                     options._favorite_cache_ctx = fav_ctx
                 except Exception as exc:
                     logger.warning(f"Could not load Favorite cache for {job.url}: {exc}")
