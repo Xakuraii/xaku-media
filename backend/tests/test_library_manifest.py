@@ -772,3 +772,98 @@ def test_delete_and_merge_user_folders(isolated_download_dir: Path, tmp_path: Pa
     assert repo.get_download_task("task-old-1") is None
 
 
+def test_tiktok_aweme_play_urls_and_shared_audio_do_not_collide_across_users(
+    isolated_download_dir: Path,
+) -> None:
+    from xakumedia.downloader.library import unskip_items
+    from xakumedia.models.media import MediaFormatInfo
+
+    shared_audio = MediaFormatInfo(
+        format_id="audio",
+        url="https://sf16-ies-music-sg.tiktokcdn.com/obj/ies-music-sg/shared_song_999888777666.mp3",
+        audio_codec="aac",
+    )
+
+    user_a_skipped = MediaItem(
+        id="tt-a-1",
+        source_url="https://www.tiktok.com/@user_a",
+        post_url="https://www.tiktok.com/@user_a/video/7400000000000000001",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa111&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="user_a",
+        provider="ytdlp",
+        provider_media_id="7400000000000000001",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa111&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+    user_a_unskipped = MediaItem(
+        id="tt-a-2",
+        source_url="https://www.tiktok.com/@user_a",
+        post_url="https://www.tiktok.com/@user_a/video/7400000000000000002",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa222&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="user_a",
+        provider="ytdlp",
+        provider_media_id="7400000000000000002",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa222&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+    brand_new_user_b = MediaItem(
+        id="tt-b-1",
+        source_url="https://www.tiktok.com/@brand_new_b",
+        post_url="https://www.tiktok.com/@brand_new_b/video/7500000000000000099",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=bbb999&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="brand_new_b",
+        provider="ytdlp",
+        provider_media_id="7500000000000000099",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=bbb999&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+
+    record_skipped([user_a_skipped])
+
+    check_batch = [
+        user_a_skipped.model_copy(update={"id": "rescan-a-1"}),
+        user_a_unskipped.model_copy(update={"id": "rescan-a-2"}),
+        brand_new_user_b.model_copy(update={"id": "rescan-b-1"}),
+    ]
+    annotate_items(check_batch)
+
+    assert check_batch[0].library_status == "skipped"
+    assert check_batch[1].library_status is None
+    assert check_batch[2].library_status is None
+
+    removed = unskip_items([check_batch[0]])
+    assert len(removed) == 1
+
+    recheck = check_batch[0].model_copy(update={"library_status": None})
+    annotate_items([recheck])
+    assert recheck.library_status is None
+
+
+
