@@ -1545,9 +1545,20 @@ class FacebookProvider(GalleryDlProvider):
         setattr(extractor, "_xaku_non_friend", bool(is_non_friend))
         uid_key = str(getattr(extractor, "_xaku_c_user_id", "") or "")
         if uid_key and not is_logged_out:
+            now_ts = time.time()
             with _SAFETY_LOCK:
+                if len(_WARM_ACCESS_CACHE) >= 256:
+                    expired_keys = [
+                        k
+                        for k, (cached_ts, _) in _WARM_ACCESS_CACHE.items()
+                        if (now_ts - cached_ts) >= _WARM_ACCESS_TTL_SECONDS
+                    ]
+                    for k in expired_keys:
+                        _WARM_ACCESS_CACHE.pop(k, None)
+                    while len(_WARM_ACCESS_CACHE) >= 256:
+                        _WARM_ACCESS_CACHE.pop(next(iter(_WARM_ACCESS_CACHE)), None)
                 _WARM_ACCESS_CACHE[(uid_key, profile_base)] = (
-                    time.time(),
+                    now_ts,
                     {
                         "is_locked": bool(is_locked),
                         "has_photo_edges": bool(has_photo_edges),

@@ -772,3 +772,234 @@ def test_delete_and_merge_user_folders(isolated_download_dir: Path, tmp_path: Pa
     assert repo.get_download_task("task-old-1") is None
 
 
+def test_tiktok_aweme_play_urls_and_shared_audio_do_not_collide_across_users(
+    isolated_download_dir: Path,
+) -> None:
+    from xakumedia.downloader.library import unskip_items
+    from xakumedia.models.media import MediaFormatInfo
+
+    shared_audio = MediaFormatInfo(
+        format_id="audio",
+        url="https://sf16-ies-music-sg.tiktokcdn.com/obj/ies-music-sg/shared_song_999888777666.mp3",
+        audio_codec="aac",
+    )
+
+    user_a_skipped = MediaItem(
+        id="tt-a-1",
+        source_url="https://www.tiktok.com/@user_a",
+        post_url="https://www.tiktok.com/@user_a/video/7400000000000000001",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa111&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="user_a",
+        provider="ytdlp",
+        provider_media_id="7400000000000000001",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa111&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+    user_a_unskipped = MediaItem(
+        id="tt-a-2",
+        source_url="https://www.tiktok.com/@user_a",
+        post_url="https://www.tiktok.com/@user_a/video/7400000000000000002",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa222&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="user_a",
+        provider="ytdlp",
+        provider_media_id="7400000000000000002",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=aaa222&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+    brand_new_user_b = MediaItem(
+        id="tt-b-1",
+        source_url="https://www.tiktok.com/@brand_new_b",
+        post_url="https://www.tiktok.com/@brand_new_b/video/7500000000000000099",
+        original_url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=bbb999&lr=tiktok_m",
+        media_type=MediaType.VIDEO,
+        author="brand_new_b",
+        provider="ytdlp",
+        provider_media_id="7500000000000000099",
+        available_formats=[
+            MediaFormatInfo(
+                format_id="tt_play_h264_1024p_0_0",
+                url="https://www.tiktok.com/aweme/v1/play/?faid=1988&file_id=bbb999&lr=tiktok_m",
+                resolution="576p",
+                video_codec="h264",
+            ),
+            shared_audio,
+        ],
+        metadata_extra={"extractor": "TikTok"},
+    )
+
+    record_skipped([user_a_skipped])
+
+    check_batch = [
+        user_a_skipped.model_copy(update={"id": "rescan-a-1"}),
+        user_a_unskipped.model_copy(update={"id": "rescan-a-2"}),
+        brand_new_user_b.model_copy(update={"id": "rescan-b-1"}),
+    ]
+    annotate_items(check_batch)
+
+    assert check_batch[0].library_status == "skipped"
+    assert check_batch[1].library_status is None
+    assert check_batch[2].library_status is None
+
+    removed = unskip_items([check_batch[0]])
+    assert len(removed) == 1
+
+    recheck = check_batch[0].model_copy(update={"library_status": None})
+    annotate_items([recheck])
+    assert recheck.library_status is None
+
+
+def test_album_skip_isolates_single_photo_across_facebook_and_carousels(
+    isolated_download_dir: Path,
+) -> None:
+    """Skipping 1 or 2 photos in an album must skip ONLY those selected photos."""
+    from xakumedia.providers.base import make_media_item, make_post
+
+    # 1. Facebook multi-photo album sharing post_url fb:photo:...&set=pcb...
+    fb_album_url = "https://www.facebook.com/photo/?fbid=122090000000001&set=pcb.999"
+    fb_photos = [
+        make_media_item(
+            provider="gallerydl",
+            source_url="https://www.facebook.com/page1",
+            media_url=f"https://scontent.fna.fbcdn.net/v/t39/fb_photo_unique_{i}_999999.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="",
+            author="page1",
+            provider_media_id=f"12209000000000{i}",
+            attachment_index=i - 1,
+            metadata_extra={"extractor": "facebook"},
+        )
+        for i in range(1, 5)
+    ]
+    make_post(
+        provider="gallerydl",
+        source_url="https://www.facebook.com/page1",
+        post_key="fb-album-999",
+        author="page1",
+        title="FB Album",
+        media_items=fb_photos,
+        post_url=fb_album_url,
+    )
+
+    # 2. Instagram / TikTok carousel where user skips slide index 2 (not index 0)
+    ig_slides = [
+        make_media_item(
+            provider="instagram",
+            source_url="https://www.instagram.com/alice/",
+            media_url=f"https://scontent.cdninstagram.com/v/t51/ig_carousel_unique_{i}_999999.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="",
+            author="alice",
+            provider_media_id=f"3800000000000{i}",
+            attachment_index=i,
+            metadata_extra={"extractor": "instagram"},
+        )
+        for i in range(4)
+    ]
+    make_post(
+        provider="instagram",
+        source_url="https://www.instagram.com/alice/",
+        post_key="ig-carousel-1",
+        author="alice",
+        title="IG Album",
+        media_items=ig_slides,
+        post_url="https://www.instagram.com/p/CarouselOnlyOne/",
+    )
+
+    # 3. Album where distinct photos both have attachment_index=0 and shared post_url
+    shared_idx_photos = [
+        make_media_item(
+            provider="gallerydl",
+            source_url="https://www.facebook.com/page2",
+            media_url="https://scontent.fna.fbcdn.net/v/t39/alpha_unique_photo_111111.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="",
+            author="page2",
+            provider_media_id="222090000000001",
+            attachment_index=0,
+            metadata_extra={"extractor": "facebook"},
+        ),
+        make_media_item(
+            provider="gallerydl",
+            source_url="https://www.facebook.com/page2",
+            media_url="https://scontent.fna.fbcdn.net/v/t39/beta_unique_photo_222222.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="",
+            author="page2",
+            provider_media_id="222090000000002",
+            attachment_index=0,
+            metadata_extra={"extractor": "facebook"},
+        ),
+    ]
+    make_post(
+        provider="gallerydl",
+        source_url="https://www.facebook.com/page2",
+        post_key="fb-shared-idx",
+        author="page2",
+        title="Shared Idx Album",
+        media_items=shared_idx_photos,
+        post_url="https://www.facebook.com/photo/?fbid=222090000000001&set=pcb.888",
+    )
+
+    # Also ensure make_post keeps item.id distinct if provider repeated raw provider_media_id
+    dup_pid_items = [
+        make_media_item(
+            provider="gallerydl",
+            source_url="https://www.facebook.com/page3",
+            media_url=f"https://scontent.fna.fbcdn.net/v/t39/dup_unique_{i}_333333.jpg",
+            media_type=MediaType.IMAGE,
+            post_id="",
+            author="page3",
+            provider_media_id="album_shared_id",
+            attachment_index=i,
+            metadata_extra={"extractor": "facebook"},
+        )
+        for i in range(3)
+    ]
+    make_post(
+        provider="gallerydl",
+        source_url="https://www.facebook.com/page3",
+        post_key="fb-dup-pid",
+        author="page3",
+        title="Dup Pid Album",
+        media_items=dup_pid_items,
+        post_url="https://www.facebook.com/p/DupPidAlbum/",
+    )
+    assert len({it.id for it in dup_pid_items}) == 3
+
+    # Skip ONLY: fb_photos[1], ig_slides[2], shared_idx_photos[0], dup_pid_items[0]
+    record_skipped([fb_photos[1], ig_slides[2], shared_idx_photos[0], dup_pid_items[0]])
+
+    all_checked = [
+        *(it.model_copy(update={"id": f"r-fb-{i}"}) for i, it in enumerate(fb_photos)),
+        *(it.model_copy(update={"id": f"r-ig-{i}"}) for i, it in enumerate(ig_slides)),
+        *(it.model_copy(update={"id": f"r-sh-{i}"}) for i, it in enumerate(shared_idx_photos)),
+        *(it.model_copy(update={"id": f"r-dp-{i}"}) for i, it in enumerate(dup_pid_items)),
+    ]
+    annotate_items(all_checked)
+
+    assert [it.library_status for it in all_checked[0:4]] == [None, "skipped", None, None]
+    assert [it.library_status for it in all_checked[4:8]] == [None, None, "skipped", None]
+    assert [it.library_status for it in all_checked[8:10]] == ["skipped", None]
+    assert [it.library_status for it in all_checked[10:13]] == ["skipped", None, None]
+
+
+
+

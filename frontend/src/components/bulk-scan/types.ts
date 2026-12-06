@@ -74,17 +74,11 @@ export function isItemDownloaded(
   item: DiscoveredMediaItem,
   downloaded: Set<string>
 ): boolean {
-  if (downloaded.has(item.id)) return true;
-  if (item.provider_media_id && downloaded.has(item.provider_media_id)) return true;
-  if (item.original_url && downloaded.has(item.original_url)) return true;
-  return false;
+  return itemKeys(item).some((key) => downloaded.has(key));
 }
 
 export function isItemSkipped(item: DiscoveredMediaItem, skipped: Set<string>): boolean {
-  if (skipped.has(item.id)) return true;
-  if (item.provider_media_id && skipped.has(item.provider_media_id)) return true;
-  if (item.original_url && skipped.has(item.original_url)) return true;
-  return false;
+  return itemKeys(item).some((key) => skipped.has(key));
 }
 
 /** True when a scan item was downloaded or explicitly skipped before. */
@@ -96,7 +90,10 @@ export function isItemHandled(
   return isItemDownloaded(item, downloaded) || isItemSkipped(item, skipped);
 }
 
-/** Stable keys used to remember a handled item locally. */
+/** Stable per-attachment keys used to remember a handled item locally. */
 export function itemKeys(item: DiscoveredMediaItem): string[] {
-  return [item.id, item.provider_media_id ?? "", item.original_url ?? ""].filter(Boolean);
+  const pidKey = item.provider_media_id
+    ? `${item.provider_media_id}#${item.attachment_index ?? 0}`
+    : "";
+  return [item.id, pidKey, item.original_url ?? ""].filter(Boolean);
 }

@@ -42,7 +42,7 @@ from .favorite_cache import (
 
 logger = get_logger("scanning.manager")
 
-MAX_RETAINED_JOBS = 100
+MAX_RETAINED_JOBS = 40
 PROGRESS_INTERVAL_SECONDS = 0.15
 
 
@@ -751,18 +751,18 @@ class ScanManager:
 
     def _trim_locked(self) -> None:
         """Drop the oldest finished jobs once the retention cap is exceeded."""
+        terminal = (ScanStatus.COMPLETED, ScanStatus.CANCELLED, ScanStatus.FAILED)
         while len(self._order) > MAX_RETAINED_JOBS:
-            oldest = self._order[0]
-            job = self._jobs.get(oldest)
-            if job is not None and job.status in (
-                ScanStatus.COMPLETED,
-                ScanStatus.CANCELLED,
-                ScanStatus.FAILED,
-            ):
-                self._order.pop(0)
-                self._jobs.pop(oldest, None)
-            else:
+            evict_idx: int | None = None
+            for idx, jid in enumerate(self._order):
+                job = self._jobs.get(jid)
+                if job is None or job.status in terminal:
+                    evict_idx = idx
+                    break
+            if evict_idx is None:
                 break
+            oldest = self._order.pop(evict_idx)
+            self._jobs.pop(oldest, None)
 
 
 default_scan_manager = ScanManager()

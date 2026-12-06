@@ -73,6 +73,17 @@ _GENERIC_URL_STEMS = {
     "preview",
     "avatar",
     "videoplayback",
+    "play",
+    "download",
+    "watch",
+    "file",
+    "get",
+    "fetch",
+    "proxy",
+    "redirect",
+    "clip",
+    "dl",
+    "view",
 }
 _TRAILING_SLOT_RE = re.compile(r"^(.+):(\d+)$")
 _IG_POST_RE = re.compile(r"^/(?:[^/]+/)?(?:p|reel|reels|tv)/([^/?#]+)", re.IGNORECASE)
@@ -169,6 +180,12 @@ def url_asset_tokens(url: str | None) -> set[str]:
     basename = path.rsplit("/", 1)[-1]
     stem = basename.rsplit(".", 1)[0] if "." in basename else basename
     stem_low = stem.lower()
+    path_low = path.lower()
+    # Query-addressed API playback routes (e.g. TikTok /aweme/v1/play/?file_id=...)
+    # share one host+path across unrelated creators' videos and must never emit
+    # path-only asset tokens.
+    if "/aweme/" in path_low or (parts.query and len(stem) <= 5):
+        return tokens
     if stem_low and stem_low not in _GENERIC_URL_STEMS:
         if host and "googlevideo.com" not in host:
             tokens.add(f"hp:{host}{path}")
@@ -182,7 +199,26 @@ def url_asset_tokens(url: str | None) -> set[str]:
 def _item_candidate_urls(item: MediaItem) -> list[str]:
     urls: list[str] = []
     seen: set[str] = set()
-    for raw in [item.original_url, *(fmt.url or "" for fmt in item.available_formats)]:
+    format_urls: list[str] = []
+    for fmt in item.available_formats:
+        if item.media_type == MediaType.VIDEO:
+            fmt_id_low = (fmt.format_id or "").lower()
+            vcodec_low = (fmt.video_codec or "").lower()
+            acodec_low = (fmt.audio_codec or "").lower()
+            is_audio_only = (
+                fmt_id_low == "audio"
+                or vcodec_low == "none"
+                or (
+                    not fmt.resolution
+                    and not vcodec_low
+                    and ("aac" in acodec_low or "mp4a" in acodec_low or "mp3" in acodec_low)
+                )
+            )
+            if is_audio_only:
+                continue
+        if fmt.url:
+            format_urls.append(fmt.url)
+    for raw in [item.original_url, *format_urls]:
         if raw and raw not in seen:
             seen.add(raw)
             urls.append(raw)
@@ -283,8 +319,9 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
             cache_key = str(path.resolve())
             snapshot = {**data, "items": dict(data["items"])}
             with _MANIFEST_CACHE_LOCK:
-                if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
-                    _MANIFEST_CACHE.clear()
+                while len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+                    oldest = next(iter(_MANIFEST_CACHE))
+                    _MANIFEST_CACHE.pop(oldest, None)
                 _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
         except OSError:
             pass
@@ -491,6 +528,38 @@ def record_skipped(items: Iterable[MediaItem]) -> list[str]:
     return identities
 
 
+def _pop_matching_skipped(
+    data: dict[str, Any],
+    items: list[MediaItem],
+    *,
+    require_global: bool,
+) -> tuple[list[str], list[MediaItem]]:
+    """Pop all matching ``skipped`` entries for ``items`` from one manifest dict."""
+    removed_keys: list[str] = []
+    remaining: list[MediaItem] = []
+    raw_items = data.get("items")
+    if not isinstance(raw_items, dict) or not raw_items:
+        return removed_keys, list(items)
+
+    index = _ManifestIndex(data)
+    for item in items:
+        matched_any_skipped = False
+        while True:
+            matched_key = index.match_key(item, require_global=require_global)
+            if matched_key is None:
+                break
+            entry = raw_items.get(matched_key)
+            if not (isinstance(entry, dict) and entry.get("status") == "skipped"):
+                break
+            raw_items.pop(matched_key, None)
+            removed_keys.append(matched_key)
+            matched_any_skipped = True
+            index = _ManifestIndex(data)
+        if not matched_any_skipped:
+            remaining.append(item)
+    return removed_keys, remaining
+
+
 def unskip_items(items: Iterable[MediaItem]) -> list[str]:
     """Remove ``skipped`` manifest entries so items show as new again."""
     from .layout import destination_directory
@@ -510,47 +579,31 @@ def unskip_items(items: Iterable[MediaItem]) -> list[str]:
         try:
             with _dir_lock(directory):
                 data = load_manifest(directory)
-                changed = False
-                for item in dir_items:
-                    matched_key = _find_manifest_entry_key(data, item)
-                    if matched_key is None:
-                        unmatched.append(item)
-                        continue
-                    entry = data["items"].get(matched_key)
-                    if isinstance(entry, dict) and entry.get("status") == "skipped":
-                        data["items"].pop(matched_key, None)
-                        removed.append(matched_key)
-                        changed = True
-                if changed:
+                popped, rem = _pop_matching_skipped(data, dir_items, require_global=False)
+                if popped:
+                    for key in popped:
+                        if key not in removed:
+                            removed.append(key)
                     _write_manifest(directory, data)
+                unmatched.extend(rem)
         except Exception as exc:
             logger.warning(f"Could not unskip media in library manifest: {exc}")
 
     if unmatched:
-        # Also remove skipped records stored inside moved/nested child-folder manifests.
+        # Also remove skipped records stored inside moved/nested/duplicate child-folder manifests.
         checked_dirs = set(by_directory.keys())
         for folder in _discover_manifest_dirs(default_config.download_dir):
-            if folder in checked_dirs or not unmatched:
+            if folder in checked_dirs:
                 continue
             try:
                 with _dir_lock(folder):
                     data = load_manifest(folder)
-                    index = _ManifestIndex(data)
-                    still_unmatched: list[MediaItem] = []
-                    changed = False
-                    for item in unmatched:
-                        matched_key = index.match_key(item, require_global=True)
-                        if matched_key is None:
-                            still_unmatched.append(item)
-                            continue
-                        entry = data["items"].get(matched_key)
-                        if isinstance(entry, dict) and entry.get("status") == "skipped":
-                            data["items"].pop(matched_key, None)
-                            removed.append(matched_key)
-                            changed = True
-                    if changed:
+                    popped, _ = _pop_matching_skipped(data, unmatched, require_global=True)
+                    if popped:
+                        for key in popped:
+                            if key not in removed:
+                                removed.append(key)
                         _write_manifest(folder, data)
-                    unmatched = still_unmatched
             except Exception as exc:
                 logger.warning(f"Could not unskip media in child library manifest: {exc}")
     return removed
@@ -669,14 +722,42 @@ class _ManifestIndex:
         prev_entry = self.items.get(prev) or {}
         cur_entry = self.items.get(item_key) or {}
         # Keep unique when pids match; clear to None when distinct slides share one post.
-        if (
-            prev_entry.get("provider_media_id") != cur_entry.get("provider_media_id")
-            and (prev_entry.get("attachment_index") or 0)
-            != (cur_entry.get("attachment_index") or 0)
+        if prev_entry.get("provider_media_id") != cur_entry.get("provider_media_id") or (
+            (prev_entry.get("attachment_index") or 0) != (cur_entry.get("attachment_index") or 0)
         ):
             table[lookup_key] = None
         elif self._is_downloaded(item_key) and not self._is_downloaded(prev):
             table[lookup_key] = item_key
+
+    @staticmethod
+    def _numeric_pid_base(pid: Any) -> str | None:
+        base = _pid_base(str(pid)) if pid else None
+        if base and base.isdigit() and len(base) >= 5:
+            return base
+        return None
+
+    def _same_numeric_pid_base(self, entry_key: str, item: MediaItem) -> bool:
+        entry = self.items.get(entry_key) or {}
+        e_base = self._numeric_pid_base(entry.get("provider_media_id"))
+        i_base = self._numeric_pid_base(item.provider_media_id)
+        return bool(e_base and i_base and e_base == i_base)
+
+    def _entry_conflicts_for_post_fallback(self, entry_key: str, item: MediaItem) -> bool:
+        """Return True when manifest entry and scanned item clearly represent distinct assets."""
+        entry = self.items.get(entry_key) or {}
+        e_base = self._numeric_pid_base(entry.get("provider_media_id"))
+        i_base = self._numeric_pid_base(item.provider_media_id)
+        if e_base and i_base and e_base != i_base:
+            return True
+
+        e_url = entry.get("original_url")
+        i_url = item.original_url
+        if isinstance(e_url, str) and e_url and isinstance(i_url, str) and i_url:
+            e_stems = {t for t in url_asset_tokens(e_url) if t.startswith("stem:")}
+            i_stems = {t for t in url_asset_tokens(i_url) if t.startswith("stem:")}
+            if e_stems and i_stems and e_stems.isdisjoint(i_stems):
+                return True
+        return False
 
     def match_key(self, item: MediaItem, *, require_global: bool = False) -> str | None:
         ident = media_identity(item)
@@ -725,11 +806,15 @@ class _ManifestIndex:
         post_key = canonical_single_post_key(item.post_url)
         if post_key:
             hit = self.by_post_slot.get((target_kind, post_key, target_idx))
-            if hit:
+            if hit and not self._entry_conflicts_for_post_fallback(hit, item):
                 return hit
-            if target_idx == 0 or post_key.startswith("fb:photo:"):
-                u_hit = self.by_post_unique.get((target_kind, post_key))
-                if u_hit:
+            u_hit = self.by_post_unique.get((target_kind, post_key))
+            if u_hit and not self._entry_conflicts_for_post_fallback(u_hit, item):
+                u_entry = self.items.get(u_hit) or {}
+                u_idx = int(u_entry.get("attachment_index") or 0)
+                if (target_idx == 0 and u_idx == 0) or self._same_numeric_pid_base(
+                    u_hit, item
+                ):
                     return u_hit
 
         return None

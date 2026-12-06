@@ -401,3 +401,34 @@ def test_stage_progress_tracker_monotonic_until_completion(fake_manager, monkeyp
     gate.set()
     finished = _wait_for(manager, job["job_id"], lambda data: data["status"] == "completed")
     assert finished["progress"]["percent"] == 100
+
+
+def test_scan_manager_trim_evicts_finished_jobs_even_when_oldest_running(fake_manager) -> None:
+    """Retained finished scan jobs must evict cleanly past cap even if index 0 is running."""
+    from xakumedia.models.post import ScanStatus
+    from xakumedia.scanning.manager import MAX_RETAINED_JOBS, ScanJob
+
+    manager, _ = fake_manager
+    with manager._lock:
+        running = ScanJob(
+            job_id="active-oldest",
+            url="https://example.com/live",
+            status=ScanStatus.RUNNING,
+        )
+        manager._jobs[running.job_id] = running
+        manager._order.append(running.job_id)
+
+        for idx in range(MAX_RETAINED_JOBS + 5):
+            done_job = ScanJob(
+                job_id=f"done-{idx}",
+                url=f"https://example.com/{idx}",
+                status=ScanStatus.COMPLETED,
+            )
+            manager._jobs[done_job.job_id] = done_job
+            manager._order.append(done_job.job_id)
+
+        manager._trim_locked()
+        assert len(manager._order) == MAX_RETAINED_JOBS
+        assert "active-oldest" in manager._jobs
+        assert "done-0" not in manager._jobs
+

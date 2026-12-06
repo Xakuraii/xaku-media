@@ -309,6 +309,7 @@ async function fetchRemoteStreamViaNode(
       | { kind: "response"; response: Response }
     >((resolve, reject) => {
       const client = parsedTarget.protocol === "https:" ? https : http;
+      let activeIncoming: http.IncomingMessage | null = null;
       const req = client.request(
         parsedTarget,
         {
@@ -317,6 +318,7 @@ async function fetchRemoteStreamViaNode(
           timeout: 15000,
         },
         (incoming) => {
+          activeIncoming = incoming;
           const status = incoming.statusCode || 502;
           const location = incoming.headers.location;
           if (location && [301, 302, 303, 307, 308].includes(status)) {
@@ -359,6 +361,9 @@ async function fetchRemoteStreamViaNode(
       );
 
       const onAbort = () => {
+        if (activeIncoming && !activeIncoming.destroyed) {
+          activeIncoming.destroy();
+        }
         req.destroy(new Error("Preview request aborted"));
       };
       if (signal) {
@@ -430,7 +435,7 @@ function notifyLibraryChanged(): void {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("library:changed");
     }
-  }, 650);
+  }, 900);
 }
 
 function startLibraryWatcher(downloadDir: string | null | undefined): void {
@@ -455,7 +460,16 @@ function startLibraryWatcher(downloadDir: string | null | undefined): void {
     libraryWatcher = fs.watch(resolved, { recursive: true }, (_eventType, filename) => {
       if (typeof filename === "string") {
         const lower = filename.toLowerCase();
-        if (lower.endsWith(".part") || lower.endsWith(".tmp")) return;
+        const base = path.basename(lower);
+        if (
+          lower.endsWith(".part") ||
+          lower.endsWith(".tmp") ||
+          lower.endsWith(".crdownload") ||
+          lower.endsWith("~") ||
+          base.startsWith(".")
+        ) {
+          return;
+        }
       }
       notifyLibraryChanged();
     });
@@ -647,7 +661,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("python:listScanJobs", async (_event, limit?: number) => {
-    return pythonBridge.sendRequest("list_scan_jobs", { limit });
+    return pythonBridge.sendRequest("list_scan_jobs", { limit }, 45000);
   });
 
   ipcMain.handle("python:getScanPosts", async (_event, scanId: string) => {
@@ -655,7 +669,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("python:getLibraryStats", async () => {
-    return pythonBridge.sendRequest("get_library_stats");
+    return pythonBridge.sendRequest("get_library_stats", {}, 45000);
   });
 
   ipcMain.handle("python:getProviderCapabilities", async (_event, url: string) => {
