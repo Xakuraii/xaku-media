@@ -349,9 +349,17 @@ def make_post(
 ) -> Post:
     """Build a post whose id is stable across scans."""
     post_id = stable_id("post", provider, post_key)
-    for item in media_items:
+    seen_item_ids: set[str] = set()
+    for idx, item in enumerate(media_items):
         item.post_id = post_id
         item.post_url = post_url
+        if item.id in seen_item_ids:
+            item.id = media_identity(
+                provider,
+                f"{item.provider_media_id or item.id}:{idx}",
+                item.original_url,
+            )
+        seen_item_ids.add(item.id)
     return Post(
         id=post_id,
         provider=provider,

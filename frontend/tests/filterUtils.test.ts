@@ -6,6 +6,7 @@ import {
   resolveItemFileSizeBytes,
   type ReviewFilterOptions,
 } from "../src/components/bulk-scan/filterUtils";
+import { isItemSkipped, itemKeys } from "../src/components/bulk-scan/types";
 
 function makeItem(
   overrides: Partial<DiscoveredMediaItem> & { id: string }
@@ -142,4 +143,25 @@ test("Review filters compose together cleanly", () => {
   assert.equal(itemMatchesReviewFilter(target, opts), true);
   assert.equal(itemMatchesReviewFilter(longButSmall, opts), false);
   assert.equal(itemMatchesReviewFilter(largeButShort, opts), false);
+});
+
+test("itemKeys and isItemSkipped isolate album siblings sharing provider_media_id", () => {
+  const slide0 = makeItem({
+    id: "item-album-0",
+    media_type: "image",
+    provider_media_id: "shared_album_id",
+    attachment_index: 0,
+    original_url: "https://cdn.example.com/album_0.jpg",
+  });
+  const slide1 = makeItem({
+    id: "item-album-1",
+    media_type: "image",
+    provider_media_id: "shared_album_id",
+    attachment_index: 1,
+    original_url: "https://cdn.example.com/album_1.jpg",
+  });
+
+  const skipped = new Set(itemKeys(slide0));
+  assert.equal(isItemSkipped(slide0, skipped), true);
+  assert.equal(isItemSkipped(slide1, skipped), false);
 });

@@ -319,8 +319,9 @@ def _write_manifest(directory: Path | str, data: dict[str, Any]) -> None:
             cache_key = str(path.resolve())
             snapshot = {**data, "items": dict(data["items"])}
             with _MANIFEST_CACHE_LOCK:
-                if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
-                    _MANIFEST_CACHE.clear()
+                while len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_DIRS:
+                    oldest = next(iter(_MANIFEST_CACHE))
+                    _MANIFEST_CACHE.pop(oldest, None)
                 _MANIFEST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, snapshot)
         except OSError:
             pass
@@ -721,14 +722,42 @@ class _ManifestIndex:
         prev_entry = self.items.get(prev) or {}
         cur_entry = self.items.get(item_key) or {}
         # Keep unique when pids match; clear to None when distinct slides share one post.
-        if (
-            prev_entry.get("provider_media_id") != cur_entry.get("provider_media_id")
-            and (prev_entry.get("attachment_index") or 0)
-            != (cur_entry.get("attachment_index") or 0)
+        if prev_entry.get("provider_media_id") != cur_entry.get("provider_media_id") or (
+            (prev_entry.get("attachment_index") or 0) != (cur_entry.get("attachment_index") or 0)
         ):
             table[lookup_key] = None
         elif self._is_downloaded(item_key) and not self._is_downloaded(prev):
             table[lookup_key] = item_key
+
+    @staticmethod
+    def _numeric_pid_base(pid: Any) -> str | None:
+        base = _pid_base(str(pid)) if pid else None
+        if base and base.isdigit() and len(base) >= 5:
+            return base
+        return None
+
+    def _same_numeric_pid_base(self, entry_key: str, item: MediaItem) -> bool:
+        entry = self.items.get(entry_key) or {}
+        e_base = self._numeric_pid_base(entry.get("provider_media_id"))
+        i_base = self._numeric_pid_base(item.provider_media_id)
+        return bool(e_base and i_base and e_base == i_base)
+
+    def _entry_conflicts_for_post_fallback(self, entry_key: str, item: MediaItem) -> bool:
+        """Return True when manifest entry and scanned item clearly represent distinct assets."""
+        entry = self.items.get(entry_key) or {}
+        e_base = self._numeric_pid_base(entry.get("provider_media_id"))
+        i_base = self._numeric_pid_base(item.provider_media_id)
+        if e_base and i_base and e_base != i_base:
+            return True
+
+        e_url = entry.get("original_url")
+        i_url = item.original_url
+        if isinstance(e_url, str) and e_url and isinstance(i_url, str) and i_url:
+            e_stems = {t for t in url_asset_tokens(e_url) if t.startswith("stem:")}
+            i_stems = {t for t in url_asset_tokens(i_url) if t.startswith("stem:")}
+            if e_stems and i_stems and e_stems.isdisjoint(i_stems):
+                return True
+        return False
 
     def match_key(self, item: MediaItem, *, require_global: bool = False) -> str | None:
         ident = media_identity(item)
@@ -777,11 +806,15 @@ class _ManifestIndex:
         post_key = canonical_single_post_key(item.post_url)
         if post_key:
             hit = self.by_post_slot.get((target_kind, post_key, target_idx))
-            if hit:
+            if hit and not self._entry_conflicts_for_post_fallback(hit, item):
                 return hit
-            if target_idx == 0 or post_key.startswith("fb:photo:"):
-                u_hit = self.by_post_unique.get((target_kind, post_key))
-                if u_hit:
+            u_hit = self.by_post_unique.get((target_kind, post_key))
+            if u_hit and not self._entry_conflicts_for_post_fallback(u_hit, item):
+                u_entry = self.items.get(u_hit) or {}
+                u_idx = int(u_entry.get("attachment_index") or 0)
+                if (target_idx == 0 and u_idx == 0) or self._same_numeric_pid_base(
+                    u_hit, item
+                ):
                     return u_hit
 
         return None

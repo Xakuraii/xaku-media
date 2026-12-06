@@ -219,6 +219,10 @@ export function useScanJobs() {
     if (!q || !q.active || q.currentJobId !== jobId) return;
     if (handledQueueJobsRef.current.has(jobId)) return;
     handledQueueJobsRef.current.add(jobId);
+    if (handledQueueJobsRef.current.size > 150) {
+      const oldest = handledQueueJobsRef.current.values().next().value;
+      if (oldest) handledQueueJobsRef.current.delete(oldest);
+    }
 
     const curTarget = q.targets[q.currentIndex];
     q.completedCount += 1;
@@ -356,6 +360,10 @@ export function useScanJobs() {
     offs.push(
       api.onScanFinished?.((data) => {
         finishedEventsRef.current.set(data.job_id, data);
+        if (finishedEventsRef.current.size > 150) {
+          const oldestKey = finishedEventsRef.current.keys().next().value;
+          if (oldestKey) finishedEventsRef.current.delete(oldestKey);
+        }
         setJobs((prev) => {
           const entry = prev[data.job_id];
           if (!entry) return prev;
@@ -407,8 +415,17 @@ export function useScanJobs() {
         .catch(() => undefined);
     }, 2000);
     let effectDisposed = false;
+    let refreshInFlight = false;
+    let refreshPending = false;
+    let jobsRefreshTimer: number | null = null;
+
     const refreshJobs = async () => {
-      if (!api?.listScanJobs) return;
+      if (!api?.listScanJobs || effectDisposed) return;
+      if (refreshInFlight) {
+        refreshPending = true;
+        return;
+      }
+      refreshInFlight = true;
       try {
         const result = await api.listScanJobs(20);
         if (effectDisposed) return;
@@ -438,19 +455,35 @@ export function useScanJobs() {
         });
       } catch {
         // ignore transient refresh failures
+      } finally {
+        refreshInFlight = false;
+        if (refreshPending && !effectDisposed) {
+          refreshPending = false;
+          scheduleRefreshJobs(350);
+        }
       }
+    };
+
+    const scheduleRefreshJobs = (delayMs = 550) => {
+      if (effectDisposed) return;
+      if (jobsRefreshTimer !== null) {
+        window.clearTimeout(jobsRefreshTimer);
+      }
+      jobsRefreshTimer = window.setTimeout(() => {
+        jobsRefreshTimer = null;
+        void refreshJobs();
+      }, delayMs);
     };
 
     offs.push(
       api.onLibraryChanged?.(() => {
         scheduleRefreshStats();
-        void refreshJobs();
+        scheduleRefreshJobs(600);
       }) ?? (() => undefined)
     );
     offs.push(
       api.onDownloadCompleted?.(() => {
         scheduleRefreshStats();
-        void refreshJobs();
       }) ?? (() => undefined)
     );
 
@@ -460,6 +493,10 @@ export function useScanJobs() {
     return () => {
       effectDisposed = true;
       window.clearInterval(watchdogTimer);
+      if (jobsRefreshTimer !== null) {
+        window.clearTimeout(jobsRefreshTimer);
+        jobsRefreshTimer = null;
+      }
       if (statsTimerRef.current !== null) {
         window.clearTimeout(statsTimerRef.current);
         statsTimerRef.current = null;

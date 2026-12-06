@@ -117,6 +117,10 @@ def close_cached_connections() -> None:
         _pooled_connections.clear()
     for conn in conns:
         try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        except sqlite3.Error:
+            pass
+        try:
             conn.close()
         except sqlite3.Error:
             pass
@@ -196,5 +200,9 @@ def ensure_database_initialized(db_path: Path | str | None = None) -> None:
     conn = get_db_connection(db_path)
     try:
         init_schema(conn)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        except sqlite3.Error:
+            pass
     finally:
         conn.close()

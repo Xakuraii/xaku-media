@@ -257,7 +257,14 @@ export function BulkScanView({
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [prefillUrl, onPrefillConsumed]);
 
+  const refreshDownloadedInFlightRef = useRef(false);
+  const refreshDownloadedPendingRef = useRef(false);
   const refreshDownloaded = useCallback(async () => {
+    if (refreshDownloadedInFlightRef.current) {
+      refreshDownloadedPendingRef.current = true;
+      return;
+    }
+    refreshDownloadedInFlightRef.current = true;
     try {
       const result = await window.api?.getDownloadTasks?.(undefined, 500);
       const next = new Set<string>();
@@ -266,18 +273,22 @@ export function BulkScanView({
         const item = task.media_item;
         if (!item) continue;
         itemKeys(item).forEach((key) => next.add(key));
-        if (item.id) next.add(item.id);
-        if (item.provider_media_id) next.add(item.provider_media_id);
-        if (item.original_url) next.add(item.original_url);
       }
       setCompletedTaskKeys(next);
     } catch {
       // Non-fatal; "select new" will just be conservative.
+    } finally {
+      refreshDownloadedInFlightRef.current = false;
+      if (refreshDownloadedPendingRef.current) {
+        refreshDownloadedPendingRef.current = false;
+        void refreshDownloaded();
+      }
     }
   }, []);
 
   useEffect(() => {
     void refreshDownloaded();
+    let libraryRefreshTimer: number | null = null;
     const offDownload = window.api?.onDownloadCompleted?.((completedTask) => {
       const item = completedTask?.media_item;
       if (!item) {
@@ -285,9 +296,7 @@ export function BulkScanView({
         return;
       }
       markItemsStatus([item], "downloaded");
-      const keys = [item.id, item.provider_media_id, item.original_url, ...itemKeys(item)].filter(
-        (k): k is string => Boolean(k)
-      );
+      const keys = itemKeys(item);
       if (keys.length === 0) return;
       setCompletedTaskKeys((prev) => {
         if (keys.every((k) => prev.has(k))) return prev;
@@ -297,9 +306,18 @@ export function BulkScanView({
       });
     });
     const offLibrary = window.api?.onLibraryChanged?.(() => {
-      void refreshDownloaded();
+      if (libraryRefreshTimer !== null) {
+        window.clearTimeout(libraryRefreshTimer);
+      }
+      libraryRefreshTimer = window.setTimeout(() => {
+        libraryRefreshTimer = null;
+        void refreshDownloaded();
+      }, 750);
     });
     return () => {
+      if (libraryRefreshTimer !== null) {
+        window.clearTimeout(libraryRefreshTimer);
+      }
       offDownload?.();
       offLibrary?.();
     };
