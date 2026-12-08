@@ -28,7 +28,7 @@ from ..models.media import MediaItem
 from ..models.post import ScanOptions
 from ..models.source import IncrementalScanResult, RescanAllSummary, SavedSource
 from ..models.url import ClassifiedUrl
-from ..providers.base import canonical_rate_limit_key
+from ..providers.base import canonical_rate_limit_key, decode_url_text
 from ..providers.registry import resolve_provider
 from ..scanners.direct import classify_direct_url
 from ..utils.security import validate_url_security
@@ -93,7 +93,8 @@ def _is_usable_avatar_url(url: str | None) -> bool:
 
 def _clean_author(author: str | None, fallback: str | None = None) -> str | None:
     if isinstance(author, str):
-        stripped = author.strip().lstrip("@")
+        decoded = decode_url_text(author) or author
+        stripped = decoded.strip().lstrip("@")
         if stripped and stripped.lower() not in ("gallery", "unknown", "none", "user"):
             return stripped
     return fallback
@@ -147,7 +148,8 @@ def infer_source_identity(url: str) -> tuple[str | None, str | None]:
             "profile.php",
         ):
             author = first.lstrip("@")
-    return platform, author or None
+    decoded_author = (decode_url_text(author) or author or "").strip().lstrip("@")
+    return platform, decoded_author or None
 
 
 def _lookup_cached_avatar(repo: MediaRepository, url: str, author: str | None) -> str | None:

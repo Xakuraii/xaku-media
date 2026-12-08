@@ -1114,20 +1114,25 @@ class DownloadManager:
         codec = (fmt.audio_codec or "").lower()
         return bool(codec and codec != "none")
 
-    def _best_audio_format(self, media_item: MediaItem) -> MediaFormatInfo | None:
+    def _best_audio_format(
+        self,
+        media_item: MediaItem,
+        *,
+        target_container: str | None = None,
+    ) -> MediaFormatInfo | None:
         """Pick the highest-quality audio-only stream with a direct URL."""
-        codec_rank = {
-            "flac": 7,
-            "alac": 7,
-            "wav": 6,
-            "opus": 5,
-            "vorbis": 4,
-            "aac": 4,
-            "mp4a": 4,
-            "mp3": 3,
-            "ac3": 2,
-            "eac3": 2,
-        }
+        codec_prefixes = (
+            ("flac", 7),
+            ("alac", 7),
+            ("wav", 6),
+            ("opus", 5),
+            ("vorbis", 4),
+            ("aac", 4),
+            ("mp4a", 4),
+            ("mp3", 3),
+            ("ac3", 2),
+            ("eac3", 2),
+        )
         candidates = [
             fmt
             for fmt in media_item.available_formats
@@ -1137,13 +1142,34 @@ class DownloadManager:
         ]
         if not candidates:
             return None
-        candidates.sort(
-            key=lambda fmt: (
-                codec_rank.get((fmt.audio_codec or "").lower(), 1),
+
+        target = (target_container or "").lower().lstrip(".")
+
+        def _rank(fmt: MediaFormatInfo) -> tuple[int, int, int, int]:
+            codec = (fmt.audio_codec or "").lower()
+            container = (fmt.container or "").lower().lstrip(".")
+            fmt_id = (fmt.format_id or "").lower()
+            base_rank = 1
+            for prefix, score in codec_prefixes:
+                if codec == prefix or codec.startswith(prefix):
+                    base_rank = score
+                    break
+            container_fit = 0
+            if target in ("mp4", "mov", "m4v"):
+                if codec.startswith(("aac", "mp4a")) or container in ("m4a", "mp4"):
+                    container_fit = 2
+            elif target == "webm":
+                if codec.startswith(("opus", "vorbis")) or container == "webm":
+                    container_fit = 2
+            not_drc = 0 if "-drc" in fmt_id or fmt_id.endswith("drc") else 1
+            return (
+                base_rank,
+                not_drc,
+                container_fit,
                 fmt.filesize_bytes or 0,
-            ),
-            reverse=True,
-        )
+            )
+
+        candidates.sort(key=_rank, reverse=True)
         return candidates[0]
 
     def _best_muxed_format(
@@ -1194,7 +1220,12 @@ class DownloadManager:
             and self._format_has_video(selected)
             and not self._format_has_audio(selected)
         ):
-            audio_format = self._best_audio_format(media_item)
+            target_container = self._desired_video_container(media_item) or (
+                selected.container if selected else None
+            )
+            audio_format = self._best_audio_format(
+                media_item, target_container=target_container
+            )
             if audio_format and audio_format.url:
                 return (
                     selected,

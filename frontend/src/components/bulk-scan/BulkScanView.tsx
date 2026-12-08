@@ -25,6 +25,7 @@ import { useScanSelection } from "./useScanSelection";
 import {
   chooseFormat,
   countPosts,
+  decodePercentText,
   filterPosts,
   formatScanSourceLabel,
   orderItemsOldestFirst,
@@ -503,7 +504,7 @@ export function BulkScanView({
 
   const pickSourceDetailsFromPosts = (url: string, posts: ScanPost[]) => {
     const cleanAuthor = (raw?: string | null) => {
-      const trimmed = (raw || "").trim().replace(/^@/, "");
+      const trimmed = decodePercentText(raw).trim().replace(/^@/, "");
       if (!trimmed || ["gallery", "unknown", "none", "user"].includes(trimmed.toLowerCase())) {
         return null;
       }
@@ -532,7 +533,7 @@ export function BulkScanView({
             seg.toLowerCase()
           )
         ) {
-          return seg.replace(/^@/, "");
+          return cleanAuthor(seg);
         }
       } catch {
         // ignore invalid url

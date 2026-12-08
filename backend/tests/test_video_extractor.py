@@ -192,3 +192,108 @@ def test_extract_video_info_mocked() -> None:
 def test_extract_video_info_ssrf_blocked() -> None:
     with pytest.raises(SSRFBlockedError):
         extract_video_info("http://127.0.0.1/internal_video.mp4")
+
+
+def test_normalize_formats_drops_hls_playlists_when_direct_streams_exist() -> None:
+    raw = [
+        {
+            "format_id": "299",
+            "ext": "mp4",
+            "protocol": "https",
+            "height": 1080,
+            "width": 1920,
+            "vcodec": "avc1.64002A",
+            "acodec": "none",
+            "filesize": 120_000_000,
+            "url": "https://rr2.googlevideo.com/videoplayback?itag=299",
+        },
+        {
+            "format_id": "312",
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "height": 1080,
+            "width": 1920,
+            "vcodec": "avc1.64002A",
+            "acodec": "none",
+            "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/312",
+        },
+        {
+            "format_id": "140",
+            "ext": "m4a",
+            "protocol": "https",
+            "vcodec": "none",
+            "acodec": "mp4a.40.2",
+            "filesize": 4_000_000,
+            "url": "https://rr2.googlevideo.com/videoplayback?itag=140",
+        },
+    ]
+    formats = normalize_formats(raw)
+    assert [f.format_id for f in formats] == ["299", "140"]
+
+    hls_only = normalize_formats([raw[1]])
+    assert [f.format_id for f in hls_only] == ["312"]
+
+
+def test_youtube_international_handle_decoding_and_audio_preference() -> None:
+    from xakumedia.downloader.manager import DownloadManager
+    from xakumedia.models.media import MediaFormatInfo, MediaItem
+    from xakumedia.providers.platforms.youtube import YouTubeProvider
+    from xakumedia.sources.rescan import infer_source_identity
+
+    yt = YouTubeProvider()
+    opts = yt._base_opts()
+    assert opts["extractor_args"]["youtube"]["player_client"] == ["default", "android_vr"]
+
+    cn_cls = yt.classify("https://www.youtube.com/@%E4%B8%AD%E6%96%87%E6%B5%8B%E8%AF%95")
+    assert cn_cls.author_hint == "中文测试"
+    assert cn_cls.title_hint == "中文测试"
+
+    plat, author = infer_source_identity("https://www.youtube.com/@%E1%9E%81%E1%9F%92%E1%9E%98%E1%9F%82%E1%9E%9A")
+    assert plat == "Youtube"
+    assert author == "ខ្មែរ"
+
+    item = MediaItem(
+        source_url="https://www.youtube.com/shorts/abc",
+        original_url="https://www.youtube.com/shorts/abc",
+        media_type=MediaType.VIDEO,
+        available_formats=[
+            MediaFormatInfo(
+                format_id="137",
+                container="mp4",
+                video_codec="avc1.640028",
+                audio_codec=None,
+                height=1080,
+                width=1920,
+                requires_merge=True,
+                url="https://example.com/137.mp4",
+            ),
+            MediaFormatInfo(
+                format_id="251-drc",
+                container="webm",
+                video_codec=None,
+                audio_codec="opus",
+                filesize_bytes=3_500_000,
+                url="https://example.com/251drc.webm",
+            ),
+            MediaFormatInfo(
+                format_id="251",
+                container="webm",
+                video_codec=None,
+                audio_codec="opus",
+                filesize_bytes=3_400_000,
+                url="https://example.com/251.webm",
+            ),
+            MediaFormatInfo(
+                format_id="140",
+                container="m4a",
+                video_codec=None,
+                audio_codec="mp4a.40.2",
+                filesize_bytes=3_450_000,
+                url="https://example.com/140.m4a",
+            ),
+        ],
+    )
+    dm = DownloadManager()
+    audio = dm._best_audio_format(item, target_container="mp4")
+    assert audio is not None
+    assert audio.format_id == "251"

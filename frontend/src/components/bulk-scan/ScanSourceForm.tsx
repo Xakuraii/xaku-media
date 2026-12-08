@@ -1,5 +1,6 @@
 import { Bookmark, Loader2, Search } from "lucide-react";
 import type { RefObject } from "react";
+import { decodeNonAsciiUri } from "./utils";
 
 interface ScanSourceFormProps {
   input: string;
@@ -61,7 +62,8 @@ export function ScanSourceForm({
         onDrop={(event) => {
           event.preventDefault();
           onDragStateChange(false);
-          const text = event.dataTransfer.getData("text/plain");
+          const raw = event.dataTransfer.getData("text/plain");
+          const text = raw ? decodeNonAsciiUri(raw) : "";
           if (text) onInputChange(input ? `${input}\n${text}` : text);
         }}
         className={`relative rounded-lg border ${dragging ? "border-accent bg-accent/5" : "border-hairline bg-page"} transition-colors`}
@@ -70,6 +72,18 @@ export function ScanSourceForm({
           ref={inputRef}
           value={input}
           onChange={(event) => onInputChange(event.target.value)}
+          onPaste={(event) => {
+            const pasted = event.clipboardData?.getData("text/plain");
+            if (!pasted) return;
+            const decoded = decodeNonAsciiUri(pasted);
+            if (decoded === pasted) return;
+            event.preventDefault();
+            const target = event.currentTarget;
+            const start = target.selectionStart ?? input.length;
+            const end = target.selectionEnd ?? start;
+            const nextValue = input.slice(0, start) + decoded + input.slice(end);
+            onInputChange(nextValue);
+          }}
           onKeyDown={(event) => {
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
               event.preventDefault();

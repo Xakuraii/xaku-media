@@ -54,6 +54,7 @@ from .base import (
     PageCallback,
     TotalCallback,
     WarningCallback,
+    decode_url_text,
     extract_published_timestamp,
     host_of,
     lookup_cookie_profile,
@@ -437,7 +438,7 @@ class GalleryDlProvider(BaseProvider):
             domain=parts.netloc,
             author_hint=None,
             title_hint=(
-                parts.path.strip("/").split("/")[-1]
+                decode_url_text(parts.path.strip("/").split("/")[-1])
                 if parts.path.strip("/")
                 else parts.netloc
             ),

@@ -59,9 +59,47 @@ const GENERIC_SCAN_NAMES = new Set([
   "profile.php",
 ]);
 
+/**
+ * Decode percent-encoded UTF-8 sequences in handles, titles, and URL segments
+ * into readable Unicode across all languages (Chinese, Japanese, Korean, Khmer,
+ * Arabic, Cyrillic, etc.), safely preserving any literal `%` characters.
+ */
+export function decodePercentText(raw?: string | null): string {
+  if (!raw) return "";
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
+}
+
+/**
+ * Decode UTF-8 non-ASCII percent sequences inside a URL (such as `@%E4%B8%AD%E6%96%87`)
+ * so international channel/user handles read cleanly when pasted or displayed,
+ * without altering ASCII reserved escapes (`%2F`, `%3F`, `%26`, `%20`, etc.).
+ */
+export function decodeNonAsciiUri(url: string): string {
+  if (!url || !url.includes("%")) return url;
+  return url.replace(/(?:%[89a-fA-F][0-9a-fA-F](?:%[0-9a-fA-F]{2})*)+/g, (seq) => {
+    try {
+      const decoded = decodeURIComponent(seq);
+      return /[^\x00-\x7f]/.test(decoded) ? decoded : seq;
+    } catch {
+      return seq;
+    }
+  });
+}
+
 function cleanCandidateName(raw?: string | null): string | null {
   if (!raw) return null;
-  let cleaned = raw.trim().replace(/\s*\(profile\)$/i, "").trim();
+  let cleaned = decodePercentText(raw).trim().replace(/\s*\(profile\)$/i, "").trim();
   if (!cleaned) return null;
   if (/^https?:\/\//i.test(cleaned)) return null;
   const bare = cleaned.replace(/^@/, "").toLowerCase();
@@ -253,7 +291,15 @@ export function chooseFormat(
   // Only formats with a direct URL can be downloaded. Providers occasionally
   // omit URLs; fall back to the raw list so cards still show useful metadata.
   const downloadable = formats.filter((format) => Boolean(format.url));
-  const pool = downloadable.length > 0 ? downloadable : formats;
+  const nonPlaylist = downloadable.filter(
+    (format) => !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(format.url || "")
+  );
+  const pool =
+    nonPlaylist.length > 0
+      ? nonPlaylist
+      : downloadable.length > 0
+        ? downloadable
+        : formats;
 
   if (item.media_type === "video") {
     const pref = (preferredResolution || "").toLowerCase();

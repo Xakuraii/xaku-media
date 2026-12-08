@@ -29,6 +29,7 @@ import {
 import {
   avatarThumbFor,
   chooseFormat,
+  decodePercentText,
   formatBytes,
   hostOf,
   partitionImagePosts,
@@ -42,7 +43,7 @@ const VIDEO_PAGE_SIZE = 120;
 const GROUP_MEDIA_PAGE_SIZE = 12;
 
 function cleanCreatorHandle(raw?: string | null): string | null {
-  const trimmed = (raw || "").trim().replace(/^@/, "");
+  const trimmed = decodePercentText(raw).trim().replace(/^@/, "");
   if (!trimmed || ["gallery", "unknown", "none", "user"].includes(trimmed.toLowerCase())) {
     return null;
   }

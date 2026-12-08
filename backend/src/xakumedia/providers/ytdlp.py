@@ -44,6 +44,7 @@ from .base import (
     CookieAttemptWarnings,
     PageCallback,
     TotalCallback,
+    decode_url_text,
     extract_published_timestamp,
     host_of,
     lookup_cookie_profile,
@@ -236,10 +237,10 @@ def author_hint(url: str) -> str | None:
     parts = urlsplit(url)
     match = re.match(r"^/@([^/]+)", parts.path)
     if match:
-        return match.group(1)
+        return decode_url_text(match.group(1))
     match = re.match(r"^/(?:channel|c|user)/([^/]+)", parts.path)
     if match:
-        return match.group(1)
+        return decode_url_text(match.group(1))
     return None
 
 

@@ -35,6 +35,7 @@ import {
   groupSourcesByPlatform,
   type PlatformCategory,
 } from "./savedSourcesUtils";
+import { decodeNonAsciiUri, decodePercentText } from "./bulk-scan/utils";
 
 interface SavedSourcesViewProps {
   mode?: "saved" | "favorites";
@@ -841,8 +842,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                               onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
                             />
                             <div className="min-w-0 flex-1">
-                              <h3 className="text-sm font-bold text-ink line-clamp-1" title={source.title}>
-                                {source.title}
+                              <h3 className="text-sm font-bold text-ink line-clamp-1" title={decodePercentText(source.title)}>
+                                {decodePercentText(source.title)}
                               </h3>
                               {authorHandle && (
                                 <span className="block truncate text-xs text-muted font-mono">
@@ -854,8 +855,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 
                           {/* Target URL */}
                           <div className="bg-raised border border-hairline rounded-xl p-2.5 text-[11px] font-mono text-muted truncate flex items-center justify-between">
-                            <span className="truncate pr-2" title={source.url}>
-                              {source.url}
+                            <span className="truncate pr-2" title={decodeNonAsciiUri(source.url)}>
+                              {decodeNonAsciiUri(source.url)}
                             </span>
                             <button
                               type="button"
@@ -980,6 +981,17 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   placeholder="https://artstation.com/artist/projects or https://youtube.com/@channel"
                   value={addUrl}
                   onChange={(e) => setAddUrl(e.target.value)}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData("text/plain");
+                    if (!pasted) return;
+                    const decoded = decodeNonAsciiUri(pasted);
+                    if (decoded === pasted) return;
+                    e.preventDefault();
+                    const el = e.currentTarget;
+                    const start = el.selectionStart ?? addUrl.length;
+                    const end = el.selectionEnd ?? start;
+                    setAddUrl(addUrl.slice(0, start) + decoded + addUrl.slice(end));
+                  }}
                   className="w-full mt-1 bg-surface border border-hairline rounded-lg px-3 py-1.5 text-xs text-ink/90 placeholder-faint focus:border-amber-500"
                 />
               </div>
@@ -1048,7 +1060,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                     </span>
                   </h3>
                   <p className="text-[11px] text-muted font-mono truncate max-w-lg">
-                    {rescanResult.source.url}
+                    {decodeNonAsciiUri(rescanResult.source.url)}
                   </p>
                 </div>
               </div>
