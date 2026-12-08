@@ -879,6 +879,12 @@ class RpcDispatcher:
 
             from ..db import default_repository
             from ..models.source import SavedSource
+            from ..sources.avatars import (
+                _emit_source_updated,
+                cache_avatar_image_async,
+                get_cached_avatar_path,
+                invalidate_cached_avatar,
+            )
             from ..sources.rescan import enrich_source_metadata
 
             repo = self.repository or default_repository
@@ -912,12 +918,14 @@ class RpcDispatcher:
             source = enrich_source_metadata(
                 source,
                 repository=repo,
-                fetch_remote=True,
+                fetch_remote=False,
                 preserve_thumbnail=explicit_thumb,
             )
             existing = repo.get_source_by_url(source.url)
-            if existing is not None and existing.id != source.id:
-                source.id = existing.id
+            thumb_changed = False
+            if existing is not None:
+                if existing.id != source.id:
+                    source.id = existing.id
                 source.tags = list(dict.fromkeys([*(existing.tags or []), *(source.tags or [])]))
                 if "is_favorite" not in params:
                     source.is_favorite = existing.is_favorite
@@ -930,11 +938,52 @@ class RpcDispatcher:
                 )
                 if not source.thumbnail_url and existing.thumbnail_url:
                     source.thumbnail_url = existing.thumbnail_url
+                if (
+                    explicit_thumb
+                    and source.thumbnail_url
+                    and source.thumbnail_url != existing.thumbnail_url
+                ):
+                    thumb_changed = True
+                    invalidate_cached_avatar(source.url)
+                    if existing.url != source.url:
+                        invalidate_cached_avatar(existing.url)
+                    source.cached_avatar_path = None
+            elif explicit_thumb and source.thumbnail_url:
+                thumb_changed = True
+                invalidate_cached_avatar(source.url)
+                source.cached_avatar_path = None
+
+            if not thumb_changed and not source.cached_avatar_path:
+                source.cached_avatar_path = get_cached_avatar_path(
+                    source.url,
+                    expected_remote_url=source.thumbnail_url,
+                    strict_remote=bool(source.thumbnail_url),
+                )
+
             cached_path = source.cached_avatar_path
             saved = repo.save_source(source)
             if cached_path and not saved.cached_avatar_path:
                 saved.cached_avatar_path = cached_path
-            return {"source": saved.model_dump()}
+
+            payload = saved.model_dump()
+            _emit_source_updated(payload)
+            worker = cache_avatar_image_async(
+                saved,
+                saved.thumbnail_url,
+                force_refresh=thumb_changed or explicit_thumb,
+                repository=repo,
+            )
+            if explicit_thumb and worker is not None:
+                worker.join(timeout=0.35)
+                cached_now = get_cached_avatar_path(
+                    saved.url,
+                    expected_remote_url=saved.thumbnail_url,
+                    strict_remote=bool(saved.thumbnail_url),
+                )
+                if cached_now:
+                    saved.cached_avatar_path = cached_now
+                    payload = saved.model_dump()
+            return {"source": payload}
 
         def get_saved_sources_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -989,6 +1038,7 @@ class RpcDispatcher:
 
         def refresh_source_avatar_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
+            from ..sources.avatars import _emit_source_updated
             from ..sources.rescan import refresh_source_avatar
 
             repo = self.repository or default_repository
@@ -996,7 +1046,11 @@ class RpcDispatcher:
             if not source_id:
                 raise TypeError("Parameter 'source_id' is required.")
             refreshed = refresh_source_avatar(str(source_id), repository=repo)
-            return {"source": refreshed.model_dump() if refreshed else None}
+            if refreshed is None:
+                return {"source": None}
+            payload = refreshed.model_dump()
+            _emit_source_updated(payload)
+            return {"source": payload}
 
         def delete_saved_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository

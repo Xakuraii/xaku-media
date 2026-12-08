@@ -56,10 +56,19 @@ function isVideoAvatarUrl(url: string): boolean {
   );
 }
 
+function appendCacheBuster(url: string, version?: string | number | null): string {
+  if (!url || !version || !url.startsWith("media-loader://")) {
+    return url;
+  }
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}v=${encodeURIComponent(String(version))}`;
+}
+
 const SourceAvatar: React.FC<{
   sourceId: string;
   thumbnailUrl?: string | null;
   cachedAvatarPath?: string | null;
+  avatarVersion?: string | number | null;
   author?: string | null;
   title: string;
   onPreview?: () => void;
@@ -68,6 +77,7 @@ const SourceAvatar: React.FC<{
   sourceId,
   thumbnailUrl,
   cachedAvatarPath,
+  avatarVersion,
   author,
   title,
   onPreview,
@@ -75,7 +85,9 @@ const SourceAvatar: React.FC<{
 }) => {
   const candidates: string[] = [];
   if (cachedAvatarPath && window.api?.toMediaLoaderUrl) {
-    candidates.push(window.api.toMediaLoaderUrl(cachedAvatarPath));
+    candidates.push(
+      appendCacheBuster(window.api.toMediaLoaderUrl(cachedAvatarPath), avatarVersion)
+    );
   }
   if (thumbnailUrl && !candidates.includes(thumbnailUrl)) {
     candidates.push(thumbnailUrl);
@@ -86,7 +98,7 @@ const SourceAvatar: React.FC<{
 
   useEffect(() => {
     setCandidateIndex(0);
-  }, [cachedAvatarPath, thumbnailUrl]);
+  }, [cachedAvatarPath, thumbnailUrl, avatarVersion]);
 
   const activeSrc = candidateIndex < candidates.length ? candidates[candidateIndex] : null;
   const canPreview = Boolean(activeSrc && onPreview);
@@ -102,6 +114,7 @@ const SourceAvatar: React.FC<{
   const mediaElement = activeSrc ? (
     isVideoAvatarUrl(activeSrc) ? (
       <video
+        key={activeSrc}
         src={`${activeSrc}#t=0.5`}
         muted
         playsInline
@@ -111,6 +124,7 @@ const SourceAvatar: React.FC<{
       />
     ) : (
       <img
+        key={activeSrc}
         src={activeSrc}
         alt={label}
         decoding="async"
@@ -222,6 +236,40 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 
   useEffect(() => {
     loadSources();
+  }, []);
+
+  useEffect(() => {
+    const upsertSource = (incoming?: SavedSourceRecord | null) => {
+      if (!incoming || !incoming.id) return;
+      refreshedAvatarIdsRef.current.delete(incoming.id);
+      setSources((prev) => {
+        const idx = prev.findIndex(
+          (item) => item.id === incoming.id || item.url === incoming.url
+        );
+        if (idx === -1) {
+          return [incoming, ...prev];
+        }
+        const next = prev.slice();
+        next[idx] = incoming;
+        return next;
+      });
+      setPreviewAvatar((prev) =>
+        prev && (prev.id === incoming.id || prev.url === incoming.url) ? incoming : prev
+      );
+    };
+
+    const unsubIpc = window.api?.onSourceUpdated?.((payload) => {
+      upsertSource(payload?.source);
+    });
+    const handleWindowEvent = (event: Event) => {
+      const custom = event as CustomEvent<SavedSourceRecord | undefined>;
+      upsertSource(custom.detail);
+    };
+    window.addEventListener("xakumedia:source-updated", handleWindowEvent);
+    return () => {
+      unsubIpc?.();
+      window.removeEventListener("xakumedia:source-updated", handleWindowEvent);
+    };
   }, []);
 
   useEffect(() => {
@@ -836,6 +884,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                               sourceId={source.id}
                               thumbnailUrl={source.thumbnail_url}
                               cachedAvatarPath={source.cached_avatar_path}
+                              avatarVersion={source.updated_at}
                               author={source.author}
                               title={source.title}
                               onPreview={() => setPreviewAvatar(source)}
@@ -1222,7 +1271,10 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
       {previewAvatar && (previewAvatar.cached_avatar_path || previewAvatar.thumbnail_url) && (() => {
         const previewSrc =
           (previewAvatar.cached_avatar_path &&
-            window.api?.toMediaLoaderUrl?.(previewAvatar.cached_avatar_path)) ||
+            appendCacheBuster(
+              window.api?.toMediaLoaderUrl?.(previewAvatar.cached_avatar_path) || "",
+              previewAvatar.updated_at
+            )) ||
           previewAvatar.thumbnail_url ||
           "";
         return (

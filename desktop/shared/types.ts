@@ -1203,6 +1203,11 @@ export interface DesktopApi {
   refreshSourceAvatar?: (sourceId: string) => Promise<{ source: SavedSourceRecord | null }>;
 
   /**
+   * Subscribe to real-time saved-source update notifications (e.g. avatar refresh).
+   */
+  onSourceUpdated?: (callback: (payload: { source: SavedSourceRecord }) => void) => () => void;
+
+  /**
    * Prepare a Chromium-compatible cached H.264/AAC preview for local HEVC/unsupported videos.
    */
   preparePlayablePreview?: (

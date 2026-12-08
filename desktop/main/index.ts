@@ -171,6 +171,7 @@ function serveLocalMediaWithRange(
         "Content-Type": contentType,
         "Content-Length": String(total),
         "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
       },
     });
   }
@@ -228,6 +229,7 @@ function serveLocalMediaWithRange(
         "Content-Range": `bytes ${start}-${end}/${total}`,
         "Content-Length": String(chunkSize),
         "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
       },
     });
   }
@@ -239,6 +241,7 @@ function serveLocalMediaWithRange(
         "Content-Type": contentType,
         "Content-Length": "0",
         "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
       },
     });
   }
@@ -251,6 +254,7 @@ function serveLocalMediaWithRange(
       "Content-Type": contentType,
       "Content-Length": String(total),
       "Accept-Ranges": "bytes",
+      "Cache-Control": "no-cache",
     },
   });
 }

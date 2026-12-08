@@ -569,6 +569,22 @@ const api: DesktopApi = {
   ): Promise<{ source: SavedSourceRecord | null }> => {
     return ipcRenderer.invoke("python:refreshSourceAvatar", sourceId);
   },
+  onSourceUpdated: (
+    callback: (payload: { source: SavedSourceRecord }) => void
+  ): (() => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { source: SavedSourceRecord }
+    ) => {
+      if (payload?.source) {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("source:updated", handler);
+    return () => {
+      ipcRenderer.removeListener("source:updated", handler);
+    };
+  },
   checkForUpdates: async (): Promise<AppUpdateCheckResult> => {
     return ipcRenderer.invoke("app:checkForUpdates");
   },

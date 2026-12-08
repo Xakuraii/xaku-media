@@ -937,3 +937,88 @@ def test_saved_source_favorite_toggle_and_numeric_fb_identity(repo: MediaReposit
     )
     assert fav_off.error is None
     assert fav_off.result["source"]["is_favorite"] is False
+
+
+def test_invalidate_cached_avatar_removes_files_and_metadata(tmp_path: Path) -> None:
+    from xakumedia.sources.avatars import (
+        avatar_cache_key,
+        get_cached_avatar_path,
+        invalidate_cached_avatar,
+    )
+
+    source_url = "https://www.tiktok.com/@creator"
+    key = avatar_cache_key(source_url)
+    img = tmp_path / f"{key}.jpg"
+    meta = tmp_path / f"{key}.json"
+    img.write_bytes(b"\xff\xd8\xff\xe0test-jpg")
+    meta.write_text('{"remote_url": "https://cdn.example.com/old.jpg"}', encoding="utf-8")
+
+    assert get_cached_avatar_path(source_url, cache_dir=tmp_path) == str(img)
+    invalidate_cached_avatar(source_url, cache_dir=tmp_path)
+    assert not img.exists()
+    assert not meta.exists()
+    assert get_cached_avatar_path(source_url, cache_dir=tmp_path) is None
+
+
+def test_save_source_with_explicit_thumbnail_invalidates_stale_avatar_and_returns_immediately(
+    repo: MediaRepository,
+    tmp_path: Path,
+) -> None:
+    from xakumedia.sources.avatars import avatar_cache_key
+
+    source_url = "https://www.instagram.com/artist_one/"
+    dispatcher = RpcDispatcher(repository=repo)
+    repo.save_source(
+        SavedSource(
+            id="src-avatar-1",
+            url=source_url,
+            title="Artist One",
+            platform="Instagram",
+            thumbnail_url="https://cdn.example.com/old-avatar.jpg",
+        )
+    )
+
+    avatar_dir = tmp_path / "avatars"
+    avatar_dir.mkdir(parents=True, exist_ok=True)
+    key = avatar_cache_key(source_url)
+    old_img = avatar_dir / f"{key}.jpg"
+    old_meta = avatar_dir / f"{key}.json"
+    old_img.write_bytes(b"\xff\xd8\xff\xe0old-bytes")
+    old_meta.write_text(
+        '{"remote_url": "https://cdn.example.com/old-avatar.jpg"}',
+        encoding="utf-8",
+    )
+
+    new_thumb = "https://cdn.example.com/new-avatar.jpg"
+    async_calls: list[tuple[str, str | None, bool]] = []
+
+    with (
+        patch("xakumedia.sources.avatars._avatar_dir", return_value=avatar_dir),
+        patch(
+            "xakumedia.sources.avatars.cache_avatar_image_async",
+            side_effect=lambda src, img_url, force_refresh=False, repository=None: (
+                async_calls.append((src.url, img_url, force_refresh))
+            ),
+        ),
+        patch("xakumedia.sources.rescan._fetch_page_avatar") as mock_remote,
+    ):
+        res = dispatcher.dispatch(
+            JsonRpcRequest(
+                id="save-new-avatar",
+                method="save_source",
+                params={
+                    "url": source_url,
+                    "title": "Artist One",
+                    "thumbnail_url": new_thumb,
+                },
+            )
+        )
+
+    assert res.error is None
+    src_data = res.result["source"]
+    assert src_data["thumbnail_url"] == new_thumb
+    assert src_data["cached_avatar_path"] is None
+    assert not old_img.exists()
+    assert not old_meta.exists()
+    assert not mock_remote.called
+    assert async_calls == [(source_url, new_thumb, True)]
