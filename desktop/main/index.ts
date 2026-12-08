@@ -1412,6 +1412,58 @@ function safeHttpsUrl(raw: unknown): string | null {
   ipcMain.handle("python:refreshSourceAvatar", async (_event, sourceId: string) => {
     return pythonBridge.sendRequest("refresh_source_avatar", { source_id: sourceId });
   });
+
+  ipcMain.handle(
+    "dialog:saveBackupFile",
+    async (_event, defaultName?: string): Promise<string | null> => {
+      const focusedWindow = BrowserWindow.getFocusedWindow() || mainWindow;
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const suggested = defaultName || `xakumedia-backup-${dateTag}.json`;
+      const result = await dialog.showSaveDialog(focusedWindow || (undefined as any), {
+        title: "Export XakuMedia Portable Backup",
+        defaultPath: path.join(app.getPath("documents"), suggested),
+        filters: [
+          { name: "XakuMedia Backup (*.json)", extensions: ["json"] },
+          { name: "All Files (*.*)", extensions: ["*"] },
+        ],
+      });
+      if (result.canceled || !result.filePath) {
+        return null;
+      }
+      return result.filePath;
+    }
+  );
+
+  ipcMain.handle("dialog:selectBackupFile", async (): Promise<string | null> => {
+    const focusedWindow = BrowserWindow.getFocusedWindow() || mainWindow;
+    const result = await dialog.showOpenDialog(focusedWindow || (undefined as any), {
+      title: "Select XakuMedia Portable Backup File",
+      defaultPath: app.getPath("documents"),
+      properties: ["openFile"],
+      filters: [
+        { name: "XakuMedia Backup (*.json)", extensions: ["json"] },
+        { name: "All Files (*.*)", extensions: ["*"] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0];
+  });
+
+  ipcMain.handle("python:getDatabaseBackupInfo", async () => {
+    return pythonBridge.sendRequest("get_database_backup_info", {});
+  });
+
+  ipcMain.handle("python:exportDatabaseBackup", async (_event, params: any) => {
+    return pythonBridge.sendRequest("export_database_backup", params, 60000);
+  });
+
+  ipcMain.handle("python:importDatabaseBackup", async (_event, params: any) => {
+    const res = await pythonBridge.sendRequest("import_database_backup", params, 60000);
+    notifyLibraryChanged();
+    return res;
+  });
 }
 
 function createWindow(): void {

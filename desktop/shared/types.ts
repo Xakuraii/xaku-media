@@ -642,6 +642,48 @@ export interface RecoverySummary {
   message: string;
 }
 
+export interface DatabaseBackupInfo {
+  backup_version: number;
+  schema_version: number;
+  db_size_bytes: number;
+  saved_sources: number;
+  favorites: number;
+  scan_cache_entries: number;
+  settled_entries: number;
+  pending_entries: number;
+  scan_history: number;
+  portable_preferences: number;
+  domain_headers: number;
+}
+
+export interface DatabaseBackupExportResult {
+  file_path: string;
+  size_bytes: number;
+  exported_at: string;
+  counts: {
+    saved_sources: number;
+    favorites: number;
+    scan_cache_entries: number;
+    preferences: number;
+    domain_headers: number;
+    scan_history: number;
+  };
+}
+
+export interface DatabaseBackupImportResult {
+  mode: "merge" | "replace";
+  backup_exported_at?: string | null;
+  backup_app_version?: string | null;
+  restored: {
+    saved_sources: number;
+    favorites: number;
+    scan_cache_entries: number;
+    preferences: number;
+    domain_headers: number;
+    scan_history: number;
+  };
+}
+
 export interface DesktopApi {
   /**
    * Simple connectivity probe between renderer and Electron main process.
@@ -1206,6 +1248,38 @@ export interface DesktopApi {
    * Subscribe to real-time saved-source update notifications (e.g. avatar refresh).
    */
   onSourceUpdated?: (callback: (payload: { source: SavedSourceRecord }) => void) => () => void;
+
+  /**
+   * Open Save dialog to pick a portable database backup JSON output path.
+   */
+  saveBackupFile?: (defaultName?: string) => Promise<string | null>;
+
+  /**
+   * Open file picker to choose a portable database backup JSON file for restore.
+   */
+  selectBackupFile?: () => Promise<string | null>;
+
+  /**
+   * Inspect counts of portable sources, scan cache entries, and settings in SQLite.
+   */
+  getDatabaseBackupInfo?: () => Promise<DatabaseBackupInfo>;
+
+  /**
+   * Export portable database and scan cache (no media blobs or session cookies) to JSON.
+   */
+  exportDatabaseBackup?: (params: {
+    file_path: string;
+    include_manifest_cache?: boolean;
+    include_scan_history?: boolean;
+  }) => Promise<DatabaseBackupExportResult>;
+
+  /**
+   * Restore a portable backup JSON file into local SQLite in merge or replace mode.
+   */
+  importDatabaseBackup?: (params: {
+    file_path: string;
+    mode?: "merge" | "replace";
+  }) => Promise<DatabaseBackupImportResult>;
 
   /**
    * Prepare a Chromium-compatible cached H.264/AAC preview for local HEVC/unsupported videos.
