@@ -303,10 +303,27 @@ export const App: React.FC = () => {
     const chosen = chooseFormat(item, preferredResolution);
 
     if (withUrls.length > 0) {
+      const hasVideoCodec = (f: typeof withUrls[number]): boolean => {
+        const vc = (f.video_codec || "").trim().toLowerCase();
+        return Boolean(vc && vc !== "none");
+      };
+      const isDirectVideoUrl = (f: typeof withUrls[number]): boolean =>
+        !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url || "");
       const videoCandidates = withUrls.filter(
-        (f) => f.video_codec?.toLowerCase() !== "none" && !/audio/i.test(f.format_id || "")
+        (f) =>
+          hasVideoCodec(f) &&
+          !/audio/i.test(f.format_id || "") &&
+          !/audio\s*only/i.test(f.resolution || "") &&
+          isDirectVideoUrl(f)
       );
-      const pool = videoCandidates.length > 0 ? videoCandidates : withUrls;
+      const fallbackVideoCandidates =
+        videoCandidates.length > 0
+          ? videoCandidates
+          : withUrls.filter((f) => hasVideoCodec(f));
+      const pool =
+        fallbackVideoCandidates.length > 0
+          ? fallbackVideoCandidates
+          : withUrls.filter((f) => !/audio/i.test(f.format_id || "") && !/audio\s*only/i.test(f.resolution || ""));
 
       const parseHeight = (res?: string | null): number => {
         if (!res) return 0;
@@ -320,7 +337,7 @@ export const App: React.FC = () => {
       const scoreFormat = (f: typeof withUrls[number]): number => {
         const codecText = `${f.video_codec || ""} ${f.format_id || ""}`;
         const isHevc = /h265|hevc|bytevc|hvc1|hev1/i.test(codecText);
-        const isWebVideo = /h264|avc|vp8|vp9|av1/i.test(codecText);
+        const isWebVideo = /h264|avc|vp8|vp9|vp09|av1|av01/i.test(codecText);
         const hasAudioTrack = Boolean(f.audio_codec && f.audio_codec.toLowerCase() !== "none");
         const container = (f.container || "").toLowerCase();
         const isWebContainer = container === "mp4" || container === "webm";
@@ -328,6 +345,7 @@ export const App: React.FC = () => {
         const cappedHeight = height > 0 ? Math.min(height, targetHeight) : 0;
 
         let score = 0;
+        if (hasVideoCodec(f)) score += 2000;
         if (hasAudioTrack) score += 1000;
         if (!f.requires_merge) score += 500;
         if (isHevc) score -= 1000;
@@ -1370,7 +1388,7 @@ export const App: React.FC = () => {
                   Xaku<span className="text-accent">Media</span>
                 </span>
                 <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                  V{RELEASE_CONFIG.version || "2.1.0"}
+                  V{RELEASE_CONFIG.version || "2.2.0"}
                 </span>
               </div>
             </div>
@@ -3393,7 +3411,13 @@ export const App: React.FC = () => {
                         previewModal.streamUrl ||
                         (previewModal.localPath && window.api?.toMediaLoaderUrl
                           ? window.api.toMediaLoaderUrl(previewModal.localPath)
-                          : previewModal.mediaItem.available_formats?.find((f) => f.url)?.url ||
+                          : previewModal.mediaItem.available_formats?.find(
+                              (f) =>
+                                f.url &&
+                                f.video_codec &&
+                                f.video_codec.toLowerCase() !== "none" &&
+                                !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url)
+                            )?.url ||
                             previewModal.mediaItem.original_url)
                       }
                       onError={() => void handleVideoPlaybackError()}
@@ -3712,7 +3736,7 @@ export const App: React.FC = () => {
                       : "XakuMedia Updates"}
                   </h3>
                   <p className="text-xs font-mono text-muted">
-                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.1.0"}
+                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.2.0"}
                   </p>
                 </div>
               </div>

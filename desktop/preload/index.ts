@@ -10,6 +10,9 @@ import type {
   ClearScanHistoryResult,
   ConvertFormatResult,
   CookieProfileRecord,
+  DatabaseBackupExportResult,
+  DatabaseBackupImportResult,
+  DatabaseBackupInfo,
   DeleteDownloadedMediaResult,
   DesktopApi,
   DiscoveredMediaItem,
@@ -568,6 +571,44 @@ const api: DesktopApi = {
     sourceId: string
   ): Promise<{ source: SavedSourceRecord | null }> => {
     return ipcRenderer.invoke("python:refreshSourceAvatar", sourceId);
+  },
+  onSourceUpdated: (
+    callback: (payload: { source: SavedSourceRecord }) => void
+  ): (() => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { source: SavedSourceRecord }
+    ) => {
+      if (payload?.source) {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("source:updated", handler);
+    return () => {
+      ipcRenderer.removeListener("source:updated", handler);
+    };
+  },
+  saveBackupFile: async (defaultName?: string): Promise<string | null> => {
+    return ipcRenderer.invoke("dialog:saveBackupFile", defaultName);
+  },
+  selectBackupFile: async (): Promise<string | null> => {
+    return ipcRenderer.invoke("dialog:selectBackupFile");
+  },
+  getDatabaseBackupInfo: async (): Promise<DatabaseBackupInfo> => {
+    return ipcRenderer.invoke("python:getDatabaseBackupInfo");
+  },
+  exportDatabaseBackup: async (params: {
+    file_path: string;
+    include_manifest_cache?: boolean;
+    include_scan_history?: boolean;
+  }): Promise<DatabaseBackupExportResult> => {
+    return ipcRenderer.invoke("python:exportDatabaseBackup", params);
+  },
+  importDatabaseBackup: async (params: {
+    file_path: string;
+    mode?: "merge" | "replace";
+  }): Promise<DatabaseBackupImportResult> => {
+    return ipcRenderer.invoke("python:importDatabaseBackup", params);
   },
   checkForUpdates: async (): Promise<AppUpdateCheckResult> => {
     return ipcRenderer.invoke("app:checkForUpdates");

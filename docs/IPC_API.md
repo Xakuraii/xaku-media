@@ -42,7 +42,7 @@ XakuMedia enforces strict security boundaries between the three runtime layers:
 
 | Method | Parameters | Return Type | Description |
 | :--- | :--- | :--- | :--- |
-| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "0.1.0"}` | Verifies stdio round-trip communication and engine health. |
+| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "2.2.0"}` | Verifies stdio round-trip communication and engine health. |
 | `system_info` | `{}` | `{"version": str, "python": str, "os": str, "paths": dict}` | Returns engine version, Python runtime path, and OS environment. |
 | `get_ffmpeg_info` | `{}` | `{"installed": bool, "version": str, "ffmpeg_path": str, "ffprobe_path": str}` | Detects local FFmpeg and FFprobe binaries. |
 
@@ -124,11 +124,24 @@ runtime config on change. The cookie-import browser preference is stored as `coo
 
 | Method | Parameters | Return Type | Description |
 | :--- | :--- | :--- | :--- |
-| `save_source` | `{"url": str, "title": str, "platform": str, "category": str, "custom_tag": str?}` | `SavedSource` | Bookmarks a public source or profile. |
-| `get_saved_sources` | `{"tag": str?, "platform": str?}` | `{"sources": list, "count": int}` | Lists bookmarked sources with optional tag/platform filtering. |
-| `delete_saved_source` | `{"source_id": str}` | `{"deleted": bool}` | Removes a saved source bookmark. |
+| `save_source` | `{"url": str, "title": str, "platform": str?, "category": str?, "thumbnail_url": str?, "tags": list?}` | `{"source": SavedSource}` | Bookmarks a creator/source using deterministic cross-device IDs and warms local avatar cache asynchronously. |
+| `get_saved_sources` | `{"tag": str?}` | `{"sources": list, "count": int}` | Lists bookmarked sources with cached avatar paths and prefetches missing avatars. |
+| `set_source_favorite` | `{"source_id": str, "is_favorite": bool}` | `{"source": SavedSource \| null}` | Pins or unpins a saved source in **Favorites**. |
+| `clear_favorite_cache` | `{"url": str}` | `{"cleared": int, "url": str}` | Clears SQLite `favorite_scan_cache` entries for a creator source. |
+| `refresh_source_avatar` | `{"source_id": str}` | `{"source": SavedSource \| null}` | Refreshes and locally caches a saved source avatar and emits `source:updated`. |
+| `delete_saved_source` | `{"source_id": str}` | `{"deleted": bool, "source_id": str}` | Removes a saved source bookmark. |
 | `rescan_source` | `{"source_id": str}` | `IncrementalScanResult` | Rescans a saved source, discovering only delta items not previously scanned. |
-| `rescan_all_sources` | `{}` | `RescanAllSummary` | Batch rescans all saved sources sequentially. |
+| `rescan_all_sources` | `{"tag": str?}` | `RescanAllSummary` | Batch rescans all saved sources sequentially. |
+
+---
+
+### 2.7b Portable Database Backup & Restore
+
+| Method | Parameters | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `get_database_backup_info` | `{}` | `DatabaseBackupInfo` | Returns portable counts (`saved_sources`, `favorites`, `scan_cache_entries`, `scan_history`, DB size). |
+| `export_database_backup` | `{"file_path": str, "include_manifest_cache": bool?, "include_scan_history": bool?}` | `DatabaseBackupExportResult` | Exports Saved Sources, Favorites, Scan Cache (with `xakumedia-library.json` settled keys), portable settings, sanitized headers, and history summaries to JSON (excluding media files, paths, and cookies). |
+| `import_database_backup` | `{"file_path": str, "mode": "merge" \| "replace"}` | `DatabaseBackupImportResult` | Restores portable backup JSON cleanly in Merge or Replace mode while preserving local folders and cookie profiles. |
 
 ---
 
@@ -171,6 +184,7 @@ The Python engine broadcasts real-time progress events to `stdout` as JSON-RPC n
 | `scan:progress` | `{"job_id", "scan_id", "status", "progress"}` | Scan counters changed (throttled to ~150ms). |
 | `scan:warning` | `{"job_id", "scan_id", "message"}` | A non-fatal discovery warning (skipped entry, nested queue, audio-only attachment). |
 | `scan:completed` / `scan:cancelled` / `scan:failed` | `ScanFinishedEventPayload` | The job finished, was stopped by the user, or failed. Failed events carry `error_category` (domain code) and `error_details` (site, cookie state, remediation hint). |
+| `source:updated` | `{"source": SavedSourceRecord}` | Saved source metadata or cached avatar updated asynchronously. |
 
 ---
 
@@ -231,10 +245,18 @@ export interface DesktopApi {
   // Native Dialogs
   selectFolder(): Promise<string | null>;
   selectCookieFile(): Promise<string | null>;
+  saveBackupFile(defaultName?: string): Promise<string | null>;
+  selectBackupFile(): Promise<string | null>;
   openPath(filePath: string): Promise<void>;
   openExternalUrl(url: string): Promise<boolean>;
 
+  // Portable Database Backup & Restore
+  getDatabaseBackupInfo(): Promise<DatabaseBackupInfo>;
+  exportDatabaseBackup(params: { file_path: string; include_manifest_cache?: boolean; include_scan_history?: boolean }): Promise<DatabaseBackupExportResult>;
+  importDatabaseBackup(params: { file_path: string; mode?: "merge" | "replace" }): Promise<DatabaseBackupImportResult>;
+
   // Event Listeners
+  onSourceUpdated(callback: (payload: { source: SavedSourceRecord }) => void): () => void;
   onDownloadProgress(callback: (update: ProgressUpdate) => void): () => void;
   onDownloadStatusChanged(callback: (event: StatusEvent) => void): () => void;
 }

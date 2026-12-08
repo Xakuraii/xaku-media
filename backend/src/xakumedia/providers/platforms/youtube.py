@@ -102,6 +102,10 @@ class YouTubeProvider(YtDlpProvider):
         js_runtimes = detect_js_runtimes()
         if js_runtimes:
             opts["js_runtimes"] = js_runtimes
+        # Request android_vr alongside default web clients so yt-dlp exposes a
+        # muxed H.264+AAC progressive stream (format 18) for in-app previews
+        # while still preserving all HD/4K DASH streams.
+        opts["extractor_args"] = {"youtube": {"player_client": ["default", "android_vr"]}}
         return opts
 
     def _build_hydrator(self, hydrate_opts: dict[str, Any]) -> _EntryHydrator:

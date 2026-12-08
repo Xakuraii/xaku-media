@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -176,6 +177,37 @@ def extract_tiktok_profile_avatar_from_html(
     return None
 
 
+def invalidate_cached_avatar(
+    source_url: str,
+    *,
+    cache_dir: Path | None = None,
+) -> None:
+    """Remove any cached local avatar image and metadata sidecar for ``source_url``."""
+    if not source_url:
+        return
+    key = avatar_cache_key(source_url)
+    folder = _avatar_dir(cache_dir)
+    if not folder.is_dir():
+        return
+    with _AVATAR_LOCK:
+        for ext in _ALLOWED_AVATAR_EXTS:
+            (folder / f"{key}{ext}").unlink(missing_ok=True)
+        (folder / f"{key}.json").unlink(missing_ok=True)
+
+
+def _emit_source_updated(source_payload: dict[str, Any]) -> None:
+    """Broadcast a real-time source:updated JSON-RPC notification when running under IPC."""
+    try:
+        from ..server.loop import send_notification
+        from ..server.protocol import JsonRpcNotification
+
+        send_notification(
+            JsonRpcNotification(method="source:updated", params={"source": source_payload})
+        )
+    except Exception:
+        pass
+
+
 def cache_avatar_image(
     source_url: str,
     image_url: str | None,
@@ -255,6 +287,88 @@ def cache_avatar_image(
         return get_cached_avatar_path(source_url, cache_dir=cache_dir)
 
 
+def cache_avatar_image_async(
+    source: Any,
+    image_url: str | None,
+    *,
+    force_refresh: bool = False,
+    repository: Any | None = None,
+    cache_dir: Path | None = None,
+) -> threading.Thread | None:
+    """Download/cache a single saved source's avatar on a background thread and push updates."""
+    url = getattr(source, "url", None)
+    if not url:
+        return None
+
+    key = avatar_cache_key(url)
+    with _AVATAR_LOCK:
+        if key in _IN_FLIGHT_REFRESHES:
+            return None
+        _IN_FLIGHT_REFRESHES.add(key)
+
+    repo = repository or default_repository
+
+    def _worker() -> None:
+        try:
+            current_thumb = (
+                image_url.strip()
+                if isinstance(image_url, str) and image_url.strip()
+                else None
+            )
+            cached_path: str | None = None
+            if current_thumb:
+                cached_path = cache_avatar_image(
+                    url,
+                    current_thumb,
+                    force_refresh=force_refresh,
+                    cache_dir=cache_dir,
+                )
+            if not cached_path and not current_thumb:
+                fresh = fetch_profile_avatar_url(url)
+                if fresh and not is_likely_video_cover_url(fresh):
+                    current_thumb = fresh
+                    source.thumbnail_url = fresh
+                    try:
+                        saved = repo.save_source(source)
+                        if saved is not None:
+                            source_obj = saved
+                        else:
+                            source_obj = source
+                    except Exception:
+                        source_obj = source
+                    cached_path = cache_avatar_image(
+                        url,
+                        fresh,
+                        force_refresh=True,
+                        cache_dir=cache_dir,
+                    )
+                else:
+                    source_obj = source
+            else:
+                source_obj = source
+
+            if cached_path or (current_thumb and current_thumb != image_url):
+                if cached_path:
+                    source_obj.cached_avatar_path = cached_path
+                source_obj.updated_at = datetime.now(UTC).isoformat()
+                try:
+                    payload = source_obj.model_dump()
+                except Exception:
+                    payload = dict(source_obj)
+                _emit_source_updated(payload)
+        except Exception as exc:
+            logger.debug(f"Background avatar cache skipped for {url}: {exc}")
+        finally:
+            with _AVATAR_LOCK:
+                _IN_FLIGHT_REFRESHES.discard(key)
+
+    thread = threading.Thread(
+        target=_worker, name="xaku-avatar-cache", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 def prefetch_missing_avatars_async(
     sources: list[Any],
     *,
@@ -297,8 +411,12 @@ def prefetch_missing_avatars_async(
         try:
             for idx, (src, url, thumb) in enumerate(pending):
                 cached: str | None = None
+                updated_src = src
+                changed = False
                 if thumb:
                     cached = cache_avatar_image(url, thumb, force_refresh=False)
+                    if cached:
+                        changed = True
                 if not cached:
                     fresh = fetch_profile_avatar_url(url)
                     if fresh and not is_likely_video_cover_url(fresh):
@@ -306,11 +424,22 @@ def prefetch_missing_avatars_async(
                         if cached or fresh != thumb:
                             try:
                                 src.thumbnail_url = fresh
-                                repo.save_source(src)
+                                saved = repo.save_source(src)
+                                if saved is not None:
+                                    updated_src = saved
+                                changed = True
                             except Exception:
                                 pass
                     if idx + 1 < len(pending):
                         time.sleep(0.3)
+                if changed:
+                    if cached:
+                        updated_src.cached_avatar_path = cached
+                    updated_src.updated_at = datetime.now(UTC).isoformat()
+                    try:
+                        _emit_source_updated(updated_src.model_dump())
+                    except Exception:
+                        pass
         finally:
             with _AVATAR_LOCK:
                 for _, url, _ in pending:

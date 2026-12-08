@@ -1,4 +1,5 @@
 import type { SavedSourceRecord } from "../../../desktop/shared/types";
+import { decodePercentText } from "./bulk-scan/utils";
 
 export type PlatformCategory =
   | "all"
@@ -125,7 +126,7 @@ export function groupSourcesByPlatform(sources: SavedSourceRecord[]): SourcePlat
 
 export function formatSourceAuthorHandle(author?: string | null): string | null {
   if (!author) return null;
-  const cleaned = author.trim().replace(/^@/, "");
+  const cleaned = decodePercentText(author).trim().replace(/^@/, "");
   if (!cleaned) return null;
   if (/^\d+$/.test(cleaned)) {
     return `ID: ${cleaned}`;

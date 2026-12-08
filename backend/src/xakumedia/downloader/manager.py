@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..auth.headers import is_signed_media_cdn_url
 from ..core.config import default_config
 from ..core.logging import get_logger
 from ..db import default_repository
@@ -175,7 +176,10 @@ class DownloadManager:
 
     def set_speed_limit(self, kbps: int) -> int:
         """Update maximum bandwidth limit in KB/s (0 = unlimited)."""
-        return self.throttler.set_speed_limit(kbps)
+        limit = self.throttler.set_speed_limit(kbps)
+        if isinstance(self._rust_client, NativeRustTransferClient):
+            self._rust_client.configure(max_speed_kbps=limit)
+        return limit
 
     def get_speed_limit(self) -> int:
         """Return the current bandwidth limit in KB/s (0 = unlimited)."""
@@ -235,20 +239,31 @@ class DownloadManager:
             self._enqueue_locked(task, url, priority=priority)
         self._schedule_next()
 
+    def _effective_host_limit(self, url: str) -> int:
+        """Allow full queue concurrency across static CDN media edges."""
+        if is_signed_media_cdn_url(url):
+            return max(self.max_per_host, self.max_concurrent)
+        return self.max_per_host
+
     def _schedule_next(self) -> None:
         """Launch waiting tasks respecting global and per-host concurrency limits."""
         if self._shutting_down:
             return
-        # Build the shared client on the scheduling thread so the first worker
-        # does not stall on TLS setup, which would delay pause/cancel response.
-        self._stream_client()
+        # Build the shared Python HTTP client only when Python transfers may run.
+        if (
+            self._rust_client is None
+            or not self._rust_client.is_available()
+            or download_stream is not _PYTHON_DOWNLOAD_STREAM
+        ):
+            self._stream_client()
         with self._lock:
             while len(self._active_tasks) < self.max_concurrent and self._pending_queue:
                 picked_idx: int | None = None
                 picked_host = "default"
                 for idx, (candidate_task, candidate_url) in enumerate(self._pending_queue):
                     host = self._task_hosts.get(candidate_task.id) or _host_of_url(candidate_url)
-                    if self._active_by_host.get(host, 0) < self.max_per_host:
+                    host_limit = self._effective_host_limit(candidate_url)
+                    if self._active_by_host.get(host, 0) < host_limit:
                         picked_idx = idx
                         picked_host = host
                         break
@@ -1076,12 +1091,19 @@ class DownloadManager:
             self._rust_client is not None
             and self._rust_client.is_available()
             and download_stream is _PYTHON_DOWNLOAD_STREAM
-            and self.throttler.get_speed_limit() <= 0
         ):
-            rust_kwargs = dict(kwargs)
-            rust_kwargs.pop("throttler", None)
-            rust_kwargs.pop("client", None)
-            return self._rust_client.download_stream(**rust_kwargs)
+            speed_limit = self.throttler.get_speed_limit()
+            if isinstance(self._rust_client, NativeRustTransferClient):
+                self._rust_client.configure(max_speed_kbps=speed_limit)
+                rust_kwargs = dict(kwargs)
+                rust_kwargs.pop("throttler", None)
+                rust_kwargs.pop("client", None)
+                return self._rust_client.download_stream(**rust_kwargs)
+            if speed_limit <= 0:
+                rust_kwargs = dict(kwargs)
+                rust_kwargs.pop("throttler", None)
+                rust_kwargs.pop("client", None)
+                return self._rust_client.download_stream(**rust_kwargs)
         return download_stream(**kwargs)
 
     def get_tasks(
@@ -1114,20 +1136,25 @@ class DownloadManager:
         codec = (fmt.audio_codec or "").lower()
         return bool(codec and codec != "none")
 
-    def _best_audio_format(self, media_item: MediaItem) -> MediaFormatInfo | None:
+    def _best_audio_format(
+        self,
+        media_item: MediaItem,
+        *,
+        target_container: str | None = None,
+    ) -> MediaFormatInfo | None:
         """Pick the highest-quality audio-only stream with a direct URL."""
-        codec_rank = {
-            "flac": 7,
-            "alac": 7,
-            "wav": 6,
-            "opus": 5,
-            "vorbis": 4,
-            "aac": 4,
-            "mp4a": 4,
-            "mp3": 3,
-            "ac3": 2,
-            "eac3": 2,
-        }
+        codec_prefixes = (
+            ("flac", 7),
+            ("alac", 7),
+            ("wav", 6),
+            ("opus", 5),
+            ("vorbis", 4),
+            ("aac", 4),
+            ("mp4a", 4),
+            ("mp3", 3),
+            ("ac3", 2),
+            ("eac3", 2),
+        )
         candidates = [
             fmt
             for fmt in media_item.available_formats
@@ -1137,13 +1164,34 @@ class DownloadManager:
         ]
         if not candidates:
             return None
-        candidates.sort(
-            key=lambda fmt: (
-                codec_rank.get((fmt.audio_codec or "").lower(), 1),
+
+        target = (target_container or "").lower().lstrip(".")
+
+        def _rank(fmt: MediaFormatInfo) -> tuple[int, int, int, int]:
+            codec = (fmt.audio_codec or "").lower()
+            container = (fmt.container or "").lower().lstrip(".")
+            fmt_id = (fmt.format_id or "").lower()
+            base_rank = 1
+            for prefix, score in codec_prefixes:
+                if codec == prefix or codec.startswith(prefix):
+                    base_rank = score
+                    break
+            container_fit = 0
+            if target in ("mp4", "mov", "m4v"):
+                if codec.startswith(("aac", "mp4a")) or container in ("m4a", "mp4"):
+                    container_fit = 2
+            elif target == "webm":
+                if codec.startswith(("opus", "vorbis")) or container == "webm":
+                    container_fit = 2
+            not_drc = 0 if "-drc" in fmt_id or fmt_id.endswith("drc") else 1
+            return (
+                base_rank,
+                not_drc,
+                container_fit,
                 fmt.filesize_bytes or 0,
-            ),
-            reverse=True,
-        )
+            )
+
+        candidates.sort(key=_rank, reverse=True)
         return candidates[0]
 
     def _best_muxed_format(
@@ -1194,7 +1242,12 @@ class DownloadManager:
             and self._format_has_video(selected)
             and not self._format_has_audio(selected)
         ):
-            audio_format = self._best_audio_format(media_item)
+            target_container = self._desired_video_container(media_item) or (
+                selected.container if selected else None
+            )
+            audio_format = self._best_audio_format(
+                media_item, target_container=target_container
+            )
             if audio_format and audio_format.url:
                 return (
                     selected,
@@ -1669,77 +1722,134 @@ class DownloadManager:
                         pass
 
                     video_bytes = 0
+                    pair_lock = threading.Lock()
+                    sibling_abort = threading.Event()
+                    pair_state: dict[str, Any] = {
+                        "v_bytes": 0,
+                        "v_total": None,
+                        "v_pct": 0.0,
+                        "v_speed": 0.0,
+                        "a_bytes": 0,
+                        "a_total": None,
+                        "a_pct": 0.0,
+                        "a_speed": 0.0,
+                    }
+                    shared_client = (
+                        None
+                        if (
+                            self._rust_client is not None
+                            and self._rust_client.is_available()
+                            and download_stream is _PYTHON_DOWNLOAD_STREAM
+                        )
+                        else self._stream_client()
+                    )
 
-                    # 1. Download video track (0-85% of the task)
-                    def video_progress(up: ProgressUpdate) -> None:
-                        nonlocal video_bytes
-                        video_bytes = up.bytes_downloaded
+                    class _PairCancelView:
+                        def is_set(self) -> bool:
+                            return cancel_event.is_set() or sibling_abort.is_set()
+
+                        def wait(self, timeout: float | None = None) -> bool:
+                            if self.is_set():
+                                return True
+                            return cancel_event.wait(timeout)
+
+                    pair_cancel = _PairCancelView()
+
+                    def _emit_pair_progress() -> None:
+                        with pair_lock:
+                            vb = pair_state["v_bytes"]
+                            ab = pair_state["a_bytes"]
+                            vt = pair_state["v_total"]
+                            at = pair_state["a_total"]
+                            vp = pair_state["v_pct"]
+                            ap = pair_state["a_pct"]
+                            speed = pair_state["v_speed"] + pair_state["a_speed"]
+                        combined_bytes = vb + ab
+                        combined_total = (vt + at) if (vt and at) else None
+                        if combined_total and combined_total > 0:
+                            pct = min(97.0, round((combined_bytes / combined_total) * 97.0, 1))
+                        else:
+                            pct = min(97.0, round((vp * 0.85) + (ap * 0.12), 1))
                         progress_callback(
                             ProgressUpdate(
                                 task_id=task.id,
                                 status=TaskStatus.DOWNLOADING,
-                                bytes_downloaded=up.bytes_downloaded,
-                                total_bytes=up.total_bytes,
-                                progress_percent=round(up.progress_percent * 0.85, 1),
-                                speed_bytes_sec=up.speed_bytes_sec,
-                                eta_seconds=up.eta_seconds,
-                                detail_message="Downloading video track...",
+                                bytes_downloaded=combined_bytes,
+                                total_bytes=combined_total,
+                                progress_percent=pct,
+                                speed_bytes_sec=speed,
+                                detail_message="Downloading video & audio tracks...",
                             )
                         )
 
-                    self._transfer_stream(
-                        url=url,
-                        destination_path=video_part,
-                        task_id=task.id,
-                        progress_callback=video_progress,
-                        cancel_event=cancel_event,
-                        pause_event=pause_event,
-                        headers=selected.http_headers if selected else None,
-                        throttler=self.throttler,
-                        client=self._stream_client(),
-                        dns_cache=self._dns_cache,
-                        preserve_partial_on_error=True,
-                    )
+                    def video_progress(up: ProgressUpdate) -> None:
+                        with pair_lock:
+                            pair_state["v_bytes"] = up.bytes_downloaded
+                            pair_state["v_total"] = up.total_bytes
+                            pair_state["v_pct"] = up.progress_percent
+                            pair_state["v_speed"] = up.speed_bytes_sec
+                        _emit_pair_progress()
+
+                    def audio_progress(up: ProgressUpdate) -> None:
+                        with pair_lock:
+                            pair_state["a_bytes"] = up.bytes_downloaded
+                            pair_state["a_total"] = up.total_bytes
+                            pair_state["a_pct"] = up.progress_percent
+                            pair_state["a_speed"] = up.speed_bytes_sec
+                        _emit_pair_progress()
+
+                    def _dl_video() -> Path:
+                        return self._transfer_stream(
+                            url=url,
+                            destination_path=video_part,
+                            task_id=f"{task.id}:v",
+                            progress_callback=video_progress,
+                            cancel_event=pair_cancel,
+                            pause_event=pause_event,
+                            headers=selected.http_headers if selected else None,
+                            throttler=self.throttler,
+                            client=shared_client,
+                            dns_cache=self._dns_cache,
+                            preserve_partial_on_error=True,
+                        )
+
+                    def _dl_audio() -> Path:
+                        return self._transfer_stream(
+                            url=audio_format.url,
+                            destination_path=audio_part,
+                            task_id=f"{task.id}:a",
+                            progress_callback=audio_progress,
+                            cancel_event=pair_cancel,
+                            pause_event=pause_event,
+                            headers=audio_format.http_headers or None,
+                            throttler=self.throttler,
+                            client=shared_client,
+                            dns_cache=self._dns_cache,
+                            preserve_partial_on_error=True,
+                        )
+
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="xaku-av") as av_pool:
+                        v_future = av_pool.submit(_dl_video)
+                        a_future = av_pool.submit(_dl_audio)
+                        first_err: BaseException | None = None
+                        for fut in (v_future, a_future):
+                            try:
+                                fut.result()
+                            except BaseException as exc:
+                                if first_err is None:
+                                    first_err = exc
+                                    sibling_abort.set()
+                        if first_err is not None:
+                            if cancel_event.is_set() and not isinstance(
+                                first_err, DownloadCancelledError
+                            ):
+                                raise DownloadCancelledError("Download cancelled by user")
+                            raise first_err
+
                     try:
                         video_bytes = video_part.stat().st_size
                     except OSError:
                         pass
-
-                    # 2. Download audio track (85-97% of the task)
-                    def audio_progress(up: ProgressUpdate) -> None:
-                        total = (
-                            video_bytes + up.total_bytes
-                            if up.total_bytes
-                            else up.total_bytes
-                        )
-                        progress_callback(
-                            ProgressUpdate(
-                                task_id=task.id,
-                                status=TaskStatus.DOWNLOADING,
-                                bytes_downloaded=video_bytes + up.bytes_downloaded,
-                                total_bytes=total,
-                                progress_percent=round(
-                                    85.0 + (up.progress_percent * 0.12), 1
-                                ),
-                                speed_bytes_sec=up.speed_bytes_sec,
-                                eta_seconds=up.eta_seconds,
-                                detail_message="Downloading audio track...",
-                            )
-                        )
-
-                    self._transfer_stream(
-                        url=audio_format.url,
-                        destination_path=audio_part,
-                        task_id=task.id,
-                        progress_callback=audio_progress,
-                        cancel_event=cancel_event,
-                        pause_event=pause_event,
-                        headers=audio_format.http_headers or None,
-                        throttler=self.throttler,
-                        client=self._stream_client(),
-                        dns_cache=self._dns_cache,
-                        preserve_partial_on_error=True,
-                    )
 
                     # 3. Transition to MERGING state
                     task.status = TaskStatus.MERGING

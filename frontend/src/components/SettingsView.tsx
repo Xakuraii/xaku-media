@@ -27,11 +27,14 @@ import {
   FileText,
   CheckCircle2,
   Download,
+  Database,
+  ShieldCheck,
 } from "lucide-react";
 import type {
   AppPreferences,
   AppUpdateCheckResult,
   CookieProfileRecord,
+  DatabaseBackupInfo,
   FFmpegInfoResult,
   PythonBridgeStatus,
   SystemInfo,
@@ -127,6 +130,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [headerReferer, setHeaderReferer] = useState<string>("");
   const [headerAuth, setHeaderAuth] = useState<string>("");
   const [authFeedback, setAuthFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [backupInfo, setBackupInfo] = useState<DatabaseBackupInfo | null>(null);
+  const [backupRestoreMode, setBackupRestoreMode] = useState<"merge" | "replace">("merge");
+  const [backupBusy, setBackupBusy] = useState<"export" | "import" | null>(null);
+  const [backupIncludeHistory, setBackupIncludeHistory] = useState<boolean>(true);
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (initialSection !== "cookies") return;
@@ -158,7 +169,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     loadPreferences();
     loadAuthData();
+    void loadBackupInfo();
   }, []);
+
+  const loadBackupInfo = async () => {
+    if (!window.api?.getDatabaseBackupInfo) return;
+    try {
+      const info = await window.api.getDatabaseBackupInfo();
+      setBackupInfo(info);
+    } catch (err) {
+      console.warn("Failed to inspect database backup stats:", err);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    if (!window.api?.saveBackupFile || !window.api?.exportDatabaseBackup) return;
+    setBackupFeedback(null);
+    try {
+      const filePath = await window.api.saveBackupFile();
+      if (!filePath) return;
+      setBackupBusy("export");
+      const res = await window.api.exportDatabaseBackup({
+        file_path: filePath,
+        include_manifest_cache: true,
+        include_scan_history: backupIncludeHistory,
+      });
+      const kb = (res.size_bytes / 1024).toFixed(1);
+      setBackupFeedback({
+        type: "success",
+        message: `Exported ${res.counts.saved_sources} sources, ${res.counts.scan_cache_entries} cached scan keys, and ${res.counts.preferences} settings (${kb} KB) to ${res.file_path}.`,
+      });
+      await loadBackupInfo();
+    } catch (err: any) {
+      setBackupFeedback({
+        type: "error",
+        message: err?.message || "Failed to export database backup.",
+      });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleRestoreBackup = async () => {
+    if (!window.api?.selectBackupFile || !window.api?.importDatabaseBackup) return;
+    setBackupFeedback(null);
+    try {
+      const filePath = await window.api.selectBackupFile();
+      if (!filePath) return;
+      if (backupRestoreMode === "replace") {
+        const confirmed = window.confirm(
+          "Replace mode will reset your current Saved Sources, Favorites, Scan Cache, and Scan History before restoring from this backup.\n\nYour local download folders and browser cookie sessions will remain untouched. Continue?"
+        );
+        if (!confirmed) return;
+      }
+      setBackupBusy("import");
+      const res = await window.api.importDatabaseBackup({
+        file_path: filePath,
+        mode: backupRestoreMode,
+      });
+      if (window.api.getPreferences) {
+        const refreshedPrefs = await window.api.getPreferences();
+        setPrefs(refreshedPrefs);
+        setDraft(refreshedPrefs);
+        onConcurrencyChange?.(refreshedPrefs.max_concurrent_downloads);
+        onSpeedLimitChange?.(refreshedPrefs.max_download_speed_kbps ?? 0);
+        if (onThemeChange && refreshedPrefs.theme) {
+          onThemeChange(refreshedPrefs.theme);
+        }
+        onPreferencesUpdated?.(refreshedPrefs);
+      }
+      await Promise.all([loadBackupInfo(), loadAuthData()]);
+      setBackupFeedback({
+        type: "success",
+        message: `Restored (${res.mode}): ${res.restored.saved_sources} sources (${res.restored.favorites} favorites), ${res.restored.scan_cache_entries} scan cache keys, ${res.restored.preferences} preferences, and ${res.restored.scan_history} history entries.`,
+      });
+    } catch (err: any) {
+      setBackupFeedback({
+        type: "error",
+        message: err?.message || "Failed to restore backup file.",
+      });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
 
   const loadAuthData = async (showSpinner = false) => {
     if (showSpinner) setAuthRefreshing(true);
@@ -1282,6 +1375,181 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </section>
 
       {/* ========================================================================= */}
+      {/* 5b. Cross-Device Database & Scan Cache Backup / Restore */}
+      {/* ========================================================================= */}
+      <section className="bg-surface border border-hairline rounded-2xl p-6 space-y-5 shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3">
+          <div className="flex items-center space-x-2.5">
+            <Database className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                Portable Database Backup &amp; Restore
+              </h2>
+              <p className="text-[11px] text-muted font-mono">
+                Transfer Saved Sources, Favorites, Scan Cache, and portable settings between devices.
+              </p>
+            </div>
+          </div>
+          {backupInfo && (
+            <span className="px-2.5 py-0.5 rounded text-xs font-mono bg-page border border-hairline text-ink/80">
+              {(backupInfo.db_size_bytes / 1024).toFixed(1)} KB DB
+            </span>
+          )}
+        </div>
+
+        {/* Live Backup Summary Chips */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+          <div className="bg-raised border border-hairline rounded-xl p-3">
+            <span className="text-[11px] text-muted uppercase">Saved Sources</span>
+            <div className="text-base font-bold text-ink mt-0.5">
+              {backupInfo ? backupInfo.saved_sources : "—"}
+            </div>
+          </div>
+          <div className="bg-raised border border-hairline rounded-xl p-3">
+            <span className="text-[11px] text-muted uppercase">Favorites</span>
+            <div className="text-base font-bold text-ink mt-0.5">
+              {backupInfo ? backupInfo.favorites : "—"}
+            </div>
+          </div>
+          <div className="bg-raised border border-hairline rounded-xl p-3">
+            <span className="text-[11px] text-muted uppercase">Scan Cache Keys</span>
+            <div className="text-base font-bold text-ink mt-0.5">
+              {backupInfo ? backupInfo.scan_cache_entries : "—"}
+            </div>
+          </div>
+          <div className="bg-raised border border-hairline rounded-xl p-3">
+            <span className="text-[11px] text-muted uppercase">Scan History</span>
+            <div className="text-base font-bold text-ink mt-0.5">
+              {backupInfo ? backupInfo.scan_history : "—"}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-raised border border-hairline rounded-xl p-3.5 text-[11px] font-mono text-muted flex items-start space-x-2.5">
+          <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="text-ink/85 font-semibold">
+              Lightweight &amp; cross-device safe (compatible with xakumedia-library.json)
+            </p>
+            <p>
+              Includes Saved Sources, Favorites, Scan Cache of already-downloaded/skipped IDs (so New Only stays fast on a new PC), portable preferences, and scan history. Media files, local machine folders, browser cookies, and auth tokens are never exported or overwritten.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Export Card */}
+          <div className="bg-raised border border-hairline rounded-xl p-4 space-y-3 flex flex-col justify-between">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-ink">Export Portable Backup</span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-page border border-hairline text-muted">
+                  .json
+                </span>
+              </div>
+              <p className="text-[11px] font-mono text-muted">
+                Saves your portable SQLite progress and library-manifest scan cache to a single JSON file.
+              </p>
+              <label className="flex items-center space-x-2 text-[11px] font-mono text-ink/80 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={backupIncludeHistory}
+                  onChange={(e) => setBackupIncludeHistory(e.target.checked)}
+                  className="rounded border-hairline text-emerald-500 focus:ring-emerald-500"
+                />
+                <span>Include recent scan history summary (up to 500 entries)</span>
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleExportBackup()}
+              disabled={backupBusy !== null}
+              className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors flex items-center justify-center space-x-2"
+            >
+              {backupBusy === "export" ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>{backupBusy === "export" ? "Exporting..." : "Export Backup JSON"}</span>
+            </button>
+          </div>
+
+          {/* Restore Card */}
+          <div className="bg-raised border border-hairline rounded-xl p-4 space-y-3 flex flex-col justify-between">
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-ink">Restore from Backup</span>
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setBackupRestoreMode("merge")}
+                  className={`p-2 rounded-lg border text-left transition-all ${
+                    backupRestoreMode === "merge"
+                      ? "bg-accent/10 border-accent/40 text-ink"
+                      : "bg-surface border-hairline text-muted hover:text-ink"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold">Merge (Recommended)</div>
+                  <div className="text-[10px] font-mono text-muted">Keep existing + add missing</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBackupRestoreMode("replace")}
+                  className={`p-2 rounded-lg border text-left transition-all ${
+                    backupRestoreMode === "replace"
+                      ? "bg-amber-500/10 border-amber-500/40 text-ink"
+                      : "bg-surface border-hairline text-muted hover:text-ink"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold">Replace</div>
+                  <div className="text-[10px] font-mono text-muted">Reset sources &amp; cache first</div>
+                </button>
+              </div>
+              <p className="text-[11px] font-mono text-muted">
+                Local download folders and browser cookie sessions on this PC are always preserved.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRestoreBackup()}
+              disabled={backupBusy !== null}
+              className="w-full py-2 px-3 rounded-xl bg-accent hover:bg-accent-vivid disabled:opacity-50 text-on-accent text-xs font-semibold transition-colors flex items-center justify-center space-x-2"
+            >
+              {backupBusy === "import" ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {backupBusy === "import"
+                  ? "Restoring..."
+                  : backupRestoreMode === "replace"
+                  ? "Restore Backup (Replace)"
+                  : "Restore Backup (Merge)"}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {backupFeedback && (
+          <div
+            className={`p-3 rounded-xl border text-xs font-mono flex items-start space-x-2 ${
+              backupFeedback.type === "success"
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                : "bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300"
+            }`}
+          >
+            {backupFeedback.type === "success" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span>{backupFeedback.message}</span>
+          </div>
+        )}
+      </section>
+
+      {/* ========================================================================= */}
       {/* 6. System Runtime Diagnostics */}
       {/* ========================================================================= */}
       <section className="bg-surface border border-hairline rounded-2xl p-6 space-y-4 shadow-card">
@@ -1378,7 +1646,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <span className="px-2.5 py-0.5 rounded text-xs font-mono bg-page border border-hairline text-ink/80">
-            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.1.0"}
+            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.2.0"}
           </span>
         </div>
 

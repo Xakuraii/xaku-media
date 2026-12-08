@@ -108,6 +108,13 @@ def normalize_formats(
         if value is not None
     }
 
+    has_direct_http_stream = any(
+        (f.get("vcodec") or "none") != "none"
+        and str(f.get("protocol") or "").lower() in ("http", "https")
+        and "/hls_playlist/" not in str(f.get("url") or "").lower()
+        for f in raw_formats
+    )
+
     for f in raw_formats:
         vcodec = f.get("vcodec") or "none"
         acodec = f.get("acodec") or "none"
@@ -117,6 +124,16 @@ def normalize_formats(
             continue
         format_note = str(f.get("format_note") or "").lower()
         if "storyboard" in format_note:
+            continue
+        protocol = str(f.get("protocol") or "").lower()
+        fmt_url = str(f.get("url") or "").lower()
+        if has_direct_http_stream and (
+            protocol in ("m3u8", "m3u8_native")
+            or "/hls_playlist/" in fmt_url
+            or fmt_url.split("?", 1)[0].endswith(".m3u8")
+        ):
+            # HLS playlist URLs cannot be fetched via plain HTTP GET or played
+            # in standard <video> tags when direct progressive/DASH streams exist.
             continue
 
         format_id = str(f.get("format_id") or "unknown")

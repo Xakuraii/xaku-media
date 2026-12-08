@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..models.media import MediaItem, MediaType
 from ..models.post import Post, ProviderCapabilities, ScanOptions
@@ -112,6 +112,18 @@ class StageProgressTracker:
             if allow_early_stop and fav_ctx.record_section_post(stage, item):
                 break
         self.complete(stage)
+
+
+def decode_url_text(value: str | None) -> str | None:
+    """Decode percent-encoded UTF-8 URL segments/handles into readable Unicode."""
+    if not value or not isinstance(value, str):
+        return value
+    if "%" not in value:
+        return value
+    try:
+        return unquote(value, encoding="utf-8", errors="replace")
+    except Exception:
+        return value
 
 
 def host_of(url: str) -> str:

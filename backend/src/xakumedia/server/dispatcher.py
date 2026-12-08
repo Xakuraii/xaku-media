@@ -875,26 +875,34 @@ class RpcDispatcher:
             return {"cookie_header": None}
 
         def save_source_handler(params: dict[str, Any]) -> dict[str, Any]:
-            import uuid
-
             from ..db import default_repository
             from ..models.source import SavedSource
+            from ..scanning.favorite_cache import canonical_source_cache_key
+            from ..sources.avatars import (
+                _emit_source_updated,
+                cache_avatar_image_async,
+                get_cached_avatar_path,
+                invalidate_cached_avatar,
+            )
             from ..sources.rescan import enrich_source_metadata
+            from ..utils.stable_ids import stable_id
 
             repo = self.repository or default_repository
             url = params.get("url")
             if not url:
                 raise TypeError("Parameter 'url' is required.")
 
-            title = params.get("title") or url
-            source_id = params.get("id") or str(uuid.uuid4())
+            cleaned_url = str(url).strip()
+            title = params.get("title") or cleaned_url
+            canonical_key = canonical_source_cache_key(cleaned_url) or cleaned_url.lower()
+            source_id = params.get("id") or stable_id("source", canonical_key)
             tags = params.get("tags") or []
             if isinstance(tags, str):
                 tags = [t.strip() for t in tags.split(",") if t.strip()]
 
             source = SavedSource(
                 id=source_id,
-                url=str(url).strip(),
+                url=cleaned_url,
                 title=str(title).strip(),
                 platform=params.get("platform"),
                 category=params.get("category"),
@@ -912,12 +920,14 @@ class RpcDispatcher:
             source = enrich_source_metadata(
                 source,
                 repository=repo,
-                fetch_remote=True,
+                fetch_remote=False,
                 preserve_thumbnail=explicit_thumb,
             )
-            existing = repo.get_source_by_url(source.url)
-            if existing is not None and existing.id != source.id:
-                source.id = existing.id
+            existing = repo.get_source_by_url(source.url) or repo.get_source(source.id)
+            thumb_changed = False
+            if existing is not None:
+                if existing.id != source.id:
+                    source.id = existing.id
                 source.tags = list(dict.fromkeys([*(existing.tags or []), *(source.tags or [])]))
                 if "is_favorite" not in params:
                     source.is_favorite = existing.is_favorite
@@ -930,11 +940,52 @@ class RpcDispatcher:
                 )
                 if not source.thumbnail_url and existing.thumbnail_url:
                     source.thumbnail_url = existing.thumbnail_url
+                if (
+                    explicit_thumb
+                    and source.thumbnail_url
+                    and source.thumbnail_url != existing.thumbnail_url
+                ):
+                    thumb_changed = True
+                    invalidate_cached_avatar(source.url)
+                    if existing.url != source.url:
+                        invalidate_cached_avatar(existing.url)
+                    source.cached_avatar_path = None
+            elif explicit_thumb and source.thumbnail_url:
+                thumb_changed = True
+                invalidate_cached_avatar(source.url)
+                source.cached_avatar_path = None
+
+            if not thumb_changed and not source.cached_avatar_path:
+                source.cached_avatar_path = get_cached_avatar_path(
+                    source.url,
+                    expected_remote_url=source.thumbnail_url,
+                    strict_remote=bool(source.thumbnail_url),
+                )
+
             cached_path = source.cached_avatar_path
             saved = repo.save_source(source)
             if cached_path and not saved.cached_avatar_path:
                 saved.cached_avatar_path = cached_path
-            return {"source": saved.model_dump()}
+
+            payload = saved.model_dump()
+            _emit_source_updated(payload)
+            worker = cache_avatar_image_async(
+                saved,
+                saved.thumbnail_url,
+                force_refresh=thumb_changed or explicit_thumb,
+                repository=repo,
+            )
+            if explicit_thumb and worker is not None:
+                worker.join(timeout=0.35)
+                cached_now = get_cached_avatar_path(
+                    saved.url,
+                    expected_remote_url=saved.thumbnail_url,
+                    strict_remote=bool(saved.thumbnail_url),
+                )
+                if cached_now:
+                    saved.cached_avatar_path = cached_now
+                    payload = saved.model_dump()
+            return {"source": payload}
 
         def get_saved_sources_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -989,6 +1040,7 @@ class RpcDispatcher:
 
         def refresh_source_avatar_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
+            from ..sources.avatars import _emit_source_updated
             from ..sources.rescan import refresh_source_avatar
 
             repo = self.repository or default_repository
@@ -996,7 +1048,56 @@ class RpcDispatcher:
             if not source_id:
                 raise TypeError("Parameter 'source_id' is required.")
             refreshed = refresh_source_avatar(str(source_id), repository=repo)
-            return {"source": refreshed.model_dump() if refreshed else None}
+            if refreshed is None:
+                return {"source": None}
+            payload = refreshed.model_dump()
+            _emit_source_updated(payload)
+            return {"source": payload}
+
+        def get_database_backup_info_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..db.backup import get_backup_info
+
+            _ = params
+            repo = self.repository or default_repository
+            return get_backup_info(repository=repo)
+
+        def export_database_backup_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..db.backup import export_portable_backup
+
+            file_path = params.get("file_path")
+            if not file_path:
+                raise TypeError("Parameter 'file_path' is required.")
+            repo = self.repository or default_repository
+            return export_portable_backup(
+                str(file_path),
+                repository=repo,
+                include_manifest_cache=bool(params.get("include_manifest_cache", True)),
+                include_scan_history=bool(params.get("include_scan_history", True)),
+            )
+
+        def import_database_backup_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+            from ..db.backup import import_portable_backup
+
+            file_path = params.get("file_path")
+            if not file_path:
+                raise TypeError("Parameter 'file_path' is required.")
+            mode = str(params.get("mode") or "merge")
+            repo = self.repository or default_repository
+            result = import_portable_backup(str(file_path), repository=repo, mode=mode)
+            try:
+                from ..downloader import default_download_manager, default_throttler
+
+                default_download_manager.set_concurrency(default_config.max_concurrent_downloads)
+                default_download_manager.set_per_host_concurrency(
+                    default_config.max_downloads_per_host
+                )
+                default_throttler.set_speed_limit(default_config.max_download_speed_kbps)
+            except Exception:
+                pass
+            return result
 
         def delete_saved_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -1206,6 +1307,9 @@ class RpcDispatcher:
         self.register("rescan_source", rescan_source_handler)
         self.register("rescan_all_sources", rescan_all_sources_handler)
         self.register("refresh_source_avatar", refresh_source_avatar_handler)
+        self.register("get_database_backup_info", get_database_backup_info_handler)
+        self.register("export_database_backup", export_database_backup_handler)
+        self.register("import_database_backup", import_database_backup_handler)
         self.register("scan_download_library", scan_download_library_handler)
         self.register("delete_library_file", delete_library_file_handler)
         self.register("unskip_library_entry", unskip_library_entry_handler)

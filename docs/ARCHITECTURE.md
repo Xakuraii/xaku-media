@@ -9,10 +9,6 @@ The three primary runtime layers are:
 2. **Desktop Shell & Process Coordinator (Main Process):** An Electron runtime (Node.js) acting as an unprivileged host, security enforcer, window lifecycle manager, native dialog provider, and message broker.
 3. **Backend Computational Engine (Python 3.12 Process):** An independent Python background child process performing all network I/O, URL parsing, media extraction, chunked file streaming, SQLite database transactions, and FFmpeg stream multiplexing.
 
-### Interactive System Architecture Diagram
-> An interactive visual architecture diagram generated via Archify is available at:  
-> [xakumedia-architecture.html](file:///d:/Project/Personal/System/XakuMedia/.archify/architecture-xakumedia-20261111-110800/xakumedia-architecture.html)
-
 ### System Component Architecture (Mermaid)
 
 ```mermaid
@@ -50,8 +46,8 @@ flowchart TB
             SecurityUtil["Security Utilities (utils/)<br/>SSRF Parser, NTFS ADS & Traversal Defense"]
         end
 
-        Repo["MediaRepository (db/repository.py)<br/>SQLite Transactions & Batch Operations"]
-        Schema["Schema Engine (db/schema.py)<br/>Migrations V1 to V4 (WAL Mode)"]
+        Repo["MediaRepository (db/repository.py) & Backup (db/backup.py)<br/>SQLite WAL, Batch Writes & Cross-Device JSON Export/Import"]
+        Schema["Schema Engine (db/schema.py)<br/>Migrations V1 to V8 (WAL Mode)"]
     end
 
     subgraph LocalStorage["Local Host Filesystem & Storage"]
@@ -239,7 +235,7 @@ XakuMedia uses an **Adapter Pattern** to isolate external source extraction from
 ### 4.6 Local SQLite Persistence & Migration Engine
 - **Connection Management (`db/connection.py`):** Thread-safe connection manager operating in Write-Ahead Logging (`WAL`) mode with `foreign_keys = ON`, `busy_timeout = 10000`, and automatic transaction commits.
 - **Repository Layer (`db/repository.py`):** High-throughput data access layer using SQLite `executemany` batch transactions for inserting large media collections ($<20\text{ ms}$ for 1,000 items).
-- **Forward Migration Runner (`db/schema.py`):** Automated migration engine tracking versions via `schema_version` table (V1 to V4), self-healing missing columns, and ensuring schema consistency across updates.
+- **Forward Migration Runner (`db/schema.py`) & Portable Backup (`db/backup.py`):** Automated schema engine applying V1–V8 migrations with self-healing columns, paired with deterministic cross-device source IDs and portable JSON Backup & Restore (Saved Sources, Favorites, Scan Cache, portable settings).
 
 ### 4.7 Session Credentials & Cookie Management
 - **Netscape Parser (`auth/cookies.py`):** Tab-delimited 7-field parser supporting `#HttpOnly_` prefixes and standard Netscape formats.

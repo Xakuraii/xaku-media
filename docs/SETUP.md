@@ -12,7 +12,7 @@
 
 ## 2. Environment Verification
 
-Open PowerShell in the project root directory (`D:\Project\Personal\System\Xakuraii_Bulk_Downloader`) and run:
+Open PowerShell in the project root directory and run:
 
 ```powershell
 # Verify Python
@@ -70,14 +70,20 @@ npm run dev:frontend
 Convenient root scripts allow orchestrating all subsystems from the project root:
 
 ```powershell
-# Run full cross-stack test suite (Desktop smoke + all 140 Python tests)
+# Run full cross-stack test suite (Frontend + Desktop smoke + Python tests)
 npm test
 
 # Run desktop smoke test (Electron + Python engine IPC handshake)
 npm run test:desktop
 
-# Run all 140 Python automated unit & regression tests
+# Run all Python automated unit & regression tests
 npm run test:python
+
+# Run frontend unit tests
+npm run test:frontend
+
+# Run preflight environment verification (Node, Python venv, Rust core, FFmpeg)
+npm run verify
 
 # Run Python linter (cached inside backend/.ruff_cache)
 npm run lint:python
@@ -99,9 +105,6 @@ node scripts/db-tool.mjs compact
 
 # Clear completed, cancelled, or failed download tasks
 node scripts/db-tool.mjs clear-tasks
-
-# Export database summary as JSON
-node scripts/db-tool.mjs export-summary
 ```
 
 ---

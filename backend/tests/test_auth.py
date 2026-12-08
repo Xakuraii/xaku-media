@@ -941,3 +941,20 @@ def test_signed_media_cdn_and_canonical_rate_keys() -> None:
     assert canonical_rate_limit_key("https://x.com/user") == "x"
     assert canonical_rate_limit_key("https://youtu.be/abc") == "youtube"
     assert canonical_rate_limit_key("https://example.org/file") == "example.org"
+
+
+def test_chrome_session_cookies_support_requests_cookiejar_api() -> None:
+    from curl_cffi import requests as cf_requests
+    from requests.cookies import RequestsCookieJar
+
+    from xakumedia.providers.chrome_session import ChromeImpersonatedSession
+
+    session = ChromeImpersonatedSession(cf_requests)
+    try:
+        assert isinstance(session.cookies, RequestsCookieJar)
+        session.cookies.set("ct0", "csrf-123", domain=".x.com")
+        assert session.cookies.get("ct0", domain=".x.com") == "csrf-123"
+        del session.cookies["ct0"]
+        assert session.cookies.get("ct0", domain=".x.com") is None
+    finally:
+        session.close()

@@ -14,8 +14,8 @@ export const FaqSection: React.FC = () => {
       a: "Yes — 100% free, local-first, and MIT-licensed open source on GitHub with no subscriptions, telemetry, or ads.",
     },
     {
-      q: "How do Skip, Download Library, and folder merging work?",
-      a: "Each folder stores a portable xakumedia-library.json file recording downloaded and skipped items. If a creator renames their username, use Download Library's Merge Folder action to combine the old and new folders cleanly without re-downloading existing media.",
+      q: "How do Portable Backup, Skip, and Download Library work across PCs?",
+      a: "Export a lightweight JSON backup in Settings → Portable Database Backup & Restore to transfer Saved Sources, Favorites, Scan Cache, and portable settings without media blobs or session cookies. Pair it with each folder's xakumedia-library.json so New Only scans keep working seamlessly on any device.",
     },
     {
       q: "Why do some sites need cookies — and can I add multiple accounts?",

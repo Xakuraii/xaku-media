@@ -89,9 +89,10 @@ pub fn build_http_client(allow_private: bool) -> Client {
         attempt.follow()
     });
     Client::builder()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .redirect(policy)
         .build()

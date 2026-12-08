@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckSquare, Layers, Loader2, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import type {
   DiscoveredMediaItem,
+  SavedSourceRecord,
   ScanOptionsPayload,
   ScanPost,
 } from "../../../../desktop/shared/types";
@@ -25,6 +26,7 @@ import { useScanSelection } from "./useScanSelection";
 import {
   chooseFormat,
   countPosts,
+  decodePercentText,
   filterPosts,
   formatScanSourceLabel,
   orderItemsOldestFirst,
@@ -382,6 +384,11 @@ export function BulkScanView({
     void refreshSavedLinks();
   }, [refreshSavedLinks]);
 
+  const emitSourceUpdated = useCallback((source?: SavedSourceRecord | null) => {
+    if (!source) return;
+    window.dispatchEvent(new CustomEvent("xakumedia:source-updated", { detail: source }));
+  }, []);
+
   const saveScanLink = async (
     url: string,
     title: string,
@@ -397,6 +404,14 @@ export function BulkScanView({
       return;
     }
     setError(null);
+    if (extra?.thumbnail_url) {
+      const optimisticThumb = extra.thumbnail_url;
+      setSavedAvatars((prev) => {
+        const next = new Map(prev);
+        next.set(url, optimisticThumb);
+        return next;
+      });
+    }
     try {
       const alreadySaved = savedLinks.has(url);
       const res = await window.api.saveSource({
@@ -430,6 +445,7 @@ export function BulkScanView({
           return next;
         });
       }
+      emitSourceUpdated(res?.source);
       setNotice(
         alreadySaved && extra?.thumbnail_url
           ? `Updated profile avatar for ${res?.source?.title || title || canonicalUrl} in Saved Sources.`
@@ -503,7 +519,7 @@ export function BulkScanView({
 
   const pickSourceDetailsFromPosts = (url: string, posts: ScanPost[]) => {
     const cleanAuthor = (raw?: string | null) => {
-      const trimmed = (raw || "").trim().replace(/^@/, "");
+      const trimmed = decodePercentText(raw).trim().replace(/^@/, "");
       if (!trimmed || ["gallery", "unknown", "none", "user"].includes(trimmed.toLowerCase())) {
         return null;
       }
@@ -532,7 +548,7 @@ export function BulkScanView({
             seg.toLowerCase()
           )
         ) {
-          return seg.replace(/^@/, "");
+          return cleanAuthor(seg);
         }
       } catch {
         // ignore invalid url
@@ -675,6 +691,16 @@ export function BulkScanView({
           next.add(canonicalUrl);
           return next;
         });
+        const savedThumb = res?.source?.thumbnail_url || details.thumbnail_url;
+        if (savedThumb) {
+          setSavedAvatars((prev) => {
+            const next = new Map(prev);
+            next.set(url, savedThumb);
+            next.set(canonicalUrl, savedThumb);
+            return next;
+          });
+        }
+        emitSourceUpdated(res?.source);
         saved += 1;
       }
       setNotice(`Bookmarked ${saved} link${saved === 1 ? "" : "s"}.`);

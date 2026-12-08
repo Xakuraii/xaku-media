@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Bookmark, Check, Eye, Loader2, Trash2, X } from "lucide-react";
 import { explainScanFailure } from "./errors";
 import type { JobEntry } from "./types";
-import { computeScanProgress, formatScanSourceLabel, hostOf, statusTone } from "./utils";
+import { computeScanProgress, decodeNonAsciiUri, formatScanSourceLabel, hostOf, statusTone } from "./utils";
 
 function formatElapsed(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
@@ -142,7 +142,10 @@ export function JobStatusList({
               >
                 {snapshot.status}
               </span>
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink/80" title={snapshot.url}>
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-xs text-ink/80"
+                title={decodeNonAsciiUri(snapshot.url)}
+              >
                 <span className="font-semibold text-ink">{displayLabel}</span>
                 {displayLabel !== host && (
                   <span className="ml-1.5 text-[10px] text-faint">({host})</span>

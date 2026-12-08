@@ -4,11 +4,11 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Favorites tab & platform-grouped sources: star creators with a heart, group by Facebook / TikTok / Instagram / X / YouTube, use Select All per platform, and run sequential Auto Rescan",
-    "Favorites-only SQLite incremental cache & Only New scan option: builds a full baseline on the first Favorite scan, then skips already-downloaded/skipped items via early-stop while keeping unhandled items visible until handled",
-    "Tab-persistent background scans, creator-name scan cards (replacing bare domain text), Facebook profile.php?id= canonicalization, Facebook 24h Stories, and 1-click Delete all scans",
-    "Chrome BoringSSL HTTP/2 TLS impersonation (curl_cffi chrome136), checkpoint/429 session circuit breaker, zero background/CDN cookie leaks, and human-paced pagination",
-    "Hybrid Rust + Python native engine, standalone cross-platform Photos grid, Shift-Click range selection, H.264/Range local preview, and quality-aware FFmpeg muxing",
+    "Portable Cross-Device Backup & Restore: export Saved Sources, Favorites, Scan Cache (plus xakumedia-library.json settled keys), and settings to a lightweight JSON file to move seamlessly between PCs without rescanning from scratch",
+    "Accelerated Rust Transfer Engine: 4-part parallel Range downloads (>= 8 MB), parallel video+audio dual-stream fetching, fast stall/zombie recovery, and speed-limit support while keeping full throughput",
+    "Universal Scan Cache & Instant Avatar Refresh: every scan warms SQLite cache so Only New scans finish in seconds without weakening session safety, and Saved Source avatars refresh in real time",
+    "Platform Discovery Upgrades: restored X (Twitter) scanning, real full-motion YouTube video & Shorts stream selection, and clean Unicode/CJK creator handles",
+    "Built on Chrome BoringSSL HTTP/2 TLS impersonation, multi-account cookie failover, checkpoint/429 circuit breakers, standalone Photo grid, and lossless FFmpeg muxing",
   ];
 
   return (
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Latest v2.1.0 Favorites &amp; Incremental Cache release plus v2.0.1 session-safety highlights.
+            Latest v2.2.0 Speed, Universal Scan Cache &amp; Portable Backup release plus Favorites &amp; session-safety highlights.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Favorites &amp; Fast Cache
+                    Fast Rust &amp; Portable Backup
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">

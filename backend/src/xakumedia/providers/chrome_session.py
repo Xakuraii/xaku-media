@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import copy
 from http import HTTPStatus
-from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
 
 from ..core.logging import get_logger
@@ -82,6 +82,10 @@ class ChromeImpersonatedSession:
     def __init__(self, cf_requests: Any) -> None:
         self._cf_requests = cf_requests
         self._session = cf_requests.Session(impersonate=CHROME_IMPERSONATE_TARGET)
+        # gallery-dl extractors (notably twitter) invoke RequestsCookieJar APIs
+        # such as cookies.get("ct0", domain=...), .set(...), and del cookies[...].
+        # curl_cffi's default jar is a raw http.cookiejar.CookieJar lacking those.
+        self._session.cookies.jar = RequestsCookieJar()
         self.headers: CaseInsensitiveDict[str] = CaseInsensitiveDict(
             {
                 "User-Agent": WINDOWS_CHROME_UA,
@@ -94,7 +98,7 @@ class ChromeImpersonatedSession:
         )
 
     @property
-    def cookies(self) -> CookieJar:
+    def cookies(self) -> RequestsCookieJar:
         return self._session.cookies.jar
 
     def close(self) -> None:

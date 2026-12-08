@@ -20,13 +20,13 @@ export const FeaturesSection: React.FC = () => {
       icon: Cpu,
       title: "Hybrid Rust + Python engine",
       description:
-        "Native PyO3 streaming transfers, fast library/manifest indexing, DASH MPD parsing, and HTTP Range resumption backed by local SQLite WAL.",
+        "Native PyO3 segmented 4-part Range transfers, parallel video+audio downloads, fast manifest indexing, and fast stall recovery backed by local SQLite WAL.",
     },
     {
       icon: Sparkles,
-      title: "Favorites, Auto Rescan & SQLite cache",
+      title: "Universal Scan Cache & Only New",
       description:
-        "Star favorite creators by platform, run polite sequential Auto Rescan with Only New filtering and SQLite early-stop caching, and clear completed scan lists in 1 click.",
+        "Every scan warms SQLite so Only New scans skip already-downloaded/skipped items quickly, while normal scans show everything and respect platform session limits.",
     },
     {
       icon: Film,
@@ -36,9 +36,9 @@ export const FeaturesSection: React.FC = () => {
     },
     {
       icon: FolderSync,
-      title: "Creator folders, merge & sync",
+      title: "Portable Backup & folder sync",
       description:
-        "Portable xakumedia-library.json manifests, optional chronological post-date naming, folder delete/merge on username changes, and Retry All.",
+        "Export Saved Sources, Favorites, Scan Cache, and preferences to one lightweight JSON alongside xakumedia-library.json so moving to a new PC picks up seamlessly.",
     },
     {
       icon: Cookie,

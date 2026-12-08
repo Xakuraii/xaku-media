@@ -11,6 +11,7 @@
  *   node scripts/db-tool.mjs scans [limit]
  *   node scripts/db-tool.mjs saved [limit]
  *   node scripts/db-tool.mjs tasks [status]
+ *   node scripts/db-tool.mjs compact
  *   node scripts/db-tool.mjs clear-scans
  *   node scripts/db-tool.mjs clear-tasks
  */
@@ -129,8 +130,9 @@ print(json.dumps(items))
   }
 
   for (const item of items) {
-    console.log(`  [${colors.cyan}${item.category}${colors.reset}] ${colors.bold}${item.url}${colors.reset}`);
-    console.log(`     ${colors.dim}Scan ID: ${item.id} | Items: ${item.item_count} | ${item.scanned_at}${colors.reset}`);
+    const targetUrl = item.raw_url || item.normalized_url || item.url || "(unknown)";
+    console.log(`  [${colors.cyan}${item.category}${colors.reset}] ${colors.bold}${targetUrl}${colors.reset}`);
+    console.log(`     ${colors.dim}Scan ID: ${item.id} | Status: ${item.status || "completed"} | Items: ${item.item_count} | ${item.scanned_at}${colors.reset}`);
   }
   console.log();
 }
@@ -183,10 +185,31 @@ print(json.dumps([t.model_dump(mode="json") for t in tasks]))
 
   for (const task of tasks) {
     const stColor = task.status === "completed" ? colors.green : task.status === "failed" ? colors.red : colors.yellow;
-    console.log(`  [${stColor}${task.status}${colors.reset}] ${colors.bold}${task.media_title || task.id}${colors.reset}`);
+    const label = task.media_item?.title || task.media_title || task.id;
+    console.log(`  [${stColor}${task.status}${colors.reset}] ${colors.bold}${label}${colors.reset}`);
     console.log(`     ${colors.dim}ID: ${task.id} | Dest: ${task.destination_path} | Progress: ${task.progress_percent}%${colors.reset}`);
   }
   console.log();
+}
+
+function compactDatabase() {
+  const snippet = `
+from xakumedia.core.config import default_config
+from xakumedia.db.connection import get_db_connection
+import json
+
+db_path = default_config.database_path
+before = db_path.stat().st_size if db_path.exists() else 0
+with get_db_connection(db_path) as conn:
+    conn.execute("VACUUM")
+    conn.execute("PRAGMA optimize")
+after = db_path.stat().st_size if db_path.exists() else 0
+print(json.dumps({"before": before, "after": after}))
+`;
+  const result = JSON.parse(runPythonDbSnippet(snippet));
+  console.log(
+    `\n${colors.green}✔ Compacted SQLite database (${(result.before / 1024).toFixed(2)} KB -> ${(result.after / 1024).toFixed(2)} KB).${colors.reset}\n`
+  );
 }
 
 function clearScans() {
@@ -215,13 +238,14 @@ ${colors.bold}XakuMedia Database Tool (db-tool.mjs)${colors.reset}
 
 ${colors.bold}Usage:${colors.reset}
   node scripts/db-tool.mjs [command] [args...]
-  npm run db:status
+  npm run db:stats
 
 ${colors.bold}Commands:${colors.reset}
   stats, status       Display database path, tables, and row counts
   scans [limit]       List recent scanned URLs (default: 10)
   saved [limit]       List saved media items (default: 10)
   tasks [status]      List download tasks (optional: queued, completed, etc.)
+  compact             Run VACUUM and PRAGMA optimize on SQLite database
   clear-scans         Clear all scan history entries from SQLite
   clear-tasks         Clear completed/terminal download tasks
   help, -h            Show this help reference
@@ -245,6 +269,9 @@ switch (cmd.toLowerCase()) {
     break;
   case "tasks":
     showTasks(args[1] || null);
+    break;
+  case "compact":
+    compactDatabase();
     break;
   case "clear-scans":
     clearScans();

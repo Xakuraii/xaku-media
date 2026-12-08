@@ -1,6 +1,6 @@
 {
   "name": "xakumedia",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Local-first Windows Desktop Bulk Media Downloader",
   "private": true,
   "main": "desktop/dist/main.cjs",
@@ -9,7 +9,6 @@
     "dev": "node scripts/dev.mjs",
     "dev:frontend": "npm --prefix frontend run dev",
     "build": "npm run build:all",
-    "build:icons": ".\\backend\\.venv\\Scripts\\python.exe scripts/generate_icons.py",
     "build:desktop": "node scripts/build-desktop.mjs",
     "build:frontend": "npm --prefix frontend run build",
     "build:all": "npm run build:frontend && npm run build:desktop",

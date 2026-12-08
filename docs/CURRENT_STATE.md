@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
-**Last Updated:** December 3, 2026
-**Active Milestone:** XakuMedia v2.1.0 — Favorites, Sequential Auto Rescan & SQLite Incremental Cache
-**Overall Status:** Released as **v2.1.0** adding the **Favorites** tab with platform grouping, **Select All**, polite sequential **Auto Rescan**, a dedicated **Favorites-only SQLite incremental cache** (Migration V8) with cross-provider early-stop and unhandled item preservation, the **Only New** scan option, tab-resilient background scans, creator-name scan labels, **1-click Delete All** cleanup, Facebook `profile.php?id=` canonicalization, and `2.1.0` Windows installers on top of the `v2.0.1` session-safety & Rust + Python core.
+**Last Updated:** December 9, 2026
+**Active Milestone:** XakuMedia v2.2.0 — Accelerated Rust Transfers, Universal Scan Cache & Cross-Device Portable Backup
+**Overall Status:** Updated to **v2.2.0** adding **Cross-Device Portable Database & Scan Cache Backup / Restore** (`db/backup.py`, deterministic source IDs, Settings UI), **Accelerated Rust Multi-Part Range & Parallel Dual-Stream Downloads** (`engine-rs`), **Universal Scan Cache** across all scans so `Only New` scans skip known settled posts fast while keeping normal scans complete and social sessions safe, **Real-Time Saved Source Avatar Refresh** (`Cache-Control: no-cache`, `?v=` cache-busting, live `source:updated` events), **X / YouTube / Unicode handle fixes**, and cleaned developer automation in `scripts/` on top of `v2.1.0`.
 
 ---
 
@@ -373,6 +373,13 @@ The system relies on a secure 3-tier desktop architecture:
     - Added **Favorites** workflow (`saved_sources.is_favorite` in V7 + `set_source_favorite` RPC), platform-grouped Saved Sources/Favorites (`Facebook`, `TikTok`, `Instagram`, `X`, `YouTube`, `Others`), per-platform **Select All**, sequential **Auto Rescan** queue (`useScanJobs` lifted to `App.tsx` with 2s social-host cooldown, watchdog fallback, and tab-switch persistence), `Only new` scan option, creator-name scan card headers (`formatScanSourceLabel`), and 1-click **Delete all scans** cleanup on both the `Scans` container and finished `Auto Rescan` summary.
     - Implemented **Favorites-only SQLite incremental cache** (`favorite_scan_cache` table + `saved_sources.last_favorite_scan_at` in V8): first Favorite scan runs a full baseline scan, subsequent Favorite scans stop chronological feeds (`StageProgressTracker`, `GalleryDlProvider`, `YtDlpProvider`) after `6` consecutive `downloaded`/`skipped` posts while keeping older unhandled `'pending'` posts surfaced until handled, and users can clear a creator's cache in one click (`clear_favorite_cache`). Default **Scan Media** continues scanning completely from the start.
     - Fixed Facebook `profile.php?id=` canonicalization so numeric IDs never adopt unrelated vanity slugs, integrated live 24h Facebook Stories alongside Highlights, updated `landing/` + docs to `v2.1.0`, and packaged `XakuMedia-Setup-2.1.0.exe` (`184,494,716` bytes), `XakuMedia-Portable-2.1.0.exe` (`162,875,333` bytes), and `win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with `ruff` clean, **348 passed** (`pytest`), **19 passed** (`test:frontend`), `npm run typecheck` clean, and `npm run test:desktop` smoke test passing (`2.1.0`).
+  - **Version 2.2.0 Release — Accelerated Rust Transfers, Universal Scan Cache, Real-Time Avatars & Cross-Device Backup (`engine-rs/`, `db/backup.py`, `scanning/manager.py`, `avatars.py`, `dispatcher.py`, `SettingsView.tsx`, `SavedSourcesView.tsx`, `scripts/`):**
+    - Restored X scanning, fixed YouTube videos & Shorts streaming full motion instead of single-frame tracks, and improved Unicode/CJK handle & URL decoding across scan cards and creator folders.
+    - Extended SQLite `favorite_scan_cache` population to ALL scans (`use_early_stop` for `only_new` / Favorites, full crawl for `only_new=False`) so `Only New` scans skip known downloaded/skipped posts immediately without weakening Facebook/Instagram session pacing or cooldowns.
+    - Accelerated Rust downloads (`engine-rs/src/transfer.rs`, `security.rs`, `downloader/manager.py`) with 4-part segmented parallel Range transfers (`>= 8 MB`), parallel video+audio dual-stream downloading, active Rust worker usage even when speed limits are enabled, 1 MB buffers, tuned HTTP pooling/keepalive/`tcp_nodelay`, and fast stall/`< 2 KB/s` zombie recovery.
+    - Fixed Saved Source avatar refresh latency via `Cache-Control: no-cache` on `media-loader://`, query cache-busting, stale disk-cache invalidation, non-blocking background avatar caching with bounded 350ms explicit-thumbnail join, optimistic UI updates, and live `source:updated` push events.
+    - Implemented cross-device **Portable Database Backup & Restore** (`db/backup.py`, Settings UI, deterministic `stable_id("source", ...)` IDs, `merge`/`replace` restore modes, `xakumedia-library.json` settled cache folding, secret-header sanitization, zero local path/cookie leakage) and cleaned up dead scripts (`scripts/benchmark_engine.py`, `generate_icons.py`) while keeping and updating `scripts/run.ps1` and `scripts/README.md`.
+    - **Verification & Packaging:** `cargo test --manifest-path engine-rs/Cargo.toml` (**5 passed**), `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**365 passed**), `npm run typecheck` clean, `npm run test:frontend` (**22 passed**), `npm run test:desktop` smoke test passed (`2.2.0`), and `npm run build` + `npm run package:win` built `XakuMedia-Setup-2.2.0.exe` (`184,622,955` bytes), `XakuMedia-Portable-2.2.0.exe` (`163,013,241` bytes), and `win-unpacked/XakuMedia.exe` (`188,875,776` bytes).
 
 ---
 
@@ -388,10 +395,10 @@ The system relies on a secure 3-tier desktop architecture:
 
 ## 5. Project Completion & Release Sign-Off
 
-**Status:** **All 24 Roadmap Milestones Complete (v0.1.0 Production Release)**
+**Status:** **v2.2.0 Production Release Ready**
 
 ### Release Verification Summary:
-1. **End-to-End Functionality:** Complete URL discovery, direct image/video scanning, `yt-dlp` video extraction, `gallery-dl` album extraction, non-destructive sequential file organization, and FFmpeg stream merging.
+1. **End-to-End Functionality:** Complete 5-platform & web URL discovery, `yt-dlp`/`gallery-dl` + Rust accelerated transfers, lossless FFmpeg muxing, Universal Scan Cache (`Only New` acceleration), and Cross-Device Portable Backup & Restore.
 2. **Reliability & Recovery:** SQLite task persistence in WAL mode, startup recovery audit of partial `.part` files, bounded worker slot concurrency, and token-bucket bandwidth throttling.
 3. **Security Hardening:** Multi-format IP literal SSRF protection, Windows NTFS Alternate Data Streams mitigation, path traversal prevention, and strict Content Security Policy.
 4. **Performance:** Sub-20ms batch persistence for 1,000 items, $O(1)$ memoized status lookups, 48-item DOM windowing, and 64 KB constant RAM streaming.

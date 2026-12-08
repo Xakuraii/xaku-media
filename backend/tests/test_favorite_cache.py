@@ -101,7 +101,9 @@ def test_canonical_source_cache_key_unifies_variants() -> None:
     )
 
 
-def test_default_scan_ignores_favorite_cache(tmp_path: Path) -> None:
+def test_universal_scan_cache_preserves_full_normal_scan_and_speeds_only_new(
+    tmp_path: Path,
+) -> None:
     repo = MediaRepository(db_path=tmp_path / "test.db")
     url = "https://www.tiktok.com/@creator"
     repo.save_source(
@@ -110,7 +112,7 @@ def test_default_scan_ignores_favorite_cache(tmp_path: Path) -> None:
             url=url,
             title="Creator",
             platform="TikTok",
-            is_favorite=True,
+            is_favorite=False,
         )
     )
 
@@ -131,34 +133,50 @@ def test_default_scan_ignores_favorite_cache(tmp_path: Path) -> None:
             )
 
         def iter_posts(self, candidate, options, cancel_event, on_total=None, **kwargs):
-            assert getattr(options, "_favorite_cache_ctx", None) is None
             tracker = StageProgressTracker([("posts", 100.0)], on_total, options=options)
             state = SimpleNamespace(posts_emitted=0, media_count=0)
+
             def _gen():
                 for p in posts:
                     seen_in_provider.append(p.id)
                     state.posts_emitted += 1
                     yield p
+
             yield from tracker.track("posts", _gen(), state)
 
     def fake_annotate(items, context=None):
         for item in items:
             item.library_status = "downloaded"
 
-    # Even with only_new=True, default Scan Media does not use/populate Favorite cache
-    snap = _run_scan(
+    # 1. Normal scan (only_new=False): crawls full feed without early-stop, shows all
+    #    10 posts, AND populates favorite_scan_cache so repeat only_new scans are fast.
+    snap_full = _run_scan(
+        repo,
+        url,
+        ScanOptions(only_new=False, use_favorite_cache=False),
+        _Provider(),
+        fake_annotate,
+    )
+    assert snap_full["status"] == "completed"
+    assert len(seen_in_provider) == 10
+    assert len(snap_full["posts"]) == 10
+    src = repo.get_source("src-1")
+    assert src is not None
+    assert src.favorite_cache_count == 10
+
+    # 2. Subsequent only_new=True scan uses the warm cache and early-stops after 6
+    #    consecutive settled posts, emitting 0 posts instead of crawling all 10.
+    seen_in_provider.clear()
+    snap_new = _run_scan(
         repo,
         url,
         ScanOptions(only_new=True, use_favorite_cache=False),
         _Provider(),
         fake_annotate,
     )
-    assert snap["status"] == "completed"
-    assert len(seen_in_provider) == 10
-    src = repo.get_source("src-1")
-    assert src is not None
-    assert src.last_favorite_scan_at is None
-    assert src.favorite_cache_count == 0
+    assert snap_new["status"] == "completed"
+    assert len(seen_in_provider) == 6
+    assert len(snap_new["posts"]) == 0
 
 
 def test_favorite_cache_baseline_early_stop_and_pending_preservation(tmp_path: Path) -> None:

@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { SavedSourceRecord } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
-import { formatScanSourceLabel } from "../src/components/bulk-scan/utils";
+import {
+  chooseFormat,
+  decodeNonAsciiUri,
+  decodePercentText,
+  formatScanSourceLabel,
+} from "../src/components/bulk-scan/utils";
 import {
   classifySourcePlatform,
   formatSourceAuthorHandle,
@@ -81,4 +86,54 @@ test("formatScanSourceLabel shows creator name or ID instead of bare platform do
     }),
     "Real Creator"
   );
+});
+
+test("decodes international handles and URLs across Chinese and other scripts", () => {
+  const cnUrl = "https://www.youtube.com/@%E4%B8%AD%E6%96%87%E9%A2%91%E9%81%93/videos";
+  assert.equal(decodeNonAsciiUri(cnUrl), "https://www.youtube.com/@中文频道/videos");
+  assert.equal(
+    decodeNonAsciiUri("https://example.com/a%2Fb?q=1%202&name=%E6%97%A5%E6%9C%AC%E8%AA%9E"),
+    "https://example.com/a%2Fb?q=1%202&name=日本語"
+  );
+  assert.equal(decodePercentText("@%ED%95%9C%EA%B5%AD%EC%96%B4"), "@한국어");
+  assert.equal(formatScanSourceLabel(cnUrl), "@中文频道");
+  assert.equal(formatSourceAuthorHandle("%E1%9E%81%E1%9F%92%E1%9E%98%E1%9F%82%E1%9E%9A"), "@ខ្មែរ");
+});
+
+test("chooseFormat avoids HLS playlist manifests when direct streams exist", () => {
+  const picked = chooseFormat(
+    {
+      id: "yt-short",
+      source_url: "https://www.youtube.com/shorts/abc",
+      media_type: "video",
+      original_url: "https://www.youtube.com/shorts/abc",
+      available_formats: [
+        {
+          format_id: "614",
+          container: "mp4",
+          resolution: "1080p",
+          video_codec: "vp09.00.40.08",
+          height: 1080,
+          width: 1920,
+          is_direct_stream: false,
+          requires_merge: true,
+          url: "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/123",
+        },
+        {
+          format_id: "137",
+          container: "mp4",
+          resolution: "1080p",
+          video_codec: "avc1.640028",
+          height: 1080,
+          width: 1920,
+          filesize_bytes: 5000000,
+          is_direct_stream: false,
+          requires_merge: true,
+          url: "https://rr3.googlevideo.com/videoplayback?itag=137",
+        },
+      ],
+    },
+    "1080p"
+  );
+  assert.equal(picked?.format_id, "137");
 });
