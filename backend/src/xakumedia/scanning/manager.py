@@ -477,13 +477,13 @@ class ScanManager:
 
             library_ctx = LibraryLookupContext()
             fav_ctx = None
+            use_early_stop = bool(options.only_new or options.use_favorite_cache)
+            record_cache = hasattr(self.repository, "save_favorite_cache_results")
             settled_to_cache: dict[str, tuple[str, list[str]]] = {}
             pending_to_cache: dict[str, tuple[str, Post]] = {}
             remove_pending_keys: list[str] = []
             seen_live_pending_keys: set[str] = set()
-            if options.use_favorite_cache and hasattr(
-                self.repository, "get_favorite_cache_state"
-            ):
+            if use_early_stop and hasattr(self.repository, "get_favorite_cache_state"):
                 try:
                     manifest_identities, manifest_post_keys = (
                         collect_manifest_settled_for_source(job.url, context=library_ctx)
@@ -501,7 +501,7 @@ class ScanManager:
                             fav_ctx.settled_keys.add(mkey)
                     options._favorite_cache_ctx = fav_ctx
                 except Exception as exc:
-                    logger.warning(f"Could not load Favorite cache for {job.url}: {exc}")
+                    logger.warning(f"Could not load scan cache for {job.url}: {exc}")
                     fav_ctx = None
 
             def emit_post(post_obj: Post) -> None:
@@ -566,7 +566,9 @@ class ScanManager:
                     seen_media.add(item.id)
 
                 annotate_items(new_items, context=library_ctx)
-                if fav_ctx is not None:
+                post_pkey = ""
+                post_section = ""
+                if record_cache:
                     post_pkey, post_aliases = extract_post_cache_keys(post)
                     post_section = extract_section_for_post(post)
                     if all(
@@ -574,10 +576,9 @@ class ScanManager:
                         for item in new_items
                     ):
                         settled_to_cache[post_pkey] = (post_section, post_aliases)
-                        fav_ctx.settled_keys.update(post_aliases)
+                        if fav_ctx is not None:
+                            fav_ctx.settled_keys.update(post_aliases)
                         remove_pending_keys.append(post_pkey)
-                else:
-                    post_pkey, post_section = "", ""
 
                 if options.only_new:
                     unhandled_items = [
@@ -594,9 +595,17 @@ class ScanManager:
                         continue
 
                 post.media_items = new_items
-                if fav_ctx is not None and post_pkey:
-                    pending_to_cache[post_pkey] = (post_section, post.model_copy(deep=True))
-                    seen_live_pending_keys.add(post_pkey)
+                if record_cache and post_pkey and post_pkey not in settled_to_cache:
+                    unhandled_for_cache = [
+                        item
+                        for item in new_items
+                        if item.library_status not in ("downloaded", "skipped")
+                    ]
+                    if unhandled_for_cache:
+                        cached_copy = post.model_copy(deep=True)
+                        cached_copy.media_items = unhandled_for_cache
+                        pending_to_cache[post_pkey] = (post_section, cached_copy)
+                        seen_live_pending_keys.add(post_pkey)
 
                 emit_post(post)
 
@@ -615,55 +624,61 @@ class ScanManager:
             # Surface cached unhandled ('pending') posts from earlier Favorite scans
             # even when early-stop halted above them, and promote newly settled ones.
             if (
-                fav_ctx is not None
+                record_cache
                 and not job.cancel_event.is_set()
                 and not job.progress.limit_applied
             ):
-                for pkey, (cached_post, first_seen_at) in fav_ctx.pending_entries.items():
-                    if pkey in seen_live_pending_keys or pkey in settled_to_cache:
-                        continue
-                    if is_ephemeral_story_expired(cached_post, first_seen_at):
-                        remove_pending_keys.append(pkey)
-                        continue
-                    if cached_post.id in seen_posts:
-                        continue
-                    rechecked_items = [
-                        item
-                        for item in cached_post.media_items
-                        if item.id not in seen_media
-                        and (options.include_images or item.media_type != MediaType.IMAGE)
-                        and (options.include_videos or item.media_type != MediaType.VIDEO)
-                    ]
-                    if not rechecked_items:
-                        continue
-                    annotate_items(rechecked_items, context=library_ctx)
-                    p_section = extract_section_for_post(cached_post)
-                    _, p_aliases = extract_post_cache_keys(cached_post)
-                    if all(
-                        item.library_status in ("downloaded", "skipped")
-                        for item in rechecked_items
-                    ):
-                        settled_to_cache[pkey] = (p_section, p_aliases)
-                        remove_pending_keys.append(pkey)
-                        continue
+                if fav_ctx is not None:
+                    for pkey, (cached_post, first_seen_at) in fav_ctx.pending_entries.items():
+                        if pkey in seen_live_pending_keys or pkey in settled_to_cache:
+                            continue
+                        if is_ephemeral_story_expired(cached_post, first_seen_at):
+                            remove_pending_keys.append(pkey)
+                            continue
+                        if cached_post.id in seen_posts:
+                            continue
+                        rechecked_items = [
+                            item
+                            for item in cached_post.media_items
+                            if item.id not in seen_media
+                            and (options.include_images or item.media_type != MediaType.IMAGE)
+                            and (options.include_videos or item.media_type != MediaType.VIDEO)
+                        ]
+                        if not rechecked_items:
+                            continue
+                        annotate_items(rechecked_items, context=library_ctx)
+                        p_section = extract_section_for_post(cached_post)
+                        _, p_aliases = extract_post_cache_keys(cached_post)
+                        if all(
+                            item.library_status in ("downloaded", "skipped")
+                            for item in rechecked_items
+                        ):
+                            settled_to_cache[pkey] = (p_section, p_aliases)
+                            remove_pending_keys.append(pkey)
+                            continue
 
-                    unhandled_cached = [
-                        item
-                        for item in rechecked_items
-                        if item.library_status not in ("downloaded", "skipped")
-                    ]
-                    if not unhandled_cached:
-                        settled_to_cache[pkey] = (p_section, p_aliases)
-                        remove_pending_keys.append(pkey)
-                        continue
-                    for item in unhandled_cached:
-                        seen_media.add(item.id)
-                    seen_posts.add(cached_post.id)
-                    cached_post.media_items = unhandled_cached
-                    pending_to_cache[pkey] = (p_section, cached_post.model_copy(deep=True))
-                    emit_post(cached_post)
+                        unhandled_cached = [
+                            item
+                            for item in rechecked_items
+                            if item.library_status not in ("downloaded", "skipped")
+                        ]
+                        if not unhandled_cached:
+                            settled_to_cache[pkey] = (p_section, p_aliases)
+                            remove_pending_keys.append(pkey)
+                            continue
+                        for item in unhandled_cached:
+                            seen_media.add(item.id)
+                        seen_posts.add(cached_post.id)
+                        cached_post.media_items = unhandled_cached
+                        pending_to_cache[pkey] = (p_section, cached_post.model_copy(deep=True))
+                        emit_post(cached_post)
 
-                if hasattr(self.repository, "save_favorite_cache_results"):
+                if (
+                    settled_to_cache
+                    or pending_to_cache
+                    or remove_pending_keys
+                    or fav_ctx is not None
+                ):
                     try:
                         self.repository.save_favorite_cache_results(
                             job.url,
@@ -680,7 +695,7 @@ class ScanManager:
                             mark_initialized=True,
                         )
                     except Exception as exc:
-                        logger.warning(f"Could not save Favorite cache for {job.url}: {exc}")
+                        logger.warning(f"Could not save scan cache for {job.url}: {exc}")
 
             # Persist before the job is marked complete so readers never see a
             # completed scan whose posts are still queued in memory.

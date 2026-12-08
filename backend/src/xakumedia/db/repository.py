@@ -1898,7 +1898,9 @@ class MediaRepository:
                 expand_variants=_expand_key_variants,
             )
 
-            ctx.initialized = bool(has_baseline or len(rows) > 0)
+            ctx.initialized = bool(
+                has_baseline or len(rows) > 0 or len(ctx.settled_keys) > 0
+            )
         return ctx
 
     def _seed_settled_keys_from_db_and_manifests(
