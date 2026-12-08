@@ -50,15 +50,23 @@ async function prepare() {
   log("Starting automated packaging staging...");
   fs.mkdirSync(buildDir, { recursive: true });
 
-  // 1. Generate Application Icons if needed
+  // 1. Stage Application Icons from frontend/public if absent
   const icoPath = path.join(buildDir, "icon.ico");
+  const pngPath = path.join(buildDir, "icon.png");
+  const publicIco = path.join(rootDir, "frontend/public/XakuMedia.ico");
+  const publicPng = path.join(rootDir, "frontend/public/XakuMedia.png");
   if (!fs.existsSync(icoPath)) {
-    log("Generating application icons...");
-    const pythonExe = path.join(rootDir, "backend/.venv/Scripts/python.exe");
-    execSync(`"${pythonExe}" scripts/generate_icons.py`, { cwd: rootDir, stdio: "inherit" });
-  } else {
-    log("Application icons verified at build/icon.ico");
+    if (!fs.existsSync(publicIco)) {
+      throw new Error("Missing icon source at frontend/public/XakuMedia.ico");
+    }
+    log("Staging build/icon.ico from frontend/public/XakuMedia.ico...");
+    fs.copyFileSync(publicIco, icoPath);
   }
+  if (!fs.existsSync(pngPath) && fs.existsSync(publicPng)) {
+    log("Staging build/icon.png from frontend/public/XakuMedia.png...");
+    fs.copyFileSync(publicPng, pngPath);
+  }
+  log("Application icons verified at build/icon.ico");
 
   // 2. Build Desktop & Frontend bundles
   log("Building Desktop main & preload scripts...");
@@ -99,15 +107,15 @@ async function prepare() {
   }
 
   if (ffmpegSrc && fs.existsSync(ffmpegSrc)) {
-    log(`Copying FFmpeg binary from: ${ffmpegSrc}`);
-    fs.copyFileSync(ffmpegSrc, path.join(binDir, "ffmpeg.exe"));
+    log(`Staging FFmpeg binary from: ${ffmpegSrc}`);
+    copyFileIfChanged(ffmpegSrc, path.join(binDir, "ffmpeg.exe"), "ffmpeg.exe");
   } else {
     console.warn("[package-prepare] WARNING: ffmpeg.exe not found on system!");
   }
 
   if (ffprobeSrc && fs.existsSync(ffprobeSrc)) {
-    log(`Copying FFprobe binary from: ${ffprobeSrc}`);
-    fs.copyFileSync(ffprobeSrc, path.join(binDir, "ffprobe.exe"));
+    log(`Staging FFprobe binary from: ${ffprobeSrc}`);
+    copyFileIfChanged(ffprobeSrc, path.join(binDir, "ffprobe.exe"), "ffprobe.exe");
   } else {
     console.warn("[package-prepare] WARNING: ffprobe.exe not found on system!");
   }

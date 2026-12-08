@@ -96,7 +96,7 @@ export const HeroSection: React.FC = () => {
           </ul>
         </div>
 
-        {/* Real v2.1.0 Desktop App Showcase (Left/Right tab carousel) */}
+        {/* Real v2.2.0 Desktop App Showcase (Left/Right tab carousel) */}
         <AppShowcaseWindow />
       </div>
     </section>

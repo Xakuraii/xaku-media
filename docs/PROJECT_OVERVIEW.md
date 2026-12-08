@@ -34,7 +34,7 @@ The application enables users to discover, preview, organize, and download publi
 - **Dynamic Speed Adjustment:** Global speed limit adjustments (Unlimited, 500 KB/s, 1 MB/s, 2 MB/s, 5 MB/s, 10 MB/s, 20 MB/s, 50 MB/s, or custom) take effect immediately without aborting or restarting active transfers.
 
 ### 2.4 Local SQLite Persistence & Media Library
-- **Relational Storage:** SQLite 3 in Write-Ahead Logging (WAL) mode with foreign keys enabled, busy timeouts, and automated schema migration tracking (`CURRENT_SCHEMA_VERSION = 4` in `backend/src/xakumedia/db/schema.py`).
+- **Relational Storage:** SQLite 3 in Write-Ahead Logging (WAL) mode with foreign keys enabled, busy timeouts, and automated schema migration tracking (`V1` through `V8` in `backend/src/xakumedia/db/schema.py`, plus portable cross-device JSON backup in `db/backup.py`).
 - **Media Library Management:** Real-time search, category filtering (Image, Video, Audio), container filtering (`.mp4`, `.webm`, `.jpg`, `.png`, etc.), and 5-way sorting (`newest`, `oldest`, `title`, `size_desc`, `size_asc`).
 - **Metadata Export:** Instant export of comprehensive JSON metadata for any discovered or downloaded item (`backend/src/xakumedia/db/repository.py`).
 - **Safe Disk Deletion:** Confirmation modal allowing removal from SQLite library with optional simultaneous permanent file deletion from disk.
@@ -84,8 +84,8 @@ The application enables users to discover, preview, organize, and download publi
 | **Image Processing** | Pillow (PIL) | `10.4.0` | Image thumbnail generation and format conversion | `backend/src/xakumedia/processor/thumbnail.py` |
 | **Media Extraction** | yt-dlp | `2024.8.6+` | Video platform extraction, format resolution, DPAPI cookies | `backend/src/xakumedia/extractors/video.py` |
 | **Media Extraction** | gallery-dl | `1.27.0+` | Multi-image gallery and artist collection parsing | `backend/src/xakumedia/extractors/gallery.py` |
-| **Packaging** | Electron Builder | `25.1.8` | Windows NSIS installer and portable executable generation | `config/electron-builder.yml` |
-| **Testing** | Pytest | `8.3.3` | Python automated test suite (140 tests) | `backend/tests/` |
+| **Packaging** | Electron Builder | `26.x` | Windows NSIS installer and portable executable generation | `config/electron-builder.yml` |
+| **Testing** | Pytest | `8.3.3` | Python automated test suite (`365+` tests) | `backend/tests/` |
 | **Linting** | Ruff | `0.7.4` | Python code analysis and formatting | `backend/pyproject.toml` |
 
 ---
@@ -109,10 +109,11 @@ XakuMedia/
 │   │       ├── core/               # Configuration & logging infrastructure
 │   │       │   ├── config.py       # AppConfig & platformdirs path management
 │   │       │   └── logging.py      # Structured console logging
-│   │       ├── db/                 # SQLite persistence layer
+│   │       ├── db/                 # SQLite persistence layer & portable backup
+│   │       │   ├── backup.py       # Cross-device JSON export/import & scan cache transfer
 │   │       │   ├── connection.py   # Connection pool, WAL mode, session context
 │   │       │   ├── repository.py   # MediaRepository CRUD & query operations
-│   │       │   └── schema.py       # DDL definitions & migrations (V1 to V4)
+│   │       │   └── schema.py       # DDL definitions & migrations (V1 to V8)
 │   │       ├── downloader/         # Download queue & stream execution
 │   │       │   ├── manager.py      # DownloadManager thread pool & queue state
 │   │       │   ├── recovery.py     # TaskRecoveryService for crashed transfers
@@ -145,7 +146,7 @@ XakuMedia/
 │   │           ├── naming.py       # Sequential filename formatting & disk scan
 │   │           ├── paths.py        # Windows path validation & ADS defense
 │   │           └── security.py     # SSRF defense & IP literal parser
-│   └── tests/                      # Pytest automated test suite (140 tests)
+│   └── tests/                      # Pytest automated test suite (`365+` tests)
 ├── build/                          # Packaged runtime assets & application icons
 │   ├── icon.ico                    # Windows application & installer icon
 │   ├── icon.png                    # High-resolution 512x512 branding icon
@@ -161,8 +162,8 @@ XakuMedia/
 │   └── shared/                     # Shared TypeScript interfaces & contracts
 │       └── types.ts                # Common data models between main and renderer
 ├── dist-package/                   # Generated Windows distribution packages
-│   ├── XakuMedia-Setup-0.1.0.exe   # Windows NSIS installer (167 MB)
-│   ├── XakuMedia-Portable-0.1.0.exe# Windows Portable executable (148 MB)
+│   ├── XakuMedia-Setup-2.2.0.exe   # Windows NSIS installer
+│   ├── XakuMedia-Portable-2.2.0.exe# Windows Portable executable
 │   └── win-unpacked/               # Unpacked standalone distribution bundle
 ├── docs/                           # Architectural, database, and setup documentation
 │   ├── ARCHITECTURE.md             # System boundaries, component design & ADRs
@@ -173,7 +174,7 @@ XakuMedia/
 │   ├── DOMAIN_MODEL.md             # Core business domains, entities & business rules
 │   ├── IPC_API.md                  # Comprehensive IPC & JSON-RPC API reference
 │   ├── PROJECT_OVERVIEW.md         # Application overview, features & stack
-│   ├── RELEASE_NOTES.md            # v0.1.0 production release notes
+│   ├── RELEASE_NOTES.md            # v2.2.0 production release notes
 │   ├── SECURITY.md                 # Security architecture, SSRF & IPC defenses
 │   ├── SETUP.md                    # Developer environment setup instructions
 │   └── SYSTEM_FLOWS.md             # End-to-end execution workflows & diagrams

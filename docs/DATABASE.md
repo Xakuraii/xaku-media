@@ -272,35 +272,22 @@ CREATE TABLE IF NOT EXISTS domain_headers (
 );
 ```
 
-### 4.6 `saved_sources`
-Stores user-bookmarked channels, profiles, and feeds with rescan metrics.
-```sql
-CREATE TABLE IF NOT EXISTS saved_sources (
-    id TEXT PRIMARY KEY,
-    url TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    category TEXT NOT NULL,
-    total_discovered INTEGER NOT NULL DEFAULT 0,
-    last_scanned_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL,
-    custom_tag TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_saved_sources_url ON saved_sources(url);
-CREATE INDEX IF NOT EXISTS idx_saved_sources_platform ON saved_sources(platform);
-CREATE INDEX IF NOT EXISTS idx_saved_sources_last_scanned ON saved_sources(last_scanned_at DESC);
-```
+### 4.6 `saved_sources` & `favorite_scan_cache` (Migrations V3–V8)
+Stores bookmarked creators/feeds (with deterministic cross-device IDs `stable_id("source", ...)`, `is_favorite`, and `last_favorite_scan_at`) plus `favorite_scan_cache` keyed by `(source_key, post_key)` tracking `'settled'` (downloaded/skipped) and `'pending'` items across scans for fast `Only New` and Favorite rescans.
 
 ---
 
-## 5. Performance Optimizations & Batch I/O
+## 5. Performance Optimizations & Cross-Device Backup
 
 1. **Atomic Multi-Row `executemany`:**
-   - In [repository.py](file:///d:/Project/Personal/System/Xakuraii_Bulk_Downloader/backend/src/xakumedia/db/repository.py), methods `save_media_items` and `save_download_tasks` batch up to 1,000 items in a single disk transaction.
+   - In [repository.py](../backend/src/xakumedia/db/repository.py), methods `save_media_items`, `save_scan_posts`, and `save_download_tasks` batch items in a single disk transaction.
    - Persistence latency for 1,000 records is **under 20ms**.
 2. **Covering Indexes for Queries:**
    - Joining `scan_history_items` with `media_items` executes an index seek on `idx_scan_history_items_scan` and resolves item rows via Primary Key in $O(1)$ time.
    - Status filtering on `download_tasks` utilizes `idx_download_tasks_status` and `idx_download_tasks_updated_at` to avoid sequential table scans.
+3. **Portable Cross-Device Backup & Restore (`backend/src/xakumedia/db/backup.py`):**
+   - Exports Saved Sources, Favorites, `favorite_scan_cache` (including settled keys from `xakumedia-library.json`), portable preferences, non-secret domain headers, and lightweight scan history summaries to JSON (`xakumedia-backup-*.json`).
+   - Strictly excludes media files, local filesystem paths (`download_dir`), and browser cookie profiles (`cookie_profiles`), supporting safe **Merge** and **Replace** restores.
 
 ---
 
@@ -315,9 +302,7 @@ node scripts/db-tool.mjs stats
 # Compact database (VACUUM & PRAGMA optimize)
 node scripts/db-tool.mjs compact
 
-# Clear completed, cancelled, or failed download tasks
+# Clear scan history or completed download tasks
+node scripts/db-tool.mjs clear-scans
 node scripts/db-tool.mjs clear-tasks
-
-# Export database summary as JSON
-node scripts/db-tool.mjs export-summary
 ```

@@ -8,8 +8,8 @@
 *Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
 
 <p>
-  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.1.0">
-    <img src="https://img.shields.io/badge/release-v2.1.0-e11d48?style=flat-square" alt="Release v2.1.0" />
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.2.0">
+    <img src="https://img.shields.io/badge/release-v2.2.0-e11d48?style=flat-square" alt="Release v2.2.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
 <p>
   <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
-  <a href="#whats-new-in-v210">What&apos;s New in v2.1.0</a> •
+  <a href="#whats-new-in-v220">What&apos;s New in v2.2.0</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#development--build-from-source">Build from Source</a> •
@@ -48,26 +48,17 @@ Downloading videos or photos from a specific creator or channel **one by one** w
 
 ---
 
-## What's New in v2.1.0
+## What's New in v2.2.0
 
-Version **2.1.0** introduces **Favorites & Auto Rescan** with a dedicated **SQLite incremental cache**, **Only New** scan filtering, **1-click Delete All** cleanup, and Facebook `profile.php?id=` / 24h Stories improvements on top of the **v2.0.x** Rust + Python session-safe foundation:
+Version **2.2.0** introduces **Cross-Device Portable Backup & Restore**, **Accelerated Rust Multi-Part & Dual-Stream Transfers**, **Universal Scan Cache**, **Instant Real-Time Source Avatars**, and **X / YouTube / Unicode Discovery Upgrades** on top of the **v2.1.0** Favorites & session-safe core:
 
-- **❤️ Favorites Tab, Platform Categories & Sequential Auto Rescan:** Star bookmarked creators into **Favorites**, filter both Saved Sources & Favorites by platform (`Facebook`, `TikTok`, `Instagram`, `X`, `YouTube`, `Others`), pick users or click **Select All**, and run sequential **Auto Rescan** with 1-click **Delete all scans** cleanup when finished.
-- **⚡ Favorites-Only SQLite Cache (`Migration V8`) & `Only New` Scan Option:** First Favorite scan builds a full baseline; follow-up Favorite rescans cache `downloaded`/`skipped` posts for fast chronological early-stop (and skip redundant `yt-dlp` hydration) while keeping ignored/unhandled items visible until downloaded or skipped—leaving default **Scan Media** untouched.
-- **🏷️ Smarter Identity & Resilient UI State:** Active scans and Auto Rescan queues survive tab switching, scan cards display creator names/IDs instead of bare platform domains, and numeric Facebook IDs (`profile.php?id=...`) resolve accurately alongside live 24h Facebook Stories.
-- **🛡️ Chrome TLS & Session Protection (`curl_cffi` `chrome136`):** Replaces HTTP/1.1 non-browser extractors with BoringSSL Chrome HTTP/2 TLS + Windows headers, adds Facebook GraphQL `jazoest`/CORS headers, enforces human-paced delays, removes background/CDN cookie leaks, and triggers an instant circuit-breaker halt on checkpoints or HTTP `429`.
-- **🖼️ Standalone Photos Grid & Smart Failover:** Groups single-photo posts across all platforms into one paginated `Photos` grid while preserving multi-image albums, plus friend/private early-failover across Facebook, Instagram, X, and cookieless TikTok SlardarWAF fallback.
-- **🎬 Playback & Library Fixes:** Prefers H.264/MP4 over incompatible codecs, adds HTTP `Range` (`206`) local streaming + H.264/AAC preview fallback, restores TikTok `avatarLarger` thumbnails, and unifies Facebook creator folders.
-- **🦀 Hybrid Rust + Python Core (`_xaku_native.pyd`):** Native PyO3 multi-threaded HTTP streaming, fast local library/JSON manifest scanning, and XML DASH MPD parsing with transparent Python fallback.
-- **🔐 Multi-File Cookie Import & 5-Platform Failover:** Import multiple Netscape `.txt` cookie files at once in **Settings → Cookies & Sessions**. XakuMedia ranks active unlocked accounts first and fails over sequentially across saved cookies on **Facebook, TikTok, Instagram, X, YouTube**, `gallery-dl`, and direct media streams (`HTTP 401/403`).
-- **📸 Complete 5-Platform Discovery:**
-  - **Facebook:** Reels, Videos, Photos (`/photos_by`, `/photos_of`), Albums (`/photos_albums`, `/media/set/`), Featured Story Highlights, 24h Stories, Avatar, and Timeline sweeps—filtering out Notes and reshared posts while canonicalizing saved links to profile roots.
-  - **TikTok:** Profiles, Videos, Photo-mode Slideshows, and Active Stories (`/@user/stories`).
-  - **Instagram:** Posts, Reels, 24h Stories, and Story Highlights (preserving music-backed video audio tracks).
-  - **X (Twitter):** Media timelines + original timeline sweeps (including embedded videos/articles).
-  - **YouTube:** Channels, Shorts, Playlists, and single videos with short-edge quality selection (`1080p` / `4K` / best) and lossless FFmpeg stream merging.
-- **⚡ Real-% Progress & 60 FPS Virtualized Grids:** Monotonic multi-stage `%` progress bars during discovery, persistent `Completed` / `Skipped` badges across tab switches, composable review filters (`New only`, `Skipped Only`, `Long Videos`, `Large Files`), and cross-tab **Shift-Click** range selection.
-- **🗂️ Library Folder Management & Chronological Naming:** Delete or merge creator folders when a username changes (combining files and `xakumedia-library.json` history into one folder), plus optional chronological oldest-to-newest post-date filename sequencing.
+- **💾 Portable Cross-Device Backup & Restore (`Settings → Portable Database Backup & Restore`):** Export **Saved Sources, Favorites, Scan Cache (`settled`/`pending` + `xakumedia-library.json` keys), portable preferences, sanitized headers, and recent scan history** into one lightweight JSON file (`xakumedia-backup-*.json`). Restore via **Merge** or **Replace** on a new PC without rescanning from scratch—never exporting or overwriting media binaries, local folder paths, or browser cookies, with deterministic cross-device source IDs.
+- **🚀 Accelerated Rust Transfer Core (`engine-rs`):** Enables 4-part parallel Range downloads (`>= 8 MB`), parallel video+audio dual-stream downloading, keeps Rust active even when speed limits are set, enlarges chunks to `1 MB`, tunes HTTP keepalive/nodelay pooling, and aborts/recovers stalled or `< 2 KB/s` zombie transfers faster without compromising social session pacing.
+- **⚡ Universal Scan Cache & Real-Time Saved Avatars:** Every scan populates SQLite scan cache so `Only New` scans skip known downloaded/skipped items immediately while normal scans always show everything. Clicking Save/Bookmark to set or change a Saved Source avatar refreshes the UI immediately via `media-loader://` `no-cache` headers, cache-busting tokens, and live `source:updated` events.
+- **🔍 X, YouTube & Unicode Fixes:** Restored X (Twitter) scanning, fixed YouTube videos & Shorts streaming full-motion video instead of single-frame tracks, and added full Unicode/CJK handle normalization across scan labels and folders.
+- **❤️ Favorites Tab, Platform Categories & Sequential Auto Rescan:** Star creators into **Favorites**, filter by platform (`Facebook`, `TikTok`, `Instagram`, `X`, `YouTube`, `Others`), run sequential **Auto Rescan** with **Only New** filtering and 1-click **Delete all scans**.
+- **🛡️ Chrome TLS & Session Protection (`curl_cffi` `chrome136`):** BoringSSL Chrome HTTP/2 TLS impersonation + Windows headers, human-paced delays, zero background/CDN cookie leaks, and instant checkpoint/429 circuit breakers.
+- **📸 Complete 5-Platform Discovery & Local Library Tools:** Supports **Facebook** (Reels, Videos, Photos, Albums, Highlights, 24h Stories), **TikTok** (Videos, Photo Slideshows, Stories), **Instagram** (Posts, Reels, Stories, Highlights), **X**, and **YouTube** (Channels, Shorts, Playlists), with virtualized 60 FPS grids, `xakumedia-library.json` folder sync/merge, and lossless `-c copy` FFmpeg muxing.
 
 ---
 
@@ -93,10 +84,10 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.1.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.1.0.exe` | ~155 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.2.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.2.0.exe` | ~155 MB | Single-file zero-install binary |
 
-Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.1.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.2.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 
 ### Windows SmartScreen Notice
 Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
@@ -216,8 +207,8 @@ npm run package:win
 ```
 
 Output installers are written to `dist-package/`:
-- `XakuMedia-Setup-2.1.0.exe` (NSIS Installer)
-- `XakuMedia-Portable-2.1.0.exe` (Portable Executable)
+- `XakuMedia-Setup-2.2.0.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.2.0.exe` (Portable Executable)
 - `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
@@ -227,11 +218,11 @@ Output installers are written to `dist-package/`:
 | Document | Description |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.1.0 changes, and verified test benchmarks |
-| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, covering indexes, and maintenance CLI |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.2.0 changes, and verified test benchmarks |
+| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, portable JSON backup, and maintenance CLI |
 | **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.1.0 changelog, architecture highlights, and installer artifacts |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.2.0 changelog, architecture highlights, and installer artifacts |
 | **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
 | **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 

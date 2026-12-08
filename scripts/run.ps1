@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     XakuMedia — Unified Application & Server Launcher for Windows PowerShell.
 
@@ -48,6 +48,7 @@ param(
     [switch]$OpenBrowser,
     [switch]$Verify,
     [switch]$Clean,
+    [switch]$Help,
     [string]$Port = "5173"
 )
 
@@ -57,9 +58,15 @@ $RootDir = Split-Path -Parent $ScriptDir
 Set-Location $RootDir
 
 function Write-Banner {
+    $pkgVersion = "2.2.0"
+    try {
+        $pkg = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
+        if ($pkg.version) { $pkgVersion = $pkg.version }
+    } catch {}
     Write-Host ""
     Write-Host "==========================================================================" -ForegroundColor Cyan
-    Write-Host "        XAKURAII BULK DOWNLOADER (XAKUMEDIA) - ONE-CLICK LAUNCHER         " -ForegroundColor Cyan
+    $title = ("        XAKUMEDIA v{0} (XAKURAII) - ONE-CLICK LAUNCHER" -f $pkgVersion).PadRight(74)
+    Write-Host $title -ForegroundColor Cyan
     Write-Host "==========================================================================" -ForegroundColor Cyan
     Write-Host "  Root Directory: " -NoNewline -ForegroundColor DarkGray
     Write-Host "$RootDir" -ForegroundColor White
@@ -139,6 +146,11 @@ function Clear-VitePort {
 }
 
 Write-Banner
+
+if ($Help) {
+    Write-Host "Usage: .\scripts\run.ps1 [-Web] [-Server] [-OpenBrowser] [-Verify] [-Clean] [-Port 5173]" -ForegroundColor Yellow
+    exit 0
+}
 
 # -----------------------------------------------------------------------------
 # Mode 1: Preflight Verification
@@ -221,7 +233,7 @@ Write-Host $NetworkUrl -ForegroundColor Yellow
 Write-Host "  * Desktop Shell:  " -NoNewline -ForegroundColor DarkGray
 Write-Host "Electron Native Window" -ForegroundColor Cyan
 Write-Host "  * Backend Engine: " -NoNewline -ForegroundColor DarkGray
-Write-Host "Python 3.12 (JSON-RPC stdio)" -ForegroundColor Magenta
+Write-Host "Python 3.12 + Rust Native Core (JSON-RPC stdio)" -ForegroundColor Magenta
 Write-Host ""
 
 # 1. Compile Desktop Electron bundles

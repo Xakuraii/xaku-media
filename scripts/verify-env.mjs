@@ -190,7 +190,7 @@ ${colors.cyan}╔═════════════════════
   const packageScript = `
 import json, sys
 packages = {}
-for pkg in ["xakumedia", "yt_dlp", "gallery_dl", "PIL", "httpx", "pydantic", "pytest", "ruff"]:
+for pkg in ["xakumedia", "yt_dlp", "gallery_dl", "curl_cffi", "PIL", "httpx", "pydantic", "pytest", "ruff"]:
     try:
         mod = __import__(pkg)
         ver = getattr(mod, "__version__", "installed")
@@ -310,6 +310,45 @@ print(json.dumps(packages))
       "warn",
       "Desktop preload bundle not yet compiled",
       "Run: npm run build:desktop"
+    );
+  }
+
+  // ==========================================================================
+  // 5b. Native Rust Transfer Engine (engine-rs)
+  // ==========================================================================
+  console.log(`\n${colors.bold}${colors.blue}5b. Native Rust Transfer Engine${colors.reset}`);
+
+  const nativePyd = path.join(rootDir, "backend", "src", "xakumedia", "_xaku_native.pyd");
+  if (fs.existsSync(nativePyd)) {
+    const stat = fs.statSync(nativePyd);
+    check(
+      "PyO3 Native Extension (_xaku_native.pyd)",
+      "pass",
+      `Present (${(stat.size / 1024).toFixed(1)} KB)`
+    );
+  } else {
+    check(
+      "PyO3 Native Extension (_xaku_native.pyd)",
+      "warn",
+      "Not built yet — Python httpx fallback will be used",
+      "Run: npm run package:prepare (or cargo build --release --manifest-path engine-rs/Cargo.toml)"
+    );
+  }
+
+  const rustWorkerBin = path.join(rootDir, "build", "bin", "xakumedia-worker.exe");
+  if (fs.existsSync(rustWorkerBin)) {
+    const stat = fs.statSync(rustWorkerBin);
+    check(
+      "Rust CLI Worker (xakumedia-worker.exe)",
+      "pass",
+      `Staged (${(stat.size / 1024).toFixed(1)} KB)`
+    );
+  } else {
+    check(
+      "Rust CLI Worker (xakumedia-worker.exe)",
+      "warn",
+      "Optional CLI fallback binary not yet staged in build/bin/",
+      "Run: npm run package:prepare"
     );
   }
 

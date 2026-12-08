@@ -977,8 +977,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
 
       <div className="mt-auto flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2 font-mono text-[9px] text-amber-800 dark:text-amber-200">
         <span>
-          Account Safety Active · Chrome BoringSSL TLS (chrome136), polite pacing &amp; checkpoint
-          circuit breaker
+          Account Safety &amp; Portable JSON Backup · Chrome BoringSSL TLS (chrome136), polite pacing &amp; cross-device cache restore
         </span>
         <span className="font-semibold">Local-only</span>
       </div>
