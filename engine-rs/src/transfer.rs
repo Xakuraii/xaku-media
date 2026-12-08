@@ -1,24 +1,29 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE, RANGE, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, COOKIE, RANGE, RETRY_AFTER, USER_AGENT,
+};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::security::{build_http_client, is_blocked_url};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
-pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const SEGMENTED_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const SEGMENTED_PARTS: u64 = 4;
 pub const DESCRIPTIVE_UA: &str = "XakuMedia/1.5 (+https://github.com/Xakuraii/xaku-media)";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -447,8 +452,11 @@ pub struct TransferEngine {
 
 impl TransferEngine {
     pub fn new(max_concurrent: usize, max_per_host: usize, sink: EventSink) -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(6);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .expect("Failed to start Tokio runtime");
@@ -580,7 +588,7 @@ impl TransferEngine {
     async fn execute_task_inner(
         &self,
         req: &TransferRequest,
-        ctrl: &TaskControl,
+        ctrl: &Arc<TaskControl>,
     ) -> Result<(u64, Option<u64>), TransferFailure> {
         let (_parsed, host) =
             is_blocked_url(&req.url, req.allow_private).map_err(|msg| TransferFailure {
@@ -783,7 +791,7 @@ impl TransferEngine {
     async fn run_single_attempt(
         &self,
         req: &TransferRequest,
-        ctrl: &TaskControl,
+        ctrl: &Arc<TaskControl>,
         host: &str,
         dest: &Path,
         temp: &Path,
@@ -911,7 +919,7 @@ impl TransferEngine {
                     header_map.insert(USER_AGENT, val);
                     response = match tokio::time::timeout(
                         timeout,
-                        client.get(&req.url).headers(header_map).send(),
+                        client.get(&req.url).headers(header_map.clone()).send(),
                     )
                     .await
                     {
@@ -1044,6 +1052,12 @@ impl TransferEngine {
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let accepts_ranges = response
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_ascii_lowercase().contains("bytes"))
+            .unwrap_or(false);
         let content_length_hdr = response.content_length();
         let (range_start, range_total) = parse_content_range(content_range_hdr.as_deref());
 
@@ -1096,6 +1110,42 @@ impl TransferEngine {
             }
         }
 
+        let stall_dur = if req.stall_threshold_secs > 0.0 {
+            Duration::from_secs_f64(req.stall_threshold_secs.max(1.0)).min(timeout)
+        } else {
+            timeout
+        };
+        let unlimited_speed = req.max_speed_kbps == 0
+            && self.speed_limiter.bytes_per_sec.load(Ordering::Relaxed) == 0;
+        let use_segmented = !append_mode
+            && existing_bytes == 0
+            && status == StatusCode::OK
+            && accepts_ranges
+            && unlimited_speed
+            && self.host_limiter.current_limit_for(host) >= 2
+            && matches!(total_bytes, Some(t) if t >= SEGMENTED_MIN_BYTES);
+
+        if use_segmented {
+            if let Some(total) = total_bytes {
+                return self
+                    .run_segmented_transfer(
+                        req,
+                        ctrl,
+                        client,
+                        &header_map,
+                        host,
+                        dest,
+                        temp,
+                        response,
+                        total,
+                        timeout,
+                        stall_dur,
+                        chunk_size,
+                    )
+                    .await;
+            }
+        }
+
         let file = if append_mode {
             OpenOptions::new().create(true).append(true).open(temp).await
         } else {
@@ -1120,16 +1170,15 @@ impl TransferEngine {
         let mut last_emit = Instant::now();
         let mut last_emit_bytes = bytes_downloaded;
         let mut avg_speed = 0.0_f64;
-        let stall_dur = if req.stall_threshold_secs > 0.0 {
-            Duration::from_secs_f64(req.stall_threshold_secs.max(1.0)).min(timeout)
-        } else {
-            timeout
-        };
+        let stalled_notice_dur = (stall_dur / 2).max(Duration::from_secs(3)).min(stall_dur);
+        let zombie_window_dur = stall_dur.max(Duration::from_secs(12));
         let mut stalled_emitted = false;
         let mut idle_since = Instant::now();
+        let mut window_start = Instant::now();
+        let mut window_bytes: u64 = 0;
 
         loop {
-            let wait_slice = stall_dur.min(Duration::from_secs(5));
+            let wait_slice = stall_dur.min(Duration::from_secs(2));
             tokio::select! {
                 _ = ctrl.notify.notified() => {
                     let _ = writer.flush().await;
@@ -1172,7 +1221,24 @@ impl TransferEngine {
                                 });
                             }
                             bytes_downloaded += chunk.len() as u64;
+                            window_bytes += chunk.len() as u64;
                             let now = Instant::now();
+                            if unlimited_speed && now.duration_since(window_start) >= zombie_window_dur {
+                                let elapsed_secs = now.duration_since(window_start).as_secs_f64();
+                                if elapsed_secs > 0.0 && (window_bytes as f64 / elapsed_secs) < 2048.0 {
+                                    let _ = writer.flush().await;
+                                    return Err(TransferFailure {
+                                        error: format!("Transfer rate dropped below 2 KB/s on {host}"),
+                                        code: "NETWORK_TIMEOUT",
+                                        status_code: None,
+                                        retry_after_seconds: None,
+                                        transient: true,
+                                        unlink_part: false,
+                                    });
+                                }
+                                window_start = now;
+                                window_bytes = 0;
+                            }
                             let dt = now.duration_since(last_emit);
                             if dt >= PROGRESS_INTERVAL {
                                 let secs = dt.as_secs_f64();
@@ -1217,10 +1283,10 @@ impl TransferEngine {
                         Ok(None) => break,
                         Err(_) => {
                             let stalled_for = idle_since.elapsed();
-                            if stalled_for >= timeout {
+                            if stalled_for >= stall_dur || stalled_for >= timeout {
                                 let _ = writer.flush().await;
                                 return Err(TransferFailure {
-                                    error: "Connection timed out reading stream".into(),
+                                    error: format!("No data received from {host} for {}s", stalled_for.as_secs()),
                                     code: "NETWORK_TIMEOUT",
                                     status_code: None,
                                     retry_after_seconds: None,
@@ -1228,7 +1294,7 @@ impl TransferEngine {
                                     unlink_part: false,
                                 });
                             }
-                            if stalled_for >= stall_dur && !stalled_emitted {
+                            if stalled_for >= stalled_notice_dur && !stalled_emitted {
                                 stalled_emitted = true;
                                 let pct = total_bytes
                                     .filter(|&t| t > 0)
@@ -1322,6 +1388,541 @@ impl TransferEngine {
             })?;
 
         Ok((bytes_downloaded, total_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_segmented_transfer(
+        &self,
+        req: &TransferRequest,
+        ctrl: &Arc<TaskControl>,
+        client: &Client,
+        base_headers: &HeaderMap,
+        host: &str,
+        dest: &Path,
+        temp: &Path,
+        initial_response: reqwest::Response,
+        total: u64,
+        timeout: Duration,
+        stall_dur: Duration,
+        chunk_size: usize,
+    ) -> Result<(u64, Option<u64>), TransferFailure> {
+        let base_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(temp)
+            .await
+            .map_err(|e| TransferFailure {
+                error: format!("Filesystem open failed: {e}"),
+                code: "INSUFFICIENT_DISK_SPACE",
+                status_code: None,
+                retry_after_seconds: None,
+                transient: false,
+                unlink_part: false,
+            })?;
+        base_file.set_len(total).await.map_err(|e| TransferFailure {
+            error: format!("Filesystem preallocate failed: {e}"),
+            code: "INSUFFICIENT_DISK_SPACE",
+            status_code: None,
+            retry_after_seconds: None,
+            transient: false,
+            unlink_part: true,
+        })?;
+
+        let parts = SEGMENTED_PARTS.max(2);
+        let seg_size = total / parts;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(parts as usize);
+        for i in 0..parts {
+            let start = i * seg_size;
+            let end = if i + 1 == parts {
+                total - 1
+            } else {
+                (i + 1) * seg_size - 1
+            };
+            ranges.push((start, end));
+        }
+
+        let total_written = Arc::new(AtomicU64::new(0));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let abort_notify = Arc::new(Notify::new());
+
+        let mut tail_handles = Vec::with_capacity(ranges.len() - 1);
+        for &(start, end) in &ranges[1..] {
+            let expected_len = end - start + 1;
+            let client_c = client.clone();
+            let url_c = req.url.clone();
+            let mut hdrs = base_headers.clone();
+            hdrs.remove(RANGE);
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes={start}-{end}")) {
+                hdrs.insert(RANGE, val);
+            }
+            let temp_c = temp.to_path_buf();
+            let ctrl_c = Arc::clone(ctrl);
+            let written_c = Arc::clone(&total_written);
+            let abort_c = Arc::clone(&abort_flag);
+            let notify_c = Arc::clone(&abort_notify);
+            let host_c = host.to_string();
+            let tail_buf = chunk_size.min(512 * 1024);
+
+            tail_handles.push(tokio::spawn(async move {
+                let resp = tokio::select! {
+                    res = tokio::time::timeout(timeout, client_c.get(&url_c).headers(hdrs).send()) => {
+                        match res {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => return Err(TransferFailure {
+                                error: format!("Segment connection interrupted: {e}"),
+                                code: if e.is_timeout() { "NETWORK_TIMEOUT" } else { "DOWNLOAD_ERROR" },
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: true,
+                            }),
+                            Err(_) => return Err(TransferFailure {
+                                error: format!("Segment timed out connecting to {host_c}"),
+                                code: "NETWORK_TIMEOUT",
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: true,
+                            }),
+                        }
+                    }
+                    _ = ctrl_c.notify.notified() => return Err(TransferFailure {
+                        error: if ctrl_c.is_paused() { "Paused".into() } else { "Cancelled".into() },
+                        code: if ctrl_c.is_paused() { "DOWNLOAD_PAUSED" } else { "DOWNLOAD_CANCELLED" },
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: true,
+                        unlink_part: true,
+                    }),
+                    _ = notify_c.notified() => return Err(TransferFailure {
+                        error: "Sibling segment aborted".into(),
+                        code: "DOWNLOAD_ERROR",
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: true,
+                        unlink_part: true,
+                    }),
+                };
+
+                if resp.status() != StatusCode::PARTIAL_CONTENT {
+                    let code_u16 = resp.status().as_u16();
+                    return Err(TransferFailure {
+                        error: format!("Segment range rejected with HTTP {code_u16}"),
+                        code: "DOWNLOAD_ERROR",
+                        status_code: Some(code_u16),
+                        retry_after_seconds: None,
+                        transient: true,
+                        unlink_part: true,
+                    });
+                }
+
+                let mut seg_file = OpenOptions::new()
+                    .write(true)
+                    .open(&temp_c)
+                    .await
+                    .map_err(|e| TransferFailure {
+                        error: format!("Segment file open failed: {e}"),
+                        code: "INSUFFICIENT_DISK_SPACE",
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: false,
+                        unlink_part: true,
+                    })?;
+                seg_file
+                    .seek(SeekFrom::Start(start))
+                    .await
+                    .map_err(|e| TransferFailure {
+                        error: format!("Segment seek failed: {e}"),
+                        code: "INSUFFICIENT_DISK_SPACE",
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: false,
+                        unlink_part: true,
+                    })?;
+                let mut writer = BufWriter::with_capacity(tail_buf, seg_file);
+                let mut stream = resp.bytes_stream();
+                let mut seg_written: u64 = 0;
+                let mut idle_since = Instant::now();
+                let wait_slice = stall_dur.min(Duration::from_secs(2));
+
+                while seg_written < expected_len {
+                    if abort_c.load(Ordering::SeqCst) {
+                        return Err(TransferFailure {
+                            error: "Sibling segment aborted".into(),
+                            code: "DOWNLOAD_ERROR",
+                            status_code: None,
+                            retry_after_seconds: None,
+                            transient: true,
+                            unlink_part: true,
+                        });
+                    }
+                    tokio::select! {
+                        _ = ctrl_c.notify.notified() => {
+                            return Err(TransferFailure {
+                                error: if ctrl_c.is_paused() { "Paused".into() } else { "Cancelled".into() },
+                                code: if ctrl_c.is_paused() { "DOWNLOAD_PAUSED" } else { "DOWNLOAD_CANCELLED" },
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: true,
+                            });
+                        }
+                        _ = notify_c.notified() => {
+                            return Err(TransferFailure {
+                                error: "Sibling segment aborted".into(),
+                                code: "DOWNLOAD_ERROR",
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: true,
+                            });
+                        }
+                        maybe_chunk = tokio::time::timeout(wait_slice, stream.next()) => {
+                            match maybe_chunk {
+                                Ok(Some(Ok(chunk))) => {
+                                    idle_since = Instant::now();
+                                    if chunk.is_empty() {
+                                        continue;
+                                    }
+                                    let remain = (expected_len - seg_written) as usize;
+                                    let take = chunk.len().min(remain);
+                                    if let Err(e) = writer.write_all(&chunk[..take]).await {
+                                        return Err(TransferFailure {
+                                            error: format!("Segment write failed: {e}"),
+                                            code: "INSUFFICIENT_DISK_SPACE",
+                                            status_code: None,
+                                            retry_after_seconds: None,
+                                            transient: false,
+                                            unlink_part: true,
+                                        });
+                                    }
+                                    seg_written += take as u64;
+                                    written_c.fetch_add(take as u64, Ordering::Relaxed);
+                                }
+                                Ok(Some(Err(e))) => {
+                                    return Err(TransferFailure {
+                                        error: format!("Segment stream error: {e}"),
+                                        code: if e.is_timeout() { "NETWORK_TIMEOUT" } else { "DOWNLOAD_ERROR" },
+                                        status_code: None,
+                                        retry_after_seconds: None,
+                                        transient: true,
+                                        unlink_part: true,
+                                    });
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    if idle_since.elapsed() >= stall_dur {
+                                        return Err(TransferFailure {
+                                            error: format!("Segment stalled on {host_c}"),
+                                            code: "NETWORK_TIMEOUT",
+                                            status_code: None,
+                                            retry_after_seconds: None,
+                                            transient: true,
+                                            unlink_part: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if seg_written != expected_len {
+                    return Err(TransferFailure {
+                        error: format!("Incomplete segment: {seg_written} of {expected_len} bytes"),
+                        code: "DOWNLOAD_ERROR",
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: true,
+                        unlink_part: true,
+                    });
+                }
+                writer.flush().await.map_err(|e| TransferFailure {
+                    error: format!("Segment flush failed: {e}"),
+                    code: "INSUFFICIENT_DISK_SPACE",
+                    status_code: None,
+                    retry_after_seconds: None,
+                    transient: false,
+                    unlink_part: true,
+                })?;
+                Ok(seg_written)
+            }));
+        }
+
+        // Segment 0 consumes [0..seg0_end] from the already-open 200 OK stream.
+        let (seg0_start, seg0_end) = ranges[0];
+        let seg0_expected = seg0_end - seg0_start + 1;
+        let mut seg0_writer = BufWriter::with_capacity(chunk_size.min(512 * 1024), base_file);
+        let mut seg0_stream = initial_response.bytes_stream();
+        let mut seg0_written: u64 = 0;
+        let mut idle_since = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut last_emit_bytes: u64 = 0;
+        let mut avg_speed = 0.0_f64;
+        let wait_slice = stall_dur.min(Duration::from_secs(2));
+        let mut seg0_err: Option<TransferFailure> = None;
+
+        while seg0_written < seg0_expected {
+            if abort_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                _ = ctrl.notify.notified() => {
+                    seg0_err = Some(TransferFailure {
+                        error: if ctrl.is_paused() { "Paused".into() } else { "Cancelled".into() },
+                        code: if ctrl.is_paused() { "DOWNLOAD_PAUSED" } else { "DOWNLOAD_CANCELLED" },
+                        status_code: None,
+                        retry_after_seconds: None,
+                        transient: true,
+                        unlink_part: true,
+                    });
+                    break;
+                }
+                _ = abort_notify.notified() => {
+                    break;
+                }
+                maybe_chunk = tokio::time::timeout(wait_slice, seg0_stream.next()) => {
+                    match maybe_chunk {
+                        Ok(Some(Ok(chunk))) => {
+                            idle_since = Instant::now();
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let remain = (seg0_expected - seg0_written) as usize;
+                            let take = chunk.len().min(remain);
+                            if let Err(e) = seg0_writer.write_all(&chunk[..take]).await {
+                                seg0_err = Some(TransferFailure {
+                                    error: format!("Filesystem write failed: {e}"),
+                                    code: "INSUFFICIENT_DISK_SPACE",
+                                    status_code: None,
+                                    retry_after_seconds: None,
+                                    transient: false,
+                                    unlink_part: true,
+                                });
+                                break;
+                            }
+                            seg0_written += take as u64;
+                            let combined = total_written.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
+                            let now = Instant::now();
+                            let dt = now.duration_since(last_emit);
+                            if dt >= PROGRESS_INTERVAL {
+                                let secs = dt.as_secs_f64();
+                                let delta = combined.saturating_sub(last_emit_bytes);
+                                let speed = if secs > 0.0 { delta as f64 / secs } else { 0.0 };
+                                avg_speed = if avg_speed <= 0.0 { speed } else { 0.35 * speed + 0.65 * avg_speed };
+                                let pct = ((combined as f64 / total as f64) * 100.0).min(100.0);
+                                let eta = if combined < total && speed > 0.0 {
+                                    Some((total - combined) as f64 / speed)
+                                } else {
+                                    None
+                                };
+                                self.emit(TransferEvent::Progress {
+                                    task_id: req.task_id.clone(),
+                                    status: "downloading".into(),
+                                    bytes_downloaded: combined,
+                                    total_bytes: Some(total),
+                                    progress_percent: (pct * 10.0).round() / 10.0,
+                                    speed_bytes_sec: (speed * 10.0).round() / 10.0,
+                                    avg_speed_bytes_sec: (avg_speed * 10.0).round() / 10.0,
+                                    eta_seconds: eta.map(|e| (e * 10.0).round() / 10.0),
+                                    detail_message: format!("Downloading ({host})..."),
+                                    current_operation: format!("Downloading ({host})..."),
+                                    host: host.to_string(),
+                                });
+                                last_emit = now;
+                                last_emit_bytes = combined;
+                            }
+                        }
+                        Ok(Some(Err(e))) => {
+                            seg0_err = Some(TransferFailure {
+                                error: format!("Connection interrupted: {e}"),
+                                code: if e.is_timeout() { "NETWORK_TIMEOUT" } else { "DOWNLOAD_ERROR" },
+                                status_code: None,
+                                retry_after_seconds: None,
+                                transient: true,
+                                unlink_part: true,
+                            });
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            if idle_since.elapsed() >= stall_dur {
+                                seg0_err = Some(TransferFailure {
+                                    error: format!("No data received from {host} for {}s", stall_dur.as_secs()),
+                                    code: "NETWORK_TIMEOUT",
+                                    status_code: None,
+                                    retry_after_seconds: None,
+                                    transient: true,
+                                    unlink_part: true,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(seg0_stream);
+
+        if seg0_err.is_none() && seg0_written != seg0_expected {
+            seg0_err = Some(TransferFailure {
+                error: format!("Incomplete segment 0: {seg0_written} of {seg0_expected} bytes"),
+                code: "DOWNLOAD_ERROR",
+                status_code: None,
+                retry_after_seconds: None,
+                transient: true,
+                unlink_part: true,
+            });
+        }
+        if let Some(err) = seg0_err {
+            abort_flag.store(true, Ordering::SeqCst);
+            abort_notify.notify_waiters();
+            for handle in tail_handles {
+                let _ = handle.await;
+            }
+            let _ = seg0_writer.flush().await;
+            drop(seg0_writer);
+            let _ = fs::remove_file(temp).await;
+            return Err(err);
+        }
+
+        if let Err(e) = seg0_writer.flush().await {
+            abort_flag.store(true, Ordering::SeqCst);
+            abort_notify.notify_waiters();
+            for handle in tail_handles {
+                let _ = handle.await;
+            }
+            drop(seg0_writer);
+            let _ = fs::remove_file(temp).await;
+            return Err(TransferFailure {
+                error: format!("Filesystem flush failed: {e}"),
+                code: "INSUFFICIENT_DISK_SPACE",
+                status_code: None,
+                retry_after_seconds: None,
+                transient: false,
+                unlink_part: true,
+            });
+        }
+        drop(seg0_writer);
+
+        // Emit progress while awaiting remaining tail segments so UI stays live.
+        let mut first_tail_err: Option<TransferFailure> = None;
+        for handle in tail_handles {
+            let mut handle = handle;
+            loop {
+                tokio::select! {
+                    res = &mut handle => {
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(fail)) => {
+                                if first_tail_err.is_none() {
+                                    first_tail_err = Some(fail);
+                                }
+                                abort_flag.store(true, Ordering::SeqCst);
+                                abort_notify.notify_waiters();
+                            }
+                            Err(join_err) => {
+                                if first_tail_err.is_none() {
+                                    first_tail_err = Some(TransferFailure {
+                                        error: format!("Segment task failed: {join_err}"),
+                                        code: "DOWNLOAD_ERROR",
+                                        status_code: None,
+                                        retry_after_seconds: None,
+                                        transient: true,
+                                        unlink_part: true,
+                                    });
+                                }
+                                abort_flag.store(true, Ordering::SeqCst);
+                                abort_notify.notify_waiters();
+                            }
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(PROGRESS_INTERVAL) => {
+                        let combined = total_written.load(Ordering::Relaxed);
+                        let now = Instant::now();
+                        let dt = now.duration_since(last_emit);
+                        let secs = dt.as_secs_f64();
+                        let delta = combined.saturating_sub(last_emit_bytes);
+                        let speed = if secs > 0.0 { delta as f64 / secs } else { 0.0 };
+                        avg_speed = if avg_speed <= 0.0 { speed } else { 0.35 * speed + 0.65 * avg_speed };
+                        let pct = ((combined as f64 / total as f64) * 100.0).min(100.0);
+                        self.emit(TransferEvent::Progress {
+                            task_id: req.task_id.clone(),
+                            status: "downloading".into(),
+                            bytes_downloaded: combined,
+                            total_bytes: Some(total),
+                            progress_percent: (pct * 10.0).round() / 10.0,
+                            speed_bytes_sec: (speed * 10.0).round() / 10.0,
+                            avg_speed_bytes_sec: (avg_speed * 10.0).round() / 10.0,
+                            eta_seconds: None,
+                            detail_message: format!("Downloading ({host})..."),
+                            current_operation: format!("Downloading ({host})..."),
+                            host: host.to_string(),
+                        });
+                        last_emit = now;
+                        last_emit_bytes = combined;
+                    }
+                }
+            }
+        }
+
+        if let Some(fail) = first_tail_err {
+            let _ = fs::remove_file(temp).await;
+            return Err(fail);
+        }
+
+        let final_written = total_written.load(Ordering::Relaxed);
+        if final_written != total {
+            let _ = fs::remove_file(temp).await;
+            return Err(TransferFailure {
+                error: format!("Incomplete segmented transfer: {final_written} of {total} bytes."),
+                code: "DOWNLOAD_ERROR",
+                status_code: None,
+                retry_after_seconds: None,
+                transient: true,
+                unlink_part: true,
+            });
+        }
+
+        self.emit(TransferEvent::Progress {
+            task_id: req.task_id.clone(),
+            status: "verifying".into(),
+            bytes_downloaded: total,
+            total_bytes: Some(total),
+            progress_percent: 100.0,
+            speed_bytes_sec: 0.0,
+            avg_speed_bytes_sec: (avg_speed * 10.0).round() / 10.0,
+            eta_seconds: Some(0.0),
+            detail_message: "Verifying downloaded file...".into(),
+            current_operation: "Verifying downloaded file...".into(),
+            host: host.to_string(),
+        });
+        self.emit(TransferEvent::Progress {
+            task_id: req.task_id.clone(),
+            status: "finalizing".into(),
+            bytes_downloaded: total,
+            total_bytes: Some(total),
+            progress_percent: 100.0,
+            speed_bytes_sec: 0.0,
+            avg_speed_bytes_sec: (avg_speed * 10.0).round() / 10.0,
+            eta_seconds: Some(0.0),
+            detail_message: "Finalizing file...".into(),
+            current_operation: "Finalizing file...".into(),
+            host: host.to_string(),
+        });
+        atomic_replace(temp, dest)
+            .await
+            .map_err(|e| TransferFailure {
+                error: format!("Final rename failed: {e}"),
+                code: "INSUFFICIENT_DISK_SPACE",
+                status_code: None,
+                retry_after_seconds: None,
+                transient: false,
+                unlink_part: true,
+            })?;
+        Ok((total, Some(total)))
     }
 }
 
@@ -1518,5 +2119,255 @@ mod tests {
         assert!(avail.unwrap_or(0) > 0);
         #[cfg(not(windows))]
         let _ = avail;
+    }
+
+    #[test]
+    fn segmented_parallel_range_download_completes_exact_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(9 * 1024 * 1024))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(AtomicU64::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let payload_srv = Arc::clone(&payload);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_flag = Arc::clone(&stop_srv);
+
+        let srv_handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let mut handlers = Vec::new();
+            while !stop_srv_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).ok();
+                        let p = Arc::clone(&payload_srv);
+                        let rc = Arc::clone(&req_count_srv);
+                        handlers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            rc.fetch_add(1, Ordering::SeqCst);
+                            let mut range_bounds: Option<(usize, usize)> = None;
+                            for line in req_str.lines() {
+                                if let Some(rest) = line.strip_prefix("Range: bytes=")
+                                    .or_else(|| line.strip_prefix("range: bytes="))
+                                {
+                                    if let Some((a, b)) = rest.trim().split_once('-') {
+                                        if let Ok(s) = a.parse::<usize>() {
+                                            let e = b.parse::<usize>().unwrap_or(p.len() - 1);
+                                            range_bounds = Some((s, e.min(p.len() - 1)));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((s, e)) = range_bounds {
+                                let slice = &p[s..=e];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    p.len(),
+                                    slice.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes());
+                                let _ = sock.write_all(slice);
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    p.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes());
+                                let _ = sock.write_all(&p);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("xaku-seg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dest = temp_dir.join("big.bin");
+        let events = Arc::new(EventQueue::default());
+        let events_sink = Arc::clone(&events);
+        let engine = Arc::new(TransferEngine::new(
+            4,
+            6,
+            Arc::new(move |ev| events_sink.push(ev)),
+        ));
+        engine.submit(TransferRequest {
+            task_id: "seg-1".into(),
+            url: format!("http://127.0.0.1:{port}/big.bin"),
+            destination_path: dest.to_string_lossy().into(),
+            temp_path: None,
+            headers: HashMap::new(),
+            cookies: HashMap::new(),
+            timeout_seconds: 15.0,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            preserve_partial_on_error: true,
+            allow_private: true,
+            alternate_ua: None,
+            max_retries: 1,
+            retry_backoff_secs: 0.2,
+            stall_threshold_secs: 5.0,
+            max_speed_kbps: 0,
+            min_free_bytes: 0,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            for ev in events.poll(Duration::from_millis(100), 32) {
+                match ev {
+                    TransferEvent::Completed { .. } => completed = true,
+                    TransferEvent::Failed { error, .. } => panic!("Unexpected failure: {error}"),
+                    _ => {}
+                }
+            }
+            if completed {
+                break;
+            }
+        }
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+        assert!(completed, "Segmented transfer did not complete");
+        assert!(
+            req_count.load(Ordering::SeqCst) >= 4,
+            "Expected initial + 3 range requests"
+        );
+        let got = std::fs::read(&dest).unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, *payload);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn stall_threshold_recovers_with_transient_resume() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..65536).map(|i| (i % 251) as u8).collect());
+        let half = payload.len() / 2;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_srv = Arc::clone(&payload);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_flag = Arc::clone(&stop_srv);
+
+        let srv_handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let mut handlers = Vec::new();
+            while !stop_srv_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).ok();
+                        let p = Arc::clone(&payload_srv);
+                        let h = Arc::clone(&hits_srv);
+                        let stop_h = Arc::clone(&stop_srv_flag);
+                        handlers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let _ = sock.read(&mut buf);
+                            let hit = h.fetch_add(1, Ordering::SeqCst) + 1;
+                            if hit == 1 {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    p.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes());
+                                let _ = sock.write_all(&p[..half]);
+                                let _ = sock.flush();
+                                // Hold connection open silently past stall_threshold_secs=1.0
+                                for _ in 0..30 {
+                                    if stop_h.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            } else {
+                                let rem = &p[half..];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    p.len() - 1,
+                                    p.len(),
+                                    rem.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes());
+                                let _ = sock.write_all(rem);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("xaku-stall-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dest = temp_dir.join("resume.bin");
+        let events = Arc::new(EventQueue::default());
+        let events_sink = Arc::clone(&events);
+        let engine = Arc::new(TransferEngine::new(
+            2,
+            2,
+            Arc::new(move |ev| events_sink.push(ev)),
+        ));
+        engine.submit(TransferRequest {
+            task_id: "stall-1".into(),
+            url: format!("http://127.0.0.1:{port}/resume.bin"),
+            destination_path: dest.to_string_lossy().into(),
+            temp_path: None,
+            headers: HashMap::new(),
+            cookies: HashMap::new(),
+            timeout_seconds: 20.0,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            preserve_partial_on_error: true,
+            allow_private: true,
+            alternate_ua: None,
+            max_retries: 2,
+            retry_backoff_secs: 0.2,
+            stall_threshold_secs: 1.0,
+            max_speed_kbps: 0,
+            min_free_bytes: 0,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            for ev in events.poll(Duration::from_millis(100), 32) {
+                match ev {
+                    TransferEvent::Completed { .. } => completed = true,
+                    TransferEvent::Failed { error, .. } => panic!("Unexpected failure: {error}"),
+                    _ => {}
+                }
+            }
+            if completed {
+                break;
+            }
+        }
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+        assert!(completed, "Stall recovery did not complete before timeout");
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(std::fs::read(&dest).unwrap(), *payload);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

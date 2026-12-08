@@ -22,7 +22,7 @@ class AppConfig(BaseModel):
 
     # Concurrency and Network Limits
     max_concurrent_downloads: int = Field(default=4, ge=1, le=16)
-    max_downloads_per_host: int = Field(default=2, ge=1, le=16)
+    max_downloads_per_host: int = Field(default=6, ge=1, le=16)
     max_download_queue_size: int = Field(default=5000, ge=100, le=50000)
     max_concurrent_scans: int = Field(default=3, ge=1, le=8)
     max_retries: int = Field(default=3, ge=0, le=10)
