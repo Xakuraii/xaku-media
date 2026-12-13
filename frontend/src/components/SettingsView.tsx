@@ -241,7 +241,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await Promise.all([loadBackupInfo(), loadAuthData()]);
       setBackupFeedback({
         type: "success",
-        message: `Restored (${res.mode}): ${res.restored.saved_sources} sources (${res.restored.favorites} favorites), ${res.restored.scan_cache_entries} scan cache keys, ${res.restored.preferences} preferences, and ${res.restored.scan_history} history entries.`,
+        message: `Restored (${res.mode}): ${res.restored.saved_sources} sources (${res.restored.favorites} favorites, ${res.restored.source_collections ?? 0} collections), ${res.restored.scan_cache_entries} scan cache keys, ${res.restored.preferences} preferences, and ${res.restored.scan_history} history entries.`,
       });
     } catch (err: any) {
       setBackupFeedback({
@@ -1403,6 +1403,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span className="text-[11px] text-muted uppercase">Saved Sources</span>
             <div className="text-base font-bold text-ink mt-0.5">
               {backupInfo ? backupInfo.saved_sources : "—"}
+              {backupInfo && (backupInfo.source_collections ?? 0) > 0 && (
+                <span className="ml-1.5 text-[11px] font-normal text-muted">
+                  ({backupInfo.source_collections} folders)
+                </span>
+              )}
             </div>
           </div>
           <div className="bg-raised border border-hairline rounded-xl p-3">
@@ -1432,7 +1437,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Lightweight &amp; cross-device safe (compatible with xakumedia-library.json)
             </p>
             <p>
-              Includes Saved Sources, Favorites, Scan Cache of already-downloaded/skipped IDs (so New Only stays fast on a new PC), portable preferences, and scan history. Media files, local machine folders, browser cookies, and auth tokens are never exported or overwritten.
+              Includes Saved Sources, Favorites, Collections (folders), Scan Cache of already-downloaded/skipped IDs (so New Only stays fast on a new PC), portable preferences, and scan history. Media files, local machine folders, browser cookies, and auth tokens are never exported or overwritten.
             </p>
           </div>
         </div>

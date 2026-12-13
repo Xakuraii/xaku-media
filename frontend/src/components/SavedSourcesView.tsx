@@ -21,17 +21,29 @@ import {
   ZoomIn,
   Play,
   RotateCcw,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderMinus,
+  Pencil,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import type {
   DiscoveredMediaItem,
   IncrementalScanResult,
   RescanAllSummary,
   SavedSourceRecord,
+  SourceCollectionRecord,
 } from "../../../desktop/shared/types";
 import {
+  PLATFORM_CATEGORY_LABELS,
   PLATFORM_CATEGORY_TABS,
+  COLLECTION_COLOR_PRESETS,
+  buildCollectionViews,
   classifySourcePlatform,
   formatSourceAuthorHandle,
+  getCollectionColorPreset,
   groupSourcesByPlatform,
   type PlatformCategory,
 } from "./savedSourcesUtils";
@@ -167,15 +179,27 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 }) => {
   const isFavoritesMode = mode === "favorites";
   const [sources, setSources] = useState<SavedSourceRecord[]>([]);
+  const [collections, setCollections] = useState<SourceCollectionRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>("all");
   const [selectedTag, setSelectedTag] = useState<string>("all");
+  const [selectedCollectionId, setSelectedCollectionId] = useState<string>("all");
+  const [expandedCollectionIds, setExpandedCollectionIds] = useState<Set<string>>(new Set());
+  const [confirmDeleteCollectionId, setConfirmDeleteCollectionId] = useState<string | null>(null);
   const [selectedSourceIds, setSelectedSourceIds] = useState<Set<string>>(new Set());
   const [togglingFavoriteId, setTogglingFavoriteId] = useState<string | null>(null);
   const [previewAvatar, setPreviewAvatar] = useState<SavedSourceRecord | null>(null);
   const refreshedAvatarIdsRef = React.useRef<Set<string>>(new Set());
+
+  // Collection Create / Wrap / Rename Modal State
+  const [collectionModalMode, setCollectionModalMode] = useState<"create" | "edit" | null>(null);
+  const [editingCollection, setEditingCollection] = useState<SourceCollectionRecord | null>(null);
+  const [collectionTargetId, setCollectionTargetId] = useState<string>("__new__");
+  const [collectionNameInput, setCollectionNameInput] = useState<string>("");
+  const [collectionColorInput, setCollectionColorInput] = useState<string>("amber");
+  const [collectionSaving, setCollectionSaving] = useState<boolean>(false);
 
   const handleAvatarExpired = async (sourceId: string) => {
     if (!window.api?.refreshSourceAvatar) return;
@@ -223,8 +247,14 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     try {
       if (silent) setRefreshing(true);
       else setLoading(true);
-      const res = await window.api.getSavedSources();
-      setSources(res.sources || []);
+      const [sourcesRes, collectionsRes] = await Promise.all([
+        window.api.getSavedSources(),
+        window.api.listSourceCollections
+          ? window.api.listSourceCollections()
+          : Promise.resolve({ collections: [], count: 0 }),
+      ]);
+      setSources(sourcesRes.sources || []);
+      setCollections(collectionsRes.collections || []);
     } catch (err) {
       console.error("Failed to load saved sources:", err);
       showFeedback("Failed to load saved sources from database", "error");
@@ -321,10 +351,24 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     platformCounts[classifySourcePlatform(s)] += 1;
   }
 
-  // Filter sources based on platform category, query, and selected tag
+  // Map collection ID -> collection record for fast card badge lookup
+  const collectionById = useMemo(() => {
+    const map = new Map<string, SourceCollectionRecord>();
+    for (const col of collections) {
+      map.set(col.id, col);
+    }
+    return map;
+  }, [collections]);
+
+  // Filter sources based on platform category, collection filter, query, and selected tag
   const filteredSources = baseSources.filter((s) => {
     const matchesPlatform =
       selectedPlatform === "all" || classifySourcePlatform(s) === selectedPlatform;
+
+    const matchesCollection =
+      selectedCollectionId === "all" ||
+      (s.collection_ids && s.collection_ids.includes(selectedCollectionId)) ||
+      (collectionById.get(selectedCollectionId)?.source_ids?.includes(s.id) ?? false);
 
     const matchesQuery =
       searchQuery.trim() === "" ||
@@ -336,13 +380,200 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
       selectedTag === "all" ||
       (s.tags && s.tags.some((t) => t.toLowerCase() === selectedTag.toLowerCase()));
 
-    return matchesPlatform && matchesQuery && matchesTag;
+    return matchesPlatform && matchesCollection && matchesQuery && matchesTag;
   });
+
+  const collectionViews = useMemo(() => {
+    const baseViews = buildCollectionViews(collections, baseSources, {
+      favoritesOnly: isFavoritesMode,
+      searchQuery,
+    });
+    return baseViews
+      .map((view) => {
+        const filteredMembers = view.members.filter((m) => {
+          const matchesPlatform =
+            selectedPlatform === "all" || classifySourcePlatform(m) === selectedPlatform;
+          const matchesTag =
+            selectedTag === "all" ||
+            (m.tags && m.tags.some((t) => t.toLowerCase() === selectedTag.toLowerCase()));
+          return matchesPlatform && matchesTag;
+        });
+        return {
+          ...view,
+          members: filteredMembers,
+          favoriteMembers: filteredMembers.filter((m) => Boolean(m.is_favorite)),
+        };
+      })
+      .filter((view) => {
+        if (selectedCollectionId !== "all" && view.collection.id !== selectedCollectionId) {
+          return false;
+        }
+        if (selectedPlatform !== "all" || selectedTag !== "all") {
+          return view.members.length > 0;
+        }
+        return true;
+      });
+  }, [
+    collections,
+    baseSources,
+    isFavoritesMode,
+    searchQuery,
+    selectedCollectionId,
+    selectedPlatform,
+    selectedTag,
+  ]);
 
   const groupedSources = useMemo(
     () => groupSourcesByPlatform(filteredSources),
     [filteredSources]
   );
+
+  const selectedVisibleSources = useMemo(
+    () => baseSources.filter((s) => selectedSourceIds.has(s.id)),
+    [baseSources, selectedSourceIds]
+  );
+
+  const toggleCollectionExpanded = (collectionId: string) => {
+    setExpandedCollectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(collectionId)) next.delete(collectionId);
+      else next.add(collectionId);
+      return next;
+    });
+  };
+
+  const openCreateCollectionModal = () => {
+    setCollectionModalMode("create");
+    setEditingCollection(null);
+    setCollectionTargetId("__new__");
+    setCollectionNameInput("");
+    setCollectionColorInput("amber");
+  };
+
+  const openEditCollectionModal = (col: SourceCollectionRecord) => {
+    setCollectionModalMode("edit");
+    setEditingCollection(col);
+    setCollectionTargetId(col.id);
+    setCollectionNameInput(col.name);
+    setCollectionColorInput(col.color || "amber");
+  };
+
+  const closeCollectionModal = () => {
+    setCollectionModalMode(null);
+    setEditingCollection(null);
+    setCollectionNameInput("");
+  };
+
+  const handleSubmitCollectionModal = async () => {
+    setCollectionSaving(true);
+    try {
+      if (collectionModalMode === "edit" && editingCollection) {
+        if (!window.api?.updateSourceCollection) return;
+        const trimmed = collectionNameInput.trim();
+        if (!trimmed) {
+          showFeedback("Collection name cannot be empty", "error");
+          return;
+        }
+        const res = await window.api.updateSourceCollection({
+          collection_id: editingCollection.id,
+          name: trimmed,
+          color: collectionColorInput,
+        });
+        if (res?.collection) {
+          showFeedback(`Updated collection '${res.collection.name}'`);
+        }
+      } else if (collectionTargetId !== "__new__") {
+        if (!window.api?.addSourcesToCollection) return;
+        const ids = Array.from(selectedSourceIds);
+        if (ids.length === 0) {
+          showFeedback("Select at least one creator first", "error");
+          return;
+        }
+        const res = await window.api.addSourcesToCollection(collectionTargetId, ids);
+        if (res?.collection) {
+          showFeedback(`Wrapped ${ids.length} creator(s) into '${res.collection.name}'`);
+          setExpandedCollectionIds((prev) => new Set(prev).add(res.collection!.id));
+          setSelectedSourceIds(new Set());
+        }
+      } else {
+        if (!window.api?.createSourceCollection) return;
+        const trimmed = collectionNameInput.trim();
+        if (!trimmed) {
+          showFeedback("Enter a name for the collection folder", "error");
+          return;
+        }
+        const ids = Array.from(selectedSourceIds);
+        const res = await window.api.createSourceCollection({
+          name: trimmed,
+          source_ids: ids,
+          color: collectionColorInput,
+          merge_if_exists: true,
+        });
+        if (res?.collection) {
+          showFeedback(
+            ids.length > 0
+              ? `Created '${res.collection.name}' with ${ids.length} creator(s)`
+              : `Created collection '${res.collection.name}'`
+          );
+          setExpandedCollectionIds((prev) => new Set(prev).add(res.collection.id));
+          setSelectedSourceIds(new Set());
+        }
+      }
+      closeCollectionModal();
+      await loadSources(true);
+    } catch (err: any) {
+      showFeedback(err?.message || "Failed to save collection", "error");
+    } finally {
+      setCollectionSaving(false);
+    }
+  };
+
+  const handleAddSelectedToCollection = async (col: SourceCollectionRecord) => {
+    if (!window.api?.addSourcesToCollection) return;
+    const ids = Array.from(selectedSourceIds);
+    if (ids.length === 0) return;
+    try {
+      const res = await window.api.addSourcesToCollection(col.id, ids);
+      if (res?.collection) {
+        showFeedback(`Added ${ids.length} creator(s) to '${res.collection.name}'`);
+        setExpandedCollectionIds((prev) => new Set(prev).add(col.id));
+        setSelectedSourceIds(new Set());
+        await loadSources(true);
+      }
+    } catch (err: any) {
+      showFeedback(err?.message || "Failed to add creators to collection", "error");
+    }
+  };
+
+  const handleRemoveFromCollection = async (
+    collectionId: string,
+    collectionName: string,
+    source: SavedSourceRecord
+  ) => {
+    if (!window.api?.removeSourcesFromCollection) return;
+    try {
+      await window.api.removeSourcesFromCollection(collectionId, [source.id]);
+      showFeedback(`Removed '${source.title}' from '${collectionName}'`);
+      await loadSources(true);
+    } catch (err: any) {
+      showFeedback(err?.message || "Failed to remove creator from collection", "error");
+    }
+  };
+
+  const handleDeleteCollection = async (col: SourceCollectionRecord) => {
+    if (!window.api?.deleteSourceCollection) return;
+    try {
+      await window.api.deleteSourceCollection(col.id);
+      setConfirmDeleteCollectionId(null);
+      if (selectedCollectionId === col.id) {
+        setSelectedCollectionId("all");
+      }
+      showFeedback(`Removed folder '${col.name}' (creators inside were kept)`);
+      await loadSources(true);
+    } catch (err: any) {
+      showFeedback(err?.message || "Failed to delete collection folder", "error");
+    }
+  };
 
   const toggleSelectSource = (sourceId: string) => {
     setSelectedSourceIds((prev) => {
@@ -527,6 +758,236 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     }
   };
 
+  const renderSourceCard = (
+    source: SavedSourceRecord,
+    options?: { collectionContext?: { id: string; name: string } }
+  ) => {
+    const isRescanning = activeRescanId === source.id;
+    const isSelected = selectedSourceIds.has(source.id);
+    const isFav = Boolean(source.is_favorite);
+    const authorHandle = formatSourceAuthorHandle(source.author);
+    const memberCollections = (source.collection_ids || [])
+      .map((cid) => collectionById.get(cid))
+      .filter((c): c is SourceCollectionRecord => Boolean(c));
+
+    return (
+      <div
+        key={options?.collectionContext ? `${options.collectionContext.id}-${source.id}` : source.id}
+        className={`bg-surface hover:bg-surface border rounded-2xl p-5 space-y-4 shadow-card transition-all flex flex-col justify-between ${
+          isSelected ? "border-accent ring-1 ring-accent/30" : "border-hairline"
+        }`}
+      >
+        <div className="space-y-3">
+          {/* Top Bar: Select + Platform + Category + Heart */}
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => toggleSelectSource(source.id)}
+                aria-label={isSelected ? `Deselect ${source.title}` : `Select ${source.title}`}
+                className="shrink-0 text-muted hover:text-accent transition-colors"
+                title={
+                  isSelected
+                    ? "Deselect user"
+                    : isFavoritesMode
+                      ? "Select user to wrap in collection or Auto Rescan"
+                      : "Select user to wrap into a collection folder"
+                }
+              >
+                {isSelected ? (
+                  <CheckSquare className="h-4 w-4 text-accent" />
+                ) : (
+                  <Square className="h-4 w-4" />
+                )}
+              </button>
+              <span className="px-2 py-0.5 rounded bg-page border border-hairline text-amber-700 dark:text-amber-300 font-bold capitalize truncate">
+                {source.platform || "Custom Source"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-faint capitalize">{source.category || "Collection"}</span>
+              <button
+                type="button"
+                onClick={() => void handleToggleFavorite(source)}
+                disabled={togglingFavoriteId === source.id}
+                aria-label={
+                  isFav
+                    ? `Remove ${source.title} from Favorites`
+                    : `Add ${source.title} to Favorites`
+                }
+                title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                className={`p-1 rounded-lg border transition-colors ${
+                  isFav
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
+                    : "border-hairline bg-page text-faint hover:border-rose-500/30 hover:text-rose-500"
+                }`}
+              >
+                <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-current" : ""}`} />
+              </button>
+            </div>
+          </div>
+
+          {/* PFP, Title & Author */}
+          <div className="flex items-center gap-3">
+            <SourceAvatar
+              sourceId={source.id}
+              thumbnailUrl={source.thumbnail_url}
+              cachedAvatarPath={source.cached_avatar_path}
+              avatarVersion={source.updated_at}
+              author={source.author}
+              title={source.title}
+              onPreview={() => setPreviewAvatar(source)}
+              onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
+            />
+            <div className="min-w-0 flex-1">
+              <h3
+                className="text-sm font-bold text-ink line-clamp-1"
+                title={decodePercentText(source.title)}
+              >
+                {decodePercentText(source.title)}
+              </h3>
+              {authorHandle && (
+                <span className="block truncate text-xs text-muted font-mono">
+                  {authorHandle}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Target URL */}
+          <div className="bg-raised border border-hairline rounded-xl p-2.5 text-[11px] font-mono text-muted truncate flex items-center justify-between">
+            <span className="truncate pr-2" title={decodeNonAsciiUri(source.url)}>
+              {decodeNonAsciiUri(source.url)}
+            </span>
+            <button
+              type="button"
+              onClick={() => onScanUrl(source.url)}
+              className="text-cyan-600 dark:text-cyan-400 hover:text-cyan-600 dark:hover:text-cyan-300 p-1 hover:bg-cyan-500/10 rounded transition-colors shrink-0"
+              title="Load in Scan Media view"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {/* Collection Badges & Tags */}
+          {(memberCollections.length > 0 || (source.tags && source.tags.length > 0)) && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {memberCollections.map((col) => {
+                const preset = getCollectionColorPreset(col.color);
+                return (
+                  <button
+                    key={col.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedCollectionId(col.id);
+                      setExpandedCollectionIds((prev) => new Set(prev).add(col.id));
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono border transition-opacity hover:opacity-85 ${preset.badgeClass}`}
+                    title={`Filter by collection '${col.name}'`}
+                  >
+                    <Folder className="h-3 w-3 shrink-0" />
+                    <span>{col.name}</span>
+                  </button>
+                );
+              })}
+              {source.tags &&
+                source.tags.map((t) => (
+                  <span
+                    key={t}
+                    className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300"
+                  >
+                    #{t}
+                  </span>
+                ))}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Metadata & Actions */}
+        <div className="space-y-3 pt-3 border-t border-hairline">
+          <div className="flex items-center justify-between text-[11px] font-mono text-muted">
+            <div className="flex items-center space-x-1.5">
+              <Clock className="h-3 w-3 text-faint" />
+              <span>{formatDate(source.last_scanned_at)}</span>
+            </div>
+            {isFavoritesMode ? (
+              <span
+                className={`font-bold ${
+                  source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+                title={
+                  source.last_favorite_scan_at
+                    ? `Last Favorites cache check: ${formatDate(source.last_favorite_scan_at)}`
+                    : "First Auto Rescan will run a full baseline scan and cache downloaded/skipped items in SQLite."
+                }
+              >
+                {source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
+                  ? `Cached (${source.favorite_cache_count ?? 0})`
+                  : "Uncached · Full 1st scan"}
+              </span>
+            ) : (
+              <span className="text-cyan-700 dark:text-cyan-300 font-bold">
+                {source.last_item_count} {source.last_item_count === 1 ? "item" : "items"}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center space-x-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleRescanSingle(source.id)}
+              disabled={isRescanning}
+              className="flex-1 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 rounded-xl text-xs font-mono transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
+            >
+              <RefreshCw className={`h-3 w-3 ${isRescanning ? "animate-spin" : ""}`} />
+              <span>{isRescanning ? "Rescanning..." : "Rescan Now"}</span>
+            </button>
+            {options?.collectionContext && (
+              <button
+                type="button"
+                onClick={() =>
+                  void handleRemoveFromCollection(
+                    options.collectionContext!.id,
+                    options.collectionContext!.name,
+                    source
+                  )
+                }
+                className="p-1.5 bg-page hover:bg-amber-500/10 border border-hairline hover:border-amber-500/30 text-muted hover:text-amber-600 dark:hover:text-amber-300 rounded-xl transition-colors"
+                title={`Remove from folder '${options.collectionContext.name}'`}
+                aria-label={`Remove ${source.title} from ${options.collectionContext.name}`}
+              >
+                <FolderMinus className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {isFavoritesMode &&
+              (source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0) && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearFavoriteCache(source)}
+                  className="p-1.5 bg-page hover:bg-amber-500/10 border border-hairline hover:border-amber-500/30 text-muted hover:text-amber-600 dark:hover:text-amber-300 rounded-xl transition-colors"
+                  title="Clear Favorites SQLite cache (next Auto Rescan will do a full scan)"
+                  aria-label={`Reset cache for ${source.title}`}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => handleDeleteSource(source.id, source.title)}
+              className="p-1.5 bg-page hover:bg-red-500/10 border border-hairline hover:border-red-500/30 text-muted hover:text-red-600 dark:hover:text-red-300 rounded-xl transition-colors"
+              title="Delete saved source"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
       {/* Header */}
@@ -548,8 +1009,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             </h1>
             <p className="text-sm text-muted mt-1">
               {isFavoritesMode
-                ? "Select favorite creators in a platform category and click Auto Rescan to stream only new posts in Scan Media."
-                : "Bookmark channels, artist portfolios, and galleries. Click the heart icon to pin creators to Favorites."}
+                ? "Group favorite creators into folders across platforms and run Auto Rescan on any collection or selection in Scan Media."
+                : "Bookmark channels and profiles, or select creators to wrap them into named collection folders across platforms."}
             </p>
           </div>
         </div>
@@ -578,6 +1039,16 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
               <span>{isRescanningAll ? "Rescanning All..." : "Rescan All"}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={openCreateCollectionModal}
+            className="whitespace-nowrap px-3.5 py-2 bg-surface hover:bg-raised border border-hairline text-ink/80 rounded-xl text-xs font-mono transition-colors flex items-center space-x-1.5"
+            title="Create a collection folder to wrap creators together"
+          >
+            <FolderPlus className="h-3.5 w-3.5 text-accent" />
+            <span>New Collection</span>
+          </button>
 
           <button
             type="button"
@@ -711,15 +1182,102 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             ))}
           </div>
         </div>
+
+        {/* Collection Filter Strip */}
+        {collections.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-hairline text-xs font-mono">
+            <Folder className="h-3.5 w-3.5 text-muted shrink-0 mr-0.5" />
+            <span className="text-[11px] text-muted mr-1">Collections:</span>
+            <button
+              type="button"
+              onClick={() => setSelectedCollectionId("all")}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${
+                selectedCollectionId === "all"
+                  ? "bg-accent/10 text-accent font-bold border border-accent/30"
+                  : "bg-page border border-hairline text-muted hover:text-ink"
+              }`}
+            >
+              All Folders ({collections.length})
+            </button>
+            {collections.map((col) => {
+              const active = selectedCollectionId === col.id;
+              const preset = getCollectionColorPreset(col.color);
+              const count = isFavoritesMode ? col.favorite_count : col.member_count;
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  onClick={() => {
+                    const nextId = active ? "all" : col.id;
+                    setSelectedCollectionId(nextId);
+                    if (nextId !== "all") {
+                      setExpandedCollectionIds((prev) => new Set(prev).add(col.id));
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                    active
+                      ? preset.badgeClass + " font-bold"
+                      : "bg-page border-hairline text-muted hover:text-ink"
+                  }`}
+                >
+                  <span className={`h-2 w-2 rounded-full ${preset.dotClass}`} />
+                  <span>{col.name}</span>
+                  <span className="text-[10px] opacity-80">({count})</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {/* Sources Grid Grouped by Platform Category */}
+      {/* Multi-select Sticky Action Bar */}
+      {selectedSourceIds.size > 0 && (
+        <div className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/40 bg-surface/95 px-4 py-3 shadow-lg backdrop-blur-md">
+          <div className="flex items-center gap-2.5 font-mono text-xs">
+            <span className="px-2.5 py-1 rounded-lg bg-accent/15 text-accent font-bold">
+              {selectedSourceIds.size} creator{selectedSourceIds.size === 1 ? "" : "s"} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedSourceIds(new Set())}
+              className="px-2 py-1 rounded-lg border border-hairline bg-page text-[11px] text-muted hover:text-ink transition-colors"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+            <button
+              type="button"
+              onClick={openCreateCollectionModal}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 px-3 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span>Wrap in Collection</span>
+            </button>
+
+            {isFavoritesMode && onAutoRescanFavorites && (
+              <button
+                type="button"
+                onClick={() => onAutoRescanFavorites(selectedVisibleSources)}
+                disabled={selectedVisibleSources.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-vivid px-3.5 py-1.5 text-[11px] font-bold text-on-accent shadow-sm shadow-accent/25 transition-colors disabled:opacity-50"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                <span>Auto Rescan Selected ({selectedVisibleSources.length})</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Sources Grid Grouped by Collections & Platform Category */}
       {loading ? (
         <div className="py-24 text-center text-xs font-mono text-muted flex flex-col items-center space-y-3">
           <RefreshCw className="h-6 w-6 animate-spin text-amber-600 dark:text-amber-400" />
           <span>{isFavoritesMode ? "Loading favorite sources..." : "Loading bookmarked sources..."}</span>
         </div>
-      ) : groupedSources.length === 0 ? (
+      ) : groupedSources.length === 0 && collectionViews.length === 0 ? (
         <div className="py-24 text-center border border-dashed border-hairline rounded-2xl bg-raised/40 p-8 space-y-3">
           {isFavoritesMode ? (
             <Heart className="h-8 w-8 text-faint mx-auto" />
@@ -730,13 +1288,21 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
             {isFavoritesMode ? "No Favorite Sources Yet" : "No Saved Sources Found"}
           </h3>
           <p className="text-xs text-faint font-mono max-w-md mx-auto">
-            {searchQuery || selectedTag !== "all" || selectedPlatform !== "all"
-              ? "No sources match your active filter. Try resetting your search or category."
+            {searchQuery || selectedTag !== "all" || selectedPlatform !== "all" || selectedCollectionId !== "all"
+              ? "No sources match your active filter. Try resetting your search, collection, or category."
               : isFavoritesMode
                 ? "Click the heart icon on any card in Saved Sources to pin it here for batch Auto Rescan."
                 : "Bookmark artist profiles, galleries, and channels to track new uploads and run differential rescans."}
           </p>
-          {selectedPlatform !== "all" ? (
+          {selectedCollectionId !== "all" ? (
+            <button
+              type="button"
+              onClick={() => setSelectedCollectionId("all")}
+              className="mt-2 px-3 py-1.5 bg-raised hover:bg-hairline/70 border border-hairline text-accent text-xs font-mono rounded-lg transition-colors"
+            >
+              Show All Collections
+            </button>
+          ) : selectedPlatform !== "all" ? (
             <button
               type="button"
               onClick={() => setSelectedPlatform("all")}
@@ -756,7 +1322,250 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
         </div>
       ) : (
         <div className="space-y-6">
-          {groupedSources.map((group) => {
+          {/* Collections (Named User Folders) */}
+          {collectionViews.length > 0 && (
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-mono">
+                  <FolderOpen className="h-4 w-4 text-accent" />
+                  <h2 className="text-xs font-bold uppercase tracking-wide text-ink">
+                    Collections
+                  </h2>
+                  <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-muted">
+                    {collectionViews.length} {collectionViews.length === 1 ? "folder" : "folders"}
+                  </span>
+                </div>
+                {collectionViews.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allExpanded = collectionViews.every((v) =>
+                        expandedCollectionIds.has(v.collection.id)
+                      );
+                      setExpandedCollectionIds(
+                        allExpanded ? new Set() : new Set(collectionViews.map((v) => v.collection.id))
+                      );
+                    }}
+                    className="text-[11px] font-mono text-muted hover:text-ink transition-colors"
+                  >
+                    {collectionViews.every((v) => expandedCollectionIds.has(v.collection.id))
+                      ? "Collapse All Folders"
+                      : "Expand All Folders"}
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-3">
+                {collectionViews.map((view) => {
+                  const col = view.collection;
+                  const preset = getCollectionColorPreset(col.color);
+                  const isExpanded =
+                    expandedCollectionIds.has(col.id) || selectedCollectionId === col.id;
+                  const members = view.members;
+                  const allFolderSelected =
+                    members.length > 0 && members.every((m) => selectedSourceIds.has(m.id));
+                  const previewNames = members
+                    .slice(0, 3)
+                    .map((m) => decodePercentText(m.title))
+                    .join(" · ");
+                  const extraNamesCount = Math.max(0, members.length - 3);
+
+                  return (
+                    <div
+                      key={col.id}
+                      className={`rounded-2xl border border-hairline border-l-4 ${preset.borderClass} bg-surface shadow-card overflow-hidden`}
+                    >
+                      {/* Folder Header */}
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 cursor-pointer hover:bg-raised/40 transition-colors"
+                        onClick={() => toggleCollectionExpanded(col.id)}
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <span className="text-muted shrink-0">
+                            {isExpanded ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div
+                            className={`h-8 w-8 rounded-xl border flex items-center justify-center shrink-0 ${preset.badgeClass}`}
+                          >
+                            {isExpanded ? (
+                              <FolderOpen className="h-4 w-4" />
+                            ) : (
+                              <Folder className="h-4 w-4" />
+                            )}
+                          </div>
+
+                          {/* Mini Stacked Member Avatars */}
+                          {members.length > 0 && (
+                            <div className="hidden sm:flex -space-x-2 shrink-0">
+                              {members.slice(0, 4).map((m) => {
+                                const thumb =
+                                  (m.cached_avatar_path &&
+                                    window.api?.toMediaLoaderUrl?.(m.cached_avatar_path)) ||
+                                  m.thumbnail_url;
+                                const init = (m.author || m.title || "?").replace(/^@/, "").slice(0, 2).toUpperCase();
+                                return thumb && !isVideoAvatarUrl(thumb) ? (
+                                  <img
+                                    key={m.id}
+                                    src={appendCacheBuster(thumb, m.updated_at)}
+                                    alt={m.title}
+                                    referrerPolicy="no-referrer"
+                                    className="h-7 w-7 rounded-full border-2 border-surface bg-raised object-cover"
+                                  />
+                                ) : (
+                                  <div
+                                    key={m.id}
+                                    className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-raised font-mono text-[9px] font-bold text-accent"
+                                  >
+                                    {init}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-sm font-bold text-ink truncate">
+                                {col.name}
+                              </h3>
+                              <span className="rounded-full border border-hairline bg-page px-2 py-0.5 font-mono text-[11px] text-muted">
+                                {members.length} {members.length === 1 ? "creator" : "creators"}
+                              </span>
+                              {view.platforms.map((plat) => (
+                                <span
+                                  key={plat}
+                                  className="rounded px-1.5 py-0.2 border border-hairline bg-page font-mono text-[10px] text-muted"
+                                >
+                                  {PLATFORM_CATEGORY_LABELS[plat]}
+                                </span>
+                              ))}
+                            </div>
+                            <p className="text-[11px] font-mono text-muted truncate mt-0.5">
+                              {members.length === 0
+                                ? "Empty folder — select users and click '+ Add Selected' to wrap them here."
+                                : `${previewNames}${extraNamesCount > 0 ? ` · +${extraNamesCount} more` : ""}`}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Folder Actions */}
+                        <div
+                          className="flex flex-wrap items-center gap-1.5 font-mono text-xs shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {selectedSourceIds.size > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void handleAddSelectedToCollection(col)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition-colors"
+                              title={`Add ${selectedSourceIds.size} selected creator(s) into '${col.name}'`}
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>Add Selected</span>
+                            </button>
+                          )}
+
+                          {members.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectGroup(members)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 hover:bg-raised transition-colors"
+                              title={allFolderSelected ? "Deselect folder members" : "Select all creators in folder"}
+                            >
+                              {allFolderSelected ? (
+                                <CheckSquare className="h-3.5 w-3.5 text-accent" />
+                              ) : (
+                                <Square className="h-3.5 w-3.5 text-muted" />
+                              )}
+                              <span>{allFolderSelected ? "Deselect" : "Select"}</span>
+                            </button>
+                          )}
+
+                          {isFavoritesMode && view.favoriteMembers.length > 0 && onAutoRescanFavorites && (
+                            <button
+                              type="button"
+                              onClick={() => onAutoRescanFavorites(view.favoriteMembers)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-vivid px-3 py-1.5 text-[11px] font-bold text-on-accent shadow-sm shadow-accent/25 transition-colors"
+                              title={`Auto rescan all ${view.favoriteMembers.length} favorite creator(s) inside '${col.name}' (New Only)`}
+                            >
+                              <Play className="h-3 w-3 fill-current" />
+                              <span>Auto Rescan ({view.favoriteMembers.length})</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => openEditCollectionModal(col)}
+                            className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-ink hover:bg-raised transition-colors"
+                            title={`Rename or edit '${col.name}'`}
+                            aria-label={`Edit collection ${col.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+
+                          {confirmDeleteCollectionId === col.id ? (
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[10px]">
+                              <span className="text-red-600 dark:text-red-300 font-bold">Delete folder?</span>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteCollection(col)}
+                                className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold hover:bg-red-500"
+                              >
+                                Yes
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCollectionId(null)}
+                                className="px-1.5 py-0.5 rounded bg-page text-muted hover:text-ink"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteCollectionId(col.id)}
+                              className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-red-600 dark:hover:text-red-300 hover:border-red-500/30 transition-colors"
+                              title="Delete collection folder (saved creators are kept)"
+                              aria-label={`Delete collection ${col.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Expanded Folder Contents */}
+                      {isExpanded && (
+                        <div className="border-t border-hairline bg-page/50 p-4">
+                          {members.length === 0 ? (
+                            <div className="py-6 text-center text-xs font-mono text-muted">
+                              No creators wrapped in this collection yet. Check any user card and click &quot;Wrap in Collection&quot; or &quot;+ Add Selected&quot;.
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                              {members.map((member) =>
+                                renderSourceCard(member, {
+                                  collectionContext: { id: col.id, name: col.name },
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Platform Category Sections (hidden when inspecting a single isolated collection) */}
+          {selectedCollectionId === "all" && groupedSources.map((group) => {
             const selectedInGroup = group.sources.filter((s) => selectedSourceIds.has(s.id));
             const allGroupSelected =
               group.sources.length > 0 && selectedInGroup.length === group.sources.length;
@@ -771,28 +1580,28 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                     <span className="rounded-full border border-hairline bg-page px-2 py-0.5 text-[11px] text-muted">
                       {group.sources.length}
                     </span>
-                    {isFavoritesMode && selectedInGroup.length > 0 && (
+                    {selectedInGroup.length > 0 && (
                       <span className="rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-bold text-accent">
                         {selectedInGroup.length} selected
                       </span>
                     )}
                   </div>
 
-                  {isFavoritesMode && (
-                    <div className="flex items-center gap-2 font-mono text-xs">
-                      <button
-                        type="button"
-                        onClick={() => toggleSelectGroup(group.sources)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 transition-colors hover:bg-raised hover:text-ink"
-                      >
-                        {allGroupSelected ? (
-                          <CheckSquare className="h-3.5 w-3.5 text-accent" />
-                        ) : (
-                          <Square className="h-3.5 w-3.5 text-muted" />
-                        )}
-                        <span>{allGroupSelected ? "Deselect All" : "Select All"}</span>
-                      </button>
+                  <div className="flex items-center gap-2 font-mono text-xs">
+                    <button
+                      type="button"
+                      onClick={() => toggleSelectGroup(group.sources)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 transition-colors hover:bg-raised hover:text-ink"
+                    >
+                      {allGroupSelected ? (
+                        <CheckSquare className="h-3.5 w-3.5 text-accent" />
+                      ) : (
+                        <Square className="h-3.5 w-3.5 text-muted" />
+                      )}
+                      <span>{allGroupSelected ? "Deselect All" : "Select All"}</span>
+                    </button>
 
+                    {isFavoritesMode && (
                       <button
                         type="button"
                         disabled={selectedInGroup.length === 0 || !onAutoRescanFavorites}
@@ -813,195 +1622,157 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                           Auto Rescan{selectedInGroup.length > 0 ? ` (${selectedInGroup.length})` : ""}
                         </span>
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {/* Cards Grid */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {group.sources.map((source) => {
-                    const isRescanning = activeRescanId === source.id;
-                    const isSelected = selectedSourceIds.has(source.id);
-                    const isFav = Boolean(source.is_favorite);
-                    const authorHandle = formatSourceAuthorHandle(source.author);
-                    return (
-                      <div
-                        key={source.id}
-                        className={`bg-surface hover:bg-surface border rounded-2xl p-5 space-y-4 shadow-card transition-all flex flex-col justify-between ${
-                          isFavoritesMode && isSelected
-                            ? "border-accent ring-1 ring-accent/30"
-                            : "border-hairline"
-                        }`}
-                      >
-                        <div className="space-y-3">
-                          {/* Top Bar: Select (Favorites) + Platform + Category + Heart */}
-                          <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                            <div className="flex items-center gap-2 min-w-0">
-                              {isFavoritesMode && (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleSelectSource(source.id)}
-                                  aria-label={isSelected ? `Deselect ${source.title}` : `Select ${source.title}`}
-                                  className="shrink-0 text-muted hover:text-accent transition-colors"
-                                  title={isSelected ? "Deselect user" : "Select user for Auto Rescan"}
-                                >
-                                  {isSelected ? (
-                                    <CheckSquare className="h-4 w-4 text-accent" />
-                                  ) : (
-                                    <Square className="h-4 w-4" />
-                                  )}
-                                </button>
-                              )}
-                              <span className="px-2 py-0.5 rounded bg-page border border-hairline text-amber-700 dark:text-amber-300 font-bold capitalize truncate">
-                                {source.platform || "Custom Source"}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="text-faint capitalize">
-                                {source.category || "Collection"}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => void handleToggleFavorite(source)}
-                                disabled={togglingFavoriteId === source.id}
-                                aria-label={isFav ? `Remove ${source.title} from Favorites` : `Add ${source.title} to Favorites`}
-                                title={isFav ? "Remove from Favorites" : "Add to Favorites"}
-                                className={`p-1 rounded-lg border transition-colors ${
-                                  isFav
-                                    ? "border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
-                                    : "border-hairline bg-page text-faint hover:border-rose-500/30 hover:text-rose-500"
-                                }`}
-                              >
-                                <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-current" : ""}`} />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* PFP, Title & Author */}
-                          <div className="flex items-center gap-3">
-                            <SourceAvatar
-                              sourceId={source.id}
-                              thumbnailUrl={source.thumbnail_url}
-                              cachedAvatarPath={source.cached_avatar_path}
-                              avatarVersion={source.updated_at}
-                              author={source.author}
-                              title={source.title}
-                              onPreview={() => setPreviewAvatar(source)}
-                              onAvatarExpired={(sid) => void handleAvatarExpired(sid)}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <h3 className="text-sm font-bold text-ink line-clamp-1" title={decodePercentText(source.title)}>
-                                {decodePercentText(source.title)}
-                              </h3>
-                              {authorHandle && (
-                                <span className="block truncate text-xs text-muted font-mono">
-                                  {authorHandle}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          {/* Target URL */}
-                          <div className="bg-raised border border-hairline rounded-xl p-2.5 text-[11px] font-mono text-muted truncate flex items-center justify-between">
-                            <span className="truncate pr-2" title={decodeNonAsciiUri(source.url)}>
-                              {decodeNonAsciiUri(source.url)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onScanUrl(source.url)}
-                              className="text-cyan-600 dark:text-cyan-400 hover:text-cyan-600 dark:hover:text-cyan-300 p-1 hover:bg-cyan-500/10 rounded transition-colors shrink-0"
-                              title="Load in Scan Media view"
-                            >
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-
-                          {/* Tags */}
-                          {source.tags && source.tags.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {source.tags.map((t) => (
-                                <span
-                                  key={t}
-                                  className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300"
-                                >
-                                  #{t}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Bottom Metadata & Actions */}
-                        <div className="space-y-3 pt-3 border-t border-hairline">
-                          <div className="flex items-center justify-between text-[11px] font-mono text-muted">
-                            <div className="flex items-center space-x-1.5">
-                              <Clock className="h-3 w-3 text-faint" />
-                              <span>{formatDate(source.last_scanned_at)}</span>
-                            </div>
-                            {isFavoritesMode ? (
-                              <span
-                                className={`font-bold ${
-                                  source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
-                                    ? "text-emerald-600 dark:text-emerald-400"
-                                    : "text-amber-600 dark:text-amber-400"
-                                }`}
-                                title={
-                                  source.last_favorite_scan_at
-                                    ? `Last Favorites cache check: ${formatDate(source.last_favorite_scan_at)}`
-                                    : "First Auto Rescan will run a full baseline scan and cache downloaded/skipped items in SQLite."
-                                }
-                              >
-                                {source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0
-                                  ? `Cached (${source.favorite_cache_count ?? 0})`
-                                  : "Uncached · Full 1st scan"}
-                              </span>
-                            ) : (
-                              <span className="text-cyan-700 dark:text-cyan-300 font-bold">
-                                {source.last_item_count} {source.last_item_count === 1 ? "item" : "items"}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center space-x-2 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => handleRescanSingle(source.id)}
-                              disabled={isRescanning}
-                              className="flex-1 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 rounded-xl text-xs font-mono transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
-                            >
-                              <RefreshCw className={`h-3 w-3 ${isRescanning ? "animate-spin" : ""}`} />
-                              <span>{isRescanning ? "Rescanning..." : "Rescan Now"}</span>
-                            </button>
-                            {isFavoritesMode &&
-                              (source.last_favorite_scan_at || (source.favorite_cache_count ?? 0) > 0) && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleClearFavoriteCache(source)}
-                                  className="p-1.5 bg-page hover:bg-amber-500/10 border border-hairline hover:border-amber-500/30 text-muted hover:text-amber-600 dark:hover:text-amber-300 rounded-xl transition-colors"
-                                  title="Clear Favorites SQLite cache (next Auto Rescan will do a full scan)"
-                                  aria-label={`Reset cache for ${source.title}`}
-                                >
-                                  <RotateCcw className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteSource(source.id, source.title)}
-                              className="p-1.5 bg-page hover:bg-red-500/10 border border-hairline hover:border-red-500/30 text-muted hover:text-red-600 dark:hover:text-red-300 rounded-xl transition-colors"
-                              title="Delete saved source"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {group.sources.map((source) => renderSourceCard(source))}
                 </div>
               </section>
             );
           })}
+        </div>
+      )}
+
+      {/* Create / Wrap / Rename Collection Modal */}
+      {collectionModalMode && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={closeCollectionModal}
+        >
+          <div
+            className="bg-page border border-hairline rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2.5 text-amber-600 dark:text-amber-400">
+                <FolderPlus className="h-5 w-5 shrink-0" />
+                <h3 className="text-sm font-bold text-ink">
+                  {collectionModalMode === "edit"
+                    ? `Edit Collection '${editingCollection?.name}'`
+                    : selectedSourceIds.size > 0
+                      ? `Wrap ${selectedSourceIds.size} Creator${selectedSourceIds.size === 1 ? "" : "s"} in Collection`
+                      : "Create Collection Folder"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={closeCollectionModal}
+                className="text-muted hover:text-ink p-1"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {collectionModalMode === "create" && collections.length > 0 && selectedSourceIds.size > 0 && (
+              <div className="space-y-1.5 font-mono">
+                <label className="text-[11px] text-muted uppercase">Destination Folder</label>
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setCollectionTargetId("__new__")}
+                    className={`px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                      collectionTargetId === "__new__"
+                        ? "bg-accent/15 border-accent/40 text-accent font-bold"
+                        : "bg-surface border-hairline text-muted hover:text-ink"
+                    }`}
+                  >
+                    + New Folder
+                  </button>
+                  {collections.map((col) => {
+                    const preset = getCollectionColorPreset(col.color);
+                    const active = collectionTargetId === col.id;
+                    return (
+                      <button
+                        key={col.id}
+                        type="button"
+                        onClick={() => setCollectionTargetId(col.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                          active
+                            ? preset.badgeClass + " font-bold"
+                            : "bg-surface border-hairline text-muted hover:text-ink"
+                        }`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${preset.dotClass}`} />
+                        <span>{col.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {(collectionModalMode === "edit" || collectionTargetId === "__new__") && (
+              <div className="space-y-3 font-mono">
+                <div>
+                  <label className="text-[11px] text-muted uppercase">Collection Name *</label>
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="e.g., Gaming Creators, 3D Artists, Cosplay..."
+                    value={collectionNameInput}
+                    onChange={(e) => setCollectionNameInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        void handleSubmitCollectionModal();
+                      }
+                    }}
+                    className="w-full mt-1 bg-surface border border-hairline rounded-lg px-3 py-2 text-xs text-ink/90 placeholder-faint focus:border-accent focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-muted uppercase">Folder Color</label>
+                  <div className="flex flex-wrap gap-2 mt-1.5">
+                    {COLLECTION_COLOR_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setCollectionColorInput(preset.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
+                          collectionColorInput === preset.id
+                            ? preset.badgeClass + " font-bold ring-1 ring-current/30"
+                            : "bg-surface border-hairline text-muted hover:text-ink"
+                        }`}
+                      >
+                        <span className={`h-2.5 w-2.5 rounded-full ${preset.dotClass}`} />
+                        <span>{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={closeCollectionModal}
+                className="px-4 py-2 bg-raised hover:bg-hairline/70 text-ink/80 hover:text-ink rounded-xl text-xs font-mono transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmitCollectionModal()}
+                disabled={collectionSaving}
+                className="whitespace-nowrap px-4 py-2 bg-accent hover:bg-accent-vivid text-on-accent font-semibold rounded-xl text-xs transition-colors flex items-center space-x-1.5 shadow-sm shadow-accent/25 disabled:opacity-50"
+              >
+                {collectionSaving && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
+                <span>
+                  {collectionModalMode === "edit"
+                    ? "Save Changes"
+                    : collectionTargetId !== "__new__"
+                      ? "Add to Collection"
+                      : selectedSourceIds.size > 0
+                        ? "Create & Wrap"
+                        : "Create Folder"}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
