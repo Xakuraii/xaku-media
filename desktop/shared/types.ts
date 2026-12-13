@@ -575,11 +575,23 @@ export interface SavedSourceRecord {
   thumbnail_url?: string | null;
   cached_avatar_path?: string | null;
   tags: string[];
+  collection_ids?: string[];
   is_favorite?: boolean;
   last_scanned_at?: string | null;
   last_favorite_scan_at?: string | null;
   favorite_cache_count?: number;
   last_item_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SourceCollectionRecord {
+  id: string;
+  name: string;
+  color?: string | null;
+  source_ids: string[];
+  member_count: number;
+  favorite_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -648,6 +660,7 @@ export interface DatabaseBackupInfo {
   db_size_bytes: number;
   saved_sources: number;
   favorites: number;
+  source_collections?: number;
   scan_cache_entries: number;
   settled_entries: number;
   pending_entries: number;
@@ -663,6 +676,7 @@ export interface DatabaseBackupExportResult {
   counts: {
     saved_sources: number;
     favorites: number;
+    source_collections?: number;
     scan_cache_entries: number;
     preferences: number;
     domain_headers: number;
@@ -677,6 +691,7 @@ export interface DatabaseBackupImportResult {
   restored: {
     saved_sources: number;
     favorites: number;
+    source_collections?: number;
     scan_cache_entries: number;
     preferences: number;
     domain_headers: number;
@@ -1228,6 +1243,54 @@ export interface DesktopApi {
    * Clear SQLite Favorites rescan cache for a source so the next Auto Rescan builds a fresh baseline.
    */
   clearFavoriteCache?: (url: string) => Promise<{ cleared: number; url: string }>;
+
+  /**
+   * List saved source collection folders.
+   */
+  listSourceCollections?: () => Promise<{ collections: SourceCollectionRecord[]; count: number }>;
+
+  /**
+   * Create a named collection folder wrapping selected saved sources.
+   */
+  createSourceCollection?: (params: {
+    name: string;
+    source_ids?: string[];
+    color?: string | null;
+    merge_if_exists?: boolean;
+  }) => Promise<{ collection: SourceCollectionRecord }>;
+
+  /**
+   * Rename, recolor, or replace members of a source collection folder.
+   */
+  updateSourceCollection?: (params: {
+    collection_id: string;
+    name?: string;
+    color?: string | null;
+    source_ids?: string[];
+  }) => Promise<{ collection: SourceCollectionRecord | null }>;
+
+  /**
+   * Add saved sources into an existing collection folder.
+   */
+  addSourcesToCollection?: (
+    collectionId: string,
+    sourceIds: string[]
+  ) => Promise<{ collection: SourceCollectionRecord | null }>;
+
+  /**
+   * Remove saved sources from a collection folder without deleting the sources.
+   */
+  removeSourcesFromCollection?: (
+    collectionId: string,
+    sourceIds: string[]
+  ) => Promise<{ collection: SourceCollectionRecord | null }>;
+
+  /**
+   * Delete a collection folder while preserving all saved sources inside it.
+   */
+  deleteSourceCollection?: (
+    collectionId: string
+  ) => Promise<{ deleted: boolean; collection_id: string }>;
 
   /**
    * Perform an incremental rescan of a saved source to discover new items.

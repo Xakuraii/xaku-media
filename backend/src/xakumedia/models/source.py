@@ -19,11 +19,25 @@ class SavedSource(BaseModel):
     thumbnail_url: str | None = None
     cached_avatar_path: str | None = None
     tags: list[str] = Field(default_factory=list)
+    collection_ids: list[str] = Field(default_factory=list)
     is_favorite: bool = False
     last_scanned_at: str | None = None
     last_favorite_scan_at: str | None = None
     favorite_cache_count: int = Field(default=0, ge=0)
     last_item_count: int = Field(default=0, ge=0)
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
+class SourceCollection(BaseModel):
+    """Named cross-platform folder grouping saved sources / favorite creators."""
+
+    id: str
+    name: str
+    color: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
+    member_count: int = Field(default=0, ge=0)
+    favorite_count: int = Field(default=0, ge=0)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 

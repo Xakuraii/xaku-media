@@ -124,6 +124,9 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
             "SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS favs "
             "FROM saved_sources"
         ).fetchone()
+        collections_row = conn.execute(
+            "SELECT COUNT(*) AS total FROM source_collections"
+        ).fetchone()
         cache_row = conn.execute(
             "SELECT COUNT(*) AS total, "
             "SUM(CASE WHEN state = 'settled' THEN 1 ELSE 0 END) AS settled, "
@@ -150,6 +153,7 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         "db_size_bytes": db_size_bytes,
         "saved_sources": int(sources_row["total"] or 0),
         "favorites": int(sources_row["favs"] or 0),
+        "source_collections": int(collections_row["total"] or 0),
         "scan_cache_entries": int(cache_row["total"] or 0),
         "settled_entries": int(cache_row["settled"] or 0),
         "pending_entries": int(cache_row["pending"] or 0),
@@ -211,6 +215,41 @@ def build_portable_backup(
                     "last_item_count": int(row["last_item_count"] or 0),
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
+                }
+            )
+
+        col_rows = conn.execute(
+            "SELECT id, name, normalized_name, color, created_at, updated_at "
+            "FROM source_collections "
+            "ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
+        ).fetchall()
+        col_member_rows = conn.execute(
+            "SELECT sci.collection_id, ss.url "
+            "FROM source_collection_items sci "
+            "JOIN saved_sources ss ON ss.id = sci.source_id "
+            "ORDER BY sci.position ASC, sci.added_at ASC"
+        ).fetchall()
+        member_urls_by_col: dict[str, list[str]] = {}
+        for mrow in col_member_rows:
+            cid = str(mrow["collection_id"] or "").strip()
+            murl = str(mrow["url"] or "").strip()
+            if cid and murl:
+                member_urls_by_col.setdefault(cid, []).append(murl)
+
+        source_collections: list[dict[str, Any]] = []
+        for crow in col_rows:
+            cname = " ".join(str(crow["name"] or "").strip().split())
+            if not cname:
+                continue
+            raw_cid = str(crow["id"])
+            source_collections.append(
+                {
+                    "id": stable_id("collection", cname.lower()),
+                    "name": cname,
+                    "color": crow["color"],
+                    "member_urls": list(dict.fromkeys(member_urls_by_col.get(raw_cid, []))),
+                    "created_at": crow["created_at"],
+                    "updated_at": crow["updated_at"],
                 }
             )
 
@@ -348,6 +387,7 @@ def build_portable_backup(
     counts = {
         "saved_sources": len(saved_sources),
         "favorites": sum(1 for s in saved_sources if s.get("is_favorite")),
+        "source_collections": len(source_collections),
         "scan_cache_entries": len(cache_entries),
         "preferences": len(portable_prefs),
         "domain_headers": len(sanitized_headers),
@@ -361,6 +401,7 @@ def build_portable_backup(
         "counts": counts,
         "data": {
             "saved_sources": saved_sources,
+            "source_collections": source_collections,
             "favorite_scan_cache": cache_entries,
             "preferences": portable_prefs,
             "domain_headers": sanitized_headers,
@@ -451,16 +492,22 @@ def import_portable_backup(
     now_iso = datetime.now(UTC).isoformat()
 
     incoming_sources = data.get("saved_sources") or []
+    incoming_collections = data.get("source_collections") or []
     incoming_cache = data.get("favorite_scan_cache") or []
     incoming_prefs = data.get("preferences") or {}
     incoming_headers = data.get("domain_headers") or {}
     incoming_history = data.get("scan_history") or []
 
-    if not isinstance(incoming_sources, list) or not isinstance(incoming_cache, list):
-        raise ValueError("Backup contains malformed sources or scan cache entries.")
+    if (
+        not isinstance(incoming_sources, list)
+        or not isinstance(incoming_collections, list)
+        or not isinstance(incoming_cache, list)
+    ):
+        raise ValueError("Backup contains malformed sources, collections, or scan cache entries.")
 
     restored_sources = 0
     restored_favorites = 0
+    restored_collections = 0
     restored_cache = 0
     restored_prefs = 0
     restored_headers = 0
@@ -469,6 +516,8 @@ def import_portable_backup(
     with get_db_session(repo.db_path) as conn:
         if normalized_mode == "replace":
             conn.execute("DELETE FROM favorite_scan_cache")
+            conn.execute("DELETE FROM source_collection_items")
+            conn.execute("DELETE FROM source_collections")
             conn.execute("DELETE FROM saved_sources")
             conn.execute("DELETE FROM scan_history")
             # Remove only non-secret headers; keep domains that hold auth/cookies intact.
@@ -637,6 +686,79 @@ def import_portable_backup(
                     restored_favorites += 1
             restored_sources += 1
 
+        # Restore saved source collection folders and attach resolved local member sources
+        for col_entry in incoming_collections:
+            if not isinstance(col_entry, dict):
+                continue
+            cname = " ".join(str(col_entry.get("name") or "").strip().split())
+            if not cname:
+                continue
+            cnorm = cname.lower()
+            raw_color = col_entry.get("color")
+            clean_color = (
+                raw_color.strip() or None if isinstance(raw_color, str) else None
+            )
+            existing_col = conn.execute(
+                "SELECT * FROM source_collections WHERE normalized_name = ?",
+                (cnorm,),
+            ).fetchone()
+            if existing_col is not None:
+                col_id = str(existing_col["id"])
+                merged_color = existing_col["color"] or clean_color
+                merged_updated = (
+                    _max_iso(existing_col["updated_at"], col_entry.get("updated_at"))
+                    or now_iso
+                )
+                conn.execute(
+                    "UPDATE source_collections SET color = ?, updated_at = ? WHERE id = ?",
+                    (merged_color, merged_updated, col_id),
+                )
+            else:
+                col_id = stable_id("collection", cnorm)
+                if conn.execute(
+                    "SELECT 1 FROM source_collections WHERE id = ?", (col_id,)
+                ).fetchone():
+                    col_id = stable_id("collection", f"{cnorm}:{restored_collections}")
+                conn.execute(
+                    """
+                    INSERT INTO source_collections (
+                        id, name, normalized_name, color, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        col_id,
+                        cname,
+                        cnorm,
+                        clean_color,
+                        col_entry.get("created_at") or now_iso,
+                        col_entry.get("updated_at") or now_iso,
+                    ),
+                )
+
+            member_urls = col_entry.get("member_urls") or []
+            if isinstance(member_urls, list):
+                max_pos_row = conn.execute(
+                    "SELECT COALESCE(MAX(position), -1) FROM source_collection_items "
+                    "WHERE collection_id = ?",
+                    (col_id,),
+                ).fetchone()
+                next_pos = int(max_pos_row[0]) + 1 if max_pos_row else 0
+                for raw_murl in member_urls:
+                    murl = str(raw_murl or "").strip()
+                    if not murl:
+                        continue
+                    mkey = canonical_source_cache_key(murl) or murl.lower()
+                    matched_src = existing_by_url.get(murl) or existing_by_canonical.get(mkey)
+                    if matched_src is None:
+                        continue
+                    conn.execute(
+                        "INSERT OR IGNORE INTO source_collection_items "
+                        "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
+                        (col_id, str(matched_src["id"]), next_pos, now_iso),
+                    )
+                    next_pos += 1
+            restored_collections += 1
+
         # Restore favorite_scan_cache entries (prefer 'settled' over 'pending')
         for item in incoming_cache:
             if not isinstance(item, dict):
@@ -804,6 +926,7 @@ def import_portable_backup(
         "restored": {
             "saved_sources": restored_sources,
             "favorites": restored_favorites,
+            "source_collections": restored_collections,
             "scan_cache_entries": restored_cache,
             "preferences": restored_prefs,
             "domain_headers": restored_headers,

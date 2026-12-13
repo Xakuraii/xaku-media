@@ -1133,6 +1133,100 @@ class RpcDispatcher:
             cleared = repo.clear_favorite_cache(url)
             return {"cleared": cleared, "url": url}
 
+        def list_source_collections_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            _ = params
+            repo = self.repository or default_repository
+            collections = repo.list_source_collections()
+            return {
+                "collections": [c.model_dump() for c in collections],
+                "count": len(collections),
+            }
+
+        def create_source_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            name = params.get("name")
+            if not name or not isinstance(name, str):
+                raise TypeError("Parameter 'name' is required and must be a string.")
+            source_ids = params.get("source_ids") or []
+            if not isinstance(source_ids, list):
+                raise TypeError("Parameter 'source_ids' must be a list of strings.")
+            color = params.get("color")
+            merge_if_exists = bool(params.get("merge_if_exists", False))
+            created = repo.create_source_collection(
+                name=name,
+                source_ids=[str(sid) for sid in source_ids],
+                color=color if isinstance(color, str) else None,
+                merge_if_exists=merge_if_exists,
+            )
+            return {"collection": created.model_dump()}
+
+        def update_source_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            collection_id = params.get("collection_id")
+            if not collection_id:
+                raise TypeError("Parameter 'collection_id' is required.")
+            name = params.get("name")
+            has_color = "color" in params
+            color = params.get("color")
+            source_ids = params.get("source_ids")
+            normalized_source_ids = (
+                [str(sid) for sid in source_ids] if isinstance(source_ids, list) else None
+            )
+            updated = repo.update_source_collection(
+                str(collection_id),
+                name=str(name) if name is not None else None,
+                color=color if isinstance(color, str) else None,
+                update_color=has_color,
+                source_ids=normalized_source_ids,
+            )
+            return {"collection": updated.model_dump() if updated else None}
+
+        def add_sources_to_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            collection_id = params.get("collection_id")
+            source_ids = params.get("source_ids")
+            if not collection_id:
+                raise TypeError("Parameter 'collection_id' is required.")
+            if not isinstance(source_ids, list):
+                raise TypeError("Parameter 'source_ids' must be a list of strings.")
+            updated = repo.add_sources_to_collection(
+                str(collection_id), [str(sid) for sid in source_ids]
+            )
+            return {"collection": updated.model_dump() if updated else None}
+
+        def remove_sources_from_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            collection_id = params.get("collection_id")
+            source_ids = params.get("source_ids")
+            if not collection_id:
+                raise TypeError("Parameter 'collection_id' is required.")
+            if not isinstance(source_ids, list):
+                raise TypeError("Parameter 'source_ids' must be a list of strings.")
+            updated = repo.remove_sources_from_collection(
+                str(collection_id), [str(sid) for sid in source_ids]
+            )
+            return {"collection": updated.model_dump() if updated else None}
+
+        def delete_source_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            repo = self.repository or default_repository
+            collection_id = params.get("collection_id")
+            if not collection_id:
+                raise TypeError("Parameter 'collection_id' is required.")
+            deleted = repo.delete_source_collection(str(collection_id))
+            return {"deleted": deleted, "collection_id": str(collection_id)}
+
         def rescan_source_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
             from ..sources.rescan import incremental_rescan_source
@@ -1304,6 +1398,12 @@ class RpcDispatcher:
         self.register("delete_saved_source", delete_saved_source_handler)
         self.register("set_source_favorite", set_source_favorite_handler)
         self.register("clear_favorite_cache", clear_favorite_cache_handler)
+        self.register("list_source_collections", list_source_collections_handler)
+        self.register("create_source_collection", create_source_collection_handler)
+        self.register("update_source_collection", update_source_collection_handler)
+        self.register("add_sources_to_collection", add_sources_to_collection_handler)
+        self.register("remove_sources_from_collection", remove_sources_from_collection_handler)
+        self.register("delete_source_collection", delete_source_collection_handler)
         self.register("rescan_source", rescan_source_handler)
         self.register("rescan_all_sources", rescan_all_sources_handler)
         self.register("refresh_source_avatar", refresh_source_avatar_handler)

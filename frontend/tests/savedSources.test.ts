@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SavedSourceRecord } from "../../desktop/shared/types";
+import type { SavedSourceRecord, SourceCollectionRecord } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
 import {
   chooseFormat,
@@ -9,8 +9,10 @@ import {
   formatScanSourceLabel,
 } from "../src/components/bulk-scan/utils";
 import {
+  buildCollectionViews,
   classifySourcePlatform,
   formatSourceAuthorHandle,
+  getCollectionColorPreset,
   groupSourcesByPlatform,
 } from "../src/components/savedSourcesUtils";
 
@@ -136,4 +138,56 @@ test("chooseFormat avoids HLS playlist manifests when direct streams exist", () 
     "1080p"
   );
   assert.equal(picked?.format_id, "137");
+});
+
+test("buildCollectionViews groups cross-platform creators and filters favorites cleanly", () => {
+  const s1 = makeSource("tt1", "https://www.tiktok.com/@gamer1", "Tiktok", true);
+  const s2 = makeSource("yt1", "https://www.youtube.com/@gamer2", "Youtube", false);
+  const s3 = makeSource("ig1", "https://www.instagram.com/artist1/", "Instagram", true);
+
+  const cols: SourceCollectionRecord[] = [
+    {
+      id: "col-gaming",
+      name: "Gaming Squad",
+      color: "emerald",
+      source_ids: [s1.id, s2.id],
+      member_count: 2,
+      favorite_count: 1,
+      created_at: "2026-12-13T00:00:00Z",
+      updated_at: "2026-12-13T00:00:00Z",
+    },
+    {
+      id: "col-art",
+      name: "Art Illustrators",
+      color: "violet",
+      source_ids: [s3.id],
+      member_count: 1,
+      favorite_count: 1,
+      created_at: "2026-12-13T00:00:00Z",
+      updated_at: "2026-12-13T00:00:00Z",
+    },
+  ];
+
+  const savedViews = buildCollectionViews(cols, [s1, s2, s3], { favoritesOnly: false });
+  assert.equal(savedViews.length, 2);
+  assert.deepEqual(
+    savedViews[0].members.map((m) => m.id),
+    ["tt1", "yt1"]
+  );
+  assert.deepEqual(savedViews[0].platforms, ["tiktok", "youtube"]);
+
+  const favViews = buildCollectionViews(cols, [s1, s3], { favoritesOnly: true });
+  assert.deepEqual(
+    favViews[0].favoriteMembers.map((m) => m.id),
+    ["tt1"]
+  );
+
+  // Searching collection name reveals its members cleanly
+  const searchMatch = buildCollectionViews(cols, [s1, s2, s3], {
+    favoritesOnly: false,
+    searchQuery: "gaming",
+  });
+  assert.equal(searchMatch.length, 1);
+  assert.equal(searchMatch[0].collection.id, "col-gaming");
+  assert.equal(getCollectionColorPreset("unknown-color").id, "amber");
 });

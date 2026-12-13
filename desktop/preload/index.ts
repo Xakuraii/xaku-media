@@ -53,6 +53,7 @@ import type {
   ScanProgressEventPayload,
   ScanStartedPayload,
   SetDownloadConcurrencyResult,
+  SourceCollectionRecord,
   SkipMediaItemsResult,
   StartBatchDownloadResult,
   StartDownloadResult,
@@ -556,6 +557,45 @@ const api: DesktopApi = {
     url: string
   ): Promise<{ cleared: number; url: string }> => {
     return ipcRenderer.invoke("python:clearFavoriteCache", url);
+  },
+  listSourceCollections: async (): Promise<{
+    collections: SourceCollectionRecord[];
+    count: number;
+  }> => {
+    return ipcRenderer.invoke("python:listSourceCollections");
+  },
+  createSourceCollection: async (params: {
+    name: string;
+    source_ids?: string[];
+    color?: string | null;
+    merge_if_exists?: boolean;
+  }): Promise<{ collection: SourceCollectionRecord }> => {
+    return ipcRenderer.invoke("python:createSourceCollection", params);
+  },
+  updateSourceCollection: async (params: {
+    collection_id: string;
+    name?: string;
+    color?: string | null;
+    source_ids?: string[];
+  }): Promise<{ collection: SourceCollectionRecord | null }> => {
+    return ipcRenderer.invoke("python:updateSourceCollection", params);
+  },
+  addSourcesToCollection: async (
+    collectionId: string,
+    sourceIds: string[]
+  ): Promise<{ collection: SourceCollectionRecord | null }> => {
+    return ipcRenderer.invoke("python:addSourcesToCollection", collectionId, sourceIds);
+  },
+  removeSourcesFromCollection: async (
+    collectionId: string,
+    sourceIds: string[]
+  ): Promise<{ collection: SourceCollectionRecord | null }> => {
+    return ipcRenderer.invoke("python:removeSourcesFromCollection", collectionId, sourceIds);
+  },
+  deleteSourceCollection: async (
+    collectionId: string
+  ): Promise<{ deleted: boolean; collection_id: string }> => {
+    return ipcRenderer.invoke("python:deleteSourceCollection", collectionId);
   },
   rescanSource: async (
     sourceId: string
