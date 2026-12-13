@@ -373,3 +373,62 @@ def test_dispatcher_backup_rpc_endpoints(
         )
         assert imp_res.error is None
         assert imp_res.result["restored"]["saved_sources"] == 1
+
+
+def test_cross_device_backup_preserves_source_collections(
+    device_a_repo: MediaRepository,
+    device_b_repo: MediaRepository,
+    tmp_path: Path,
+) -> None:
+    s1 = device_a_repo.save_source(
+        SavedSource(
+            id="legacy-device-a-1",
+            url="https://www.tiktok.com/@cosplay_a",
+            title="Cosplay A",
+            platform="Tiktok",
+            is_favorite=True,
+        )
+    )
+    s2 = device_a_repo.save_source(
+        SavedSource(
+            id="legacy-device-a-2",
+            url="https://www.instagram.com/cosplay_b/",
+            title="Cosplay B",
+            platform="Instagram",
+            is_favorite=True,
+        )
+    )
+    col = device_a_repo.create_source_collection(
+        "Cosplay Creators",
+        source_ids=[s1.id, s2.id],
+        color="rose",
+    )
+
+    info = get_backup_info(repository=device_a_repo)
+    assert info["source_collections"] == 1
+
+    backup_file = tmp_path / "collections_backup.json"
+    with (
+        patch(
+            "xakumedia.db.backup.collect_manifest_settled_for_source",
+            return_value=(set(), set()),
+        ),
+        patch("xakumedia.db.backup.prefetch_missing_avatars_async"),
+    ):
+        exp = export_portable_backup(backup_file, repository=device_a_repo)
+        assert exp["counts"]["source_collections"] == 1
+
+        imp = import_portable_backup(backup_file, repository=device_b_repo, mode="merge")
+        assert imp["restored"]["source_collections"] == 1
+
+    restored_cols = device_b_repo.list_source_collections()
+    assert len(restored_cols) == 1
+    assert restored_cols[0].name == col.name
+    assert restored_cols[0].color == "rose"
+    assert restored_cols[0].member_count == 2
+    assert restored_cols[0].favorite_count == 2
+
+    # Replace mode replaces collections cleanly while retaining deterministic links
+    imp_rep = import_portable_backup(backup_file, repository=device_b_repo, mode="replace")
+    assert imp_rep["restored"]["source_collections"] == 1
+    assert len(device_b_repo.list_source_collections()) == 1

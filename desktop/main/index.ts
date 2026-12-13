@@ -1397,6 +1397,44 @@ function safeHttpsUrl(raw: unknown): string | null {
     return pythonBridge.sendRequest("clear_favorite_cache", { url });
   });
 
+  ipcMain.handle("python:listSourceCollections", async () => {
+    return pythonBridge.sendRequest("list_source_collections", {});
+  });
+
+  ipcMain.handle("python:createSourceCollection", async (_event, params: any) => {
+    return pythonBridge.sendRequest("create_source_collection", params);
+  });
+
+  ipcMain.handle("python:updateSourceCollection", async (_event, params: any) => {
+    return pythonBridge.sendRequest("update_source_collection", params);
+  });
+
+  ipcMain.handle(
+    "python:addSourcesToCollection",
+    async (_event, collectionId: string, sourceIds: string[]) => {
+      return pythonBridge.sendRequest("add_sources_to_collection", {
+        collection_id: collectionId,
+        source_ids: Array.isArray(sourceIds) ? sourceIds : [],
+      });
+    }
+  );
+
+  ipcMain.handle(
+    "python:removeSourcesFromCollection",
+    async (_event, collectionId: string, sourceIds: string[]) => {
+      return pythonBridge.sendRequest("remove_sources_from_collection", {
+        collection_id: collectionId,
+        source_ids: Array.isArray(sourceIds) ? sourceIds : [],
+      });
+    }
+  );
+
+  ipcMain.handle("python:deleteSourceCollection", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("delete_source_collection", {
+      collection_id: collectionId,
+    });
+  });
+
   ipcMain.handle("python:rescanSource", async (_event, sourceId: string) => {
     return pythonBridge.sendRequest("rescan_source", { source_id: sourceId }, 300000);
   });
