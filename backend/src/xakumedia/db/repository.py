@@ -1671,6 +1671,7 @@ class MediaRepository:
         self,
         row: Any,
         cache_counts: dict[str, int] | None = None,
+        collection_map: dict[str, list[str]] | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> Any:
         """Helper to deserialize a sqlite3.Row into a SavedSource model."""
@@ -1696,6 +1697,7 @@ class MediaRepository:
         except (KeyError, IndexError):
             last_fav_scan = None
 
+        source_id = str(row["id"])
         source_key = canonical_source_cache_key(row["url"])
         fav_cache_count = 0
         if cache_counts is not None:
@@ -1707,8 +1709,19 @@ class MediaRepository:
             ).fetchone()
             fav_cache_count = int(cnt_row[0]) if cnt_row else 0
 
+        collection_ids: list[str] = []
+        if collection_map is not None:
+            collection_ids = list(collection_map.get(source_id, []))
+        elif conn is not None:
+            col_rows = conn.execute(
+                "SELECT collection_id FROM source_collection_items "
+                "WHERE source_id = ? ORDER BY added_at ASC",
+                (source_id,),
+            ).fetchall()
+            collection_ids = [str(r["collection_id"]) for r in col_rows]
+
         return SavedSource(
-            id=row["id"],
+            id=source_id,
             url=row["url"],
             title=row["title"],
             platform=row["platform"],
@@ -1716,6 +1729,7 @@ class MediaRepository:
             author=row["author"],
             thumbnail_url=row["thumbnail_url"],
             tags=tags,
+            collection_ids=collection_ids,
             is_favorite=is_fav,
             last_scanned_at=row["last_scanned_at"],
             last_favorite_scan_at=last_fav_scan,
@@ -1752,9 +1766,20 @@ class MediaRepository:
             cache_counts = {
                 str(r["source_key"]): int(r["cnt"]) for r in counts_cursor.fetchall()
             }
+            col_cursor = conn.execute(
+                "SELECT source_id, collection_id FROM source_collection_items "
+                "ORDER BY added_at ASC"
+            )
+            collection_map: dict[str, list[str]] = {}
+            for r in col_cursor.fetchall():
+                collection_map.setdefault(str(r["source_id"]), []).append(str(r["collection_id"]))
             cursor = conn.execute("SELECT * FROM saved_sources ORDER BY updated_at DESC")
             sources = [
-                self._row_to_saved_source(row, cache_counts=cache_counts)
+                self._row_to_saved_source(
+                    row,
+                    cache_counts=cache_counts,
+                    collection_map=collection_map,
+                )
                 for row in cursor.fetchall()
             ]
             if tag:
@@ -1782,6 +1807,290 @@ class MediaRepository:
                 """,
                 (now, item_count, now, source_id),
             )
+
+    @staticmethod
+    def _normalize_collection_name(name: str) -> str:
+        return " ".join((name or "").strip().split()).lower()
+
+    def _hydrate_collections(
+        self, conn: sqlite3.Connection, collection_rows: list[Any]
+    ) -> list[Any]:
+        from ..models.source import SourceCollection
+
+        if not collection_rows:
+            return []
+        col_ids = [str(r["id"]) for r in collection_rows]
+        placeholders = ",".join("?" for _ in col_ids)
+        member_rows = conn.execute(
+            f"""
+            SELECT sci.collection_id, sci.source_id, ss.is_favorite
+            FROM source_collection_items sci
+            JOIN saved_sources ss ON ss.id = sci.source_id
+            WHERE sci.collection_id IN ({placeholders})
+            ORDER BY sci.position ASC, sci.added_at ASC
+            """,
+            col_ids,
+        ).fetchall()
+        members_by_col: dict[str, list[str]] = {cid: [] for cid in col_ids}
+        favs_by_col: dict[str, int] = {cid: 0 for cid in col_ids}
+        for mr in member_rows:
+            cid = str(mr["collection_id"])
+            sid = str(mr["source_id"])
+            members_by_col.setdefault(cid, []).append(sid)
+            if mr["is_favorite"]:
+                favs_by_col[cid] = favs_by_col.get(cid, 0) + 1
+
+        result: list[SourceCollection] = []
+        for r in collection_rows:
+            cid = str(r["id"])
+            sids = members_by_col.get(cid, [])
+            result.append(
+                SourceCollection(
+                    id=cid,
+                    name=str(r["name"]),
+                    color=r["color"],
+                    source_ids=sids,
+                    member_count=len(sids),
+                    favorite_count=favs_by_col.get(cid, 0),
+                    created_at=str(r["created_at"]),
+                    updated_at=str(r["updated_at"]),
+                )
+            )
+        return result
+
+    def list_source_collections(self) -> list[Any]:
+        """List all saved source collections with ordered member IDs and counts."""
+        with get_db_read_session(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM source_collections ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
+            ).fetchall()
+            return self._hydrate_collections(conn, rows)
+
+    def get_source_collection(self, collection_id: str) -> Any | None:
+        """Retrieve a single source collection by ID."""
+        with get_db_read_session(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM source_collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if not row:
+                return None
+            hydrated = self._hydrate_collections(conn, [row])
+            return hydrated[0] if hydrated else None
+
+    def _filter_existing_source_ids(
+        self, conn: sqlite3.Connection, source_ids: list[str]
+    ) -> list[str]:
+        unique_ids = [str(sid).strip() for sid in dict.fromkeys(source_ids) if str(sid).strip()]
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = conn.execute(
+            f"SELECT id FROM saved_sources WHERE id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
+        valid = {str(r["id"]) for r in rows}
+        return [sid for sid in unique_ids if sid in valid]
+
+    def create_source_collection(
+        self,
+        name: str,
+        source_ids: list[str] | None = None,
+        color: str | None = None,
+        *,
+        merge_if_exists: bool = False,
+    ) -> Any:
+        """Create a named collection folder and attach optional member source IDs."""
+        from ..utils.stable_ids import stable_id
+
+        display_name = " ".join((name or "").strip().split())
+        if not display_name:
+            raise ValueError("Collection name is required.")
+        norm_name = self._normalize_collection_name(display_name)
+        now = datetime.now(UTC).isoformat()
+
+        with get_db_session(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id, name FROM source_collections WHERE normalized_name = ?",
+                (norm_name,),
+            ).fetchone()
+            if existing is not None:
+                if not merge_if_exists:
+                    raise ValueError(f"Collection '{existing['name']}' already exists.")
+                target_id = str(existing["id"])
+                if color is not None:
+                    conn.execute(
+                        "UPDATE source_collections SET color = ?, updated_at = ? WHERE id = ?",
+                        (color.strip() or None, now, target_id),
+                    )
+                valid_ids = self._filter_existing_source_ids(conn, list(source_ids or []))
+                if valid_ids:
+                    max_pos_row = conn.execute(
+                        "SELECT COALESCE(MAX(position), -1) FROM source_collection_items "
+                        "WHERE collection_id = ?",
+                        (target_id,),
+                    ).fetchone()
+                    next_pos = int(max_pos_row[0]) + 1 if max_pos_row else 0
+                    for offset, sid in enumerate(valid_ids):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO source_collection_items "
+                            "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
+                            (target_id, sid, next_pos + offset, now),
+                        )
+                    conn.execute(
+                        "UPDATE source_collections SET updated_at = ? WHERE id = ?",
+                        (now, target_id),
+                    )
+            else:
+                target_id = stable_id("collection", norm_name)
+                if conn.execute(
+                    "SELECT 1 FROM source_collections WHERE id = ?", (target_id,)
+                ).fetchone():
+                    target_id = stable_id("collection", f"{norm_name}:{uuid.uuid4().hex[:8]}")
+                clean_color = color.strip() or None if isinstance(color, str) else None
+                conn.execute(
+                    """
+                    INSERT INTO source_collections (
+                        id, name, normalized_name, color, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (target_id, display_name, norm_name, clean_color, now, now),
+                )
+                valid_ids = self._filter_existing_source_ids(conn, list(source_ids or []))
+                for pos, sid in enumerate(valid_ids):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO source_collection_items "
+                        "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
+                        (target_id, sid, pos, now),
+                    )
+        created = self.get_source_collection(target_id)
+        if created is None:
+            raise DatabaseError("Failed to read created source collection.")
+        return created
+
+    def update_source_collection(
+        self,
+        collection_id: str,
+        *,
+        name: str | None = None,
+        color: str | None = None,
+        update_color: bool = False,
+        source_ids: list[str] | None = None,
+    ) -> Any | None:
+        """Rename, recolor, or replace members of a source collection."""
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT * FROM source_collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+
+            next_name = str(existing["name"])
+            next_norm = str(existing["normalized_name"])
+            if name is not None:
+                cleaned = " ".join(name.strip().split())
+                if not cleaned:
+                    raise ValueError("Collection name cannot be empty.")
+                cand_norm = self._normalize_collection_name(cleaned)
+                conflict = conn.execute(
+                    "SELECT name FROM source_collections WHERE normalized_name = ? AND id != ?",
+                    (cand_norm, collection_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise ValueError(f"Collection '{conflict['name']}' already exists.")
+                next_name = cleaned
+                next_norm = cand_norm
+
+            next_color = (
+                (color.strip() or None if isinstance(color, str) else None)
+                if update_color
+                else existing["color"]
+            )
+            conn.execute(
+                """
+                UPDATE source_collections
+                SET name = ?, normalized_name = ?, color = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_name, next_norm, next_color, now, collection_id),
+            )
+            if source_ids is not None:
+                conn.execute(
+                    "DELETE FROM source_collection_items WHERE collection_id = ?",
+                    (collection_id,),
+                )
+                valid_ids = self._filter_existing_source_ids(conn, list(source_ids))
+                for pos, sid in enumerate(valid_ids):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO source_collection_items "
+                        "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
+                        (collection_id, sid, pos, now),
+                    )
+        return self.get_source_collection(collection_id)
+
+    def add_sources_to_collection(
+        self, collection_id: str, source_ids: list[str]
+    ) -> Any | None:
+        """Add saved sources into an existing collection without removing existing ones."""
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id FROM source_collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            valid_ids = self._filter_existing_source_ids(conn, list(source_ids))
+            if valid_ids:
+                max_pos_row = conn.execute(
+                    "SELECT COALESCE(MAX(position), -1) FROM source_collection_items "
+                    "WHERE collection_id = ?",
+                    (collection_id,),
+                ).fetchone()
+                next_pos = int(max_pos_row[0]) + 1 if max_pos_row else 0
+                for offset, sid in enumerate(valid_ids):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO source_collection_items "
+                        "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
+                        (collection_id, sid, next_pos + offset, now),
+                    )
+                conn.execute(
+                    "UPDATE source_collections SET updated_at = ? WHERE id = ?",
+                    (now, collection_id),
+                )
+        return self.get_source_collection(collection_id)
+
+    def remove_sources_from_collection(
+        self, collection_id: str, source_ids: list[str]
+    ) -> Any | None:
+        """Remove specific saved sources from a collection without deleting the sources."""
+        now = datetime.now(UTC).isoformat()
+        cleaned_ids = [str(sid).strip() for sid in dict.fromkeys(source_ids) if str(sid).strip()]
+        with get_db_session(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id FROM source_collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            if cleaned_ids:
+                placeholders = ",".join("?" for _ in cleaned_ids)
+                conn.execute(
+                    f"DELETE FROM source_collection_items "
+                    f"WHERE collection_id = ? AND source_id IN ({placeholders})",
+                    [collection_id, *cleaned_ids],
+                )
+                conn.execute(
+                    "UPDATE source_collections SET updated_at = ? WHERE id = ?",
+                    (now, collection_id),
+                )
+        return self.get_source_collection(collection_id)
+
+    def delete_source_collection(self, collection_id: str) -> bool:
+        """Delete a collection folder without deleting any saved sources inside it."""
+        with get_db_session(self.db_path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM source_collections WHERE id = ?", (collection_id,)
+            )
+            return cursor.rowcount > 0
 
     def get_known_item_urls_for_source(self, source_url: str) -> set[str]:
         """Retrieve set of known per-item URLs previously recorded for a source."""

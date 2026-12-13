@@ -7,7 +7,7 @@ from ..exceptions.base import DatabaseError
 
 logger = get_logger("db.schema")
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 9
 
 MIGRATION_V1 = """
 -- Schema version tracking
@@ -340,6 +340,37 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.commit()
             logger.info("Database migration V8 applied successfully.")
 
+        if current_v < 9:
+            logger.info("Applying database migration V9...")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS source_collections (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    normalized_name TEXT UNIQUE NOT NULL,
+                    color TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS source_collection_items (
+                    collection_id TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (collection_id, source_id),
+                    FOREIGN KEY (collection_id) REFERENCES source_collections(id) ON DELETE CASCADE,
+                    FOREIGN KEY (source_id) REFERENCES saved_sources(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_source_collection_items_source_id
+                    ON source_collection_items(source_id);
+                CREATE INDEX IF NOT EXISTS idx_source_collections_updated_at
+                    ON source_collections(updated_at DESC);
+                """
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (9)")
+            conn.commit()
+            logger.info("Database migration V9 applied successfully.")
+
         # Self-healing column checks for pre-existing local databases
         _add_column_if_missing(
             conn,
@@ -368,6 +399,27 @@ def init_schema(conn: sqlite3.Connection) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_fav_cache_source_state
                 ON favorite_scan_cache(source_key, state, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS source_collections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                normalized_name TEXT UNIQUE NOT NULL,
+                color TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS source_collection_items (
+                collection_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (collection_id, source_id),
+                FOREIGN KEY (collection_id) REFERENCES source_collections(id) ON DELETE CASCADE,
+                FOREIGN KEY (source_id) REFERENCES saved_sources(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_source_collection_items_source_id
+                ON source_collection_items(source_id);
+            CREATE INDEX IF NOT EXISTS idx_source_collections_updated_at
+                ON source_collections(updated_at DESC);
             """
         )
         cursor = conn.cursor()

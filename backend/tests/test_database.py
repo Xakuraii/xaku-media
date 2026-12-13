@@ -6,7 +6,7 @@ import pytest
 
 from xakumedia.db.connection import get_db_connection, get_db_session
 from xakumedia.db.repository import MediaRepository
-from xakumedia.db.schema import get_current_version, init_schema
+from xakumedia.db.schema import CURRENT_SCHEMA_VERSION, get_current_version, init_schema
 from xakumedia.models.media import MediaFormatInfo, MediaItem, MediaType
 from xakumedia.models.queue import DownloadTask, TaskStatus
 from xakumedia.models.url import ClassifiedUrl, UrlCategory
@@ -32,7 +32,7 @@ def test_schema_initialization(temp_db: Path) -> None:
     conn = get_db_connection(temp_db)
     try:
         init_schema(conn)
-        assert get_current_version(conn) == 8
+        assert get_current_version(conn) == CURRENT_SCHEMA_VERSION == 9
 
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -48,6 +48,8 @@ def test_schema_initialization(temp_db: Path) -> None:
             "cookie_profiles",
             "domain_headers",
             "saved_sources",
+            "source_collections",
+            "source_collection_items",
             "posts",
             "scan_history_posts",
             "favorite_scan_cache",

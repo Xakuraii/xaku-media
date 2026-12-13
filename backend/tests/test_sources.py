@@ -1022,3 +1022,114 @@ def test_save_source_with_explicit_thumbnail_invalidates_stale_avatar_and_return
     assert not old_meta.exists()
     assert not mock_remote.called
     assert async_calls == [(source_url, new_thumb, True)]
+
+
+def test_source_collections_repository_and_rpc_lifecycle(repo: MediaRepository) -> None:
+    s_tt = repo.save_source(
+        SavedSource(
+            id="src-col-tt",
+            url="https://www.tiktok.com/@gamer_one",
+            title="Gamer One",
+            platform="Tiktok",
+            is_favorite=True,
+        )
+    )
+    s_yt = repo.save_source(
+        SavedSource(
+            id="src-col-yt",
+            url="https://www.youtube.com/@gamer_yt",
+            title="Gamer YT",
+            platform="Youtube",
+            is_favorite=False,
+        )
+    )
+    s_x = repo.save_source(
+        SavedSource(
+            id="src-col-x",
+            url="https://x.com/gamer_x",
+            title="Gamer X",
+            platform="X",
+            is_favorite=True,
+        )
+    )
+
+    dispatcher = RpcDispatcher(repository=repo)
+
+    # Create named cross-platform folder wrapping TikTok + YouTube users
+    create_res = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="col-1",
+            method="create_source_collection",
+            params={
+                "name": "Gaming Creators",
+                "color": "emerald",
+                "source_ids": [s_tt.id, s_yt.id, "non-existent-id"],
+            },
+        )
+    )
+    assert create_res.error is None
+    col = create_res.result["collection"]
+    assert col["name"] == "Gaming Creators"
+    assert col["color"] == "emerald"
+    assert col["source_ids"] == [s_tt.id, s_yt.id]
+    assert col["member_count"] == 2
+    assert col["favorite_count"] == 1
+
+    # Duplicate name raises cleanly unless merge_if_exists=True
+    with pytest.raises(ValueError, match="already exists"):
+        repo.create_source_collection("  gaming   creators ", source_ids=[s_x.id])
+
+    # Add another favorite user via RPC
+    add_res = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="col-2",
+            method="add_sources_to_collection",
+            params={"collection_id": col["id"], "source_ids": [s_x.id]},
+        )
+    )
+    assert add_res.error is None
+    assert add_res.result["collection"]["source_ids"] == [s_tt.id, s_yt.id, s_x.id]
+    assert add_res.result["collection"]["favorite_count"] == 2
+
+    # Sources carry collection_ids back
+    listed_sources = {s.id: s for s in repo.list_saved_sources()}
+    assert col["id"] in listed_sources[s_tt.id].collection_ids
+    assert col["id"] in listed_sources[s_x.id].collection_ids
+
+    # Rename & recolor
+    rename_res = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="col-3",
+            method="update_source_collection",
+            params={"collection_id": col["id"], "name": "Top Gamers", "color": "cyan"},
+        )
+    )
+    assert rename_res.error is None
+    assert rename_res.result["collection"]["name"] == "Top Gamers"
+    assert rename_res.result["collection"]["color"] == "cyan"
+
+    # Remove single member leaves others intact and keeps saved source itself
+    rem_res = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="col-4",
+            method="remove_sources_from_collection",
+            params={"collection_id": col["id"], "source_ids": [s_yt.id]},
+        )
+    )
+    assert rem_res.error is None
+    assert rem_res.result["collection"]["source_ids"] == [s_tt.id, s_x.id]
+    assert repo.get_source(s_yt.id) is not None
+
+    # Deleting a collection deletes only the folder, keeping creators intact
+    del_res = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="col-5",
+            method="delete_source_collection",
+            params={"collection_id": col["id"]},
+        )
+    )
+    assert del_res.error is None
+    assert del_res.result["deleted"] is True
+    assert repo.list_source_collections() == []
+    assert repo.get_source(s_tt.id) is not None
+    assert repo.get_source(s_x.id) is not None
