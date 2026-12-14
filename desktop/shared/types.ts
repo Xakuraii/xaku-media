@@ -719,6 +719,7 @@ export interface SmartDuplicateMemberRecord {
   fps?: number | null;
   bitrate_bps?: number | null;
   has_audio: boolean;
+  video_codec?: string | null;
   sharpness_score?: number | null;
   is_recommended: boolean;
 }
@@ -757,6 +758,7 @@ export interface SmartCollectionItemRecord {
   width?: number | null;
   height?: number | null;
   duration_seconds?: number | null;
+  video_codec?: string | null;
   imported_at: string;
   updated_at: string;
 }

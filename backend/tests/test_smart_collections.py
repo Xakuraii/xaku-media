@@ -291,3 +291,89 @@ def test_cross_device_relocation_and_backup_restore_preserve_progress(tmp_path: 
     s_reloc = mgr_c.start_scan(discovered[0]["id"], background=False)
     assert s_reloc["reused_fingerprints"] >= 3
     assert s_reloc["newly_analyzed"] == 0
+
+
+def test_skipped_manifest_exclusion_and_prepare_playable_preview_rpc(tmp_path: Path) -> None:
+    """Smart Collections ignores skipped library files and fixes prepare_playable_preview RPC."""
+    import subprocess
+
+    from xakumedia.processor.ffmpeg import find_ffmpeg
+    from xakumedia.server.dispatcher import RpcDispatcher
+    from xakumedia.server.protocol import JsonRpcRequest
+
+    dl_dir, db_path, media_repo, mgr = _init_env(tmp_path)
+    tt_dir = dl_dir / "TikTok" / "creator_tt" / "images"
+    tt_dir.mkdir(parents=True, exist_ok=True)
+    _make_patterned_image(tt_dir / "keep_me.png", seed=11)
+    _make_patterned_image(tt_dir / "skipped_on_disk.png", seed=12)
+
+    # Mark skipped_on_disk.png as 'skipped' in xakumedia-library.json
+    (tt_dir / "xakumedia-library.json").write_text(
+        json.dumps(
+            {
+                "items": {
+                    "k1": {"filename": "keep_me.png", "status": "downloaded"},
+                    "k2": {"filename": "skipped_on_disk.png", "status": "skipped"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    col = mgr.create_collection(
+        name="TT Star",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "TikTok",
+                "source_name": "creator_tt",
+                "relative_path": "TikTok/creator_tt",
+            }
+        ],
+    )
+    s1 = mgr.start_scan(col["id"], background=False)
+    assert s1["discovered_files"] == 1
+    assert s1["unique_auto_imported"] == 1
+
+    # Add duplicate matching keep_me into another linked source -> compares against Collection item!
+    ig_dir = dl_dir / "Instagram" / "creator_ig" / "images"
+    _make_patterned_image(ig_dir / "dup_of_kept.png", seed=11)
+    mgr.update_sources(
+        col["id"],
+        add_sources=[
+            {
+                "platform": "Instagram",
+                "source_name": "creator_ig",
+                "relative_path": "Instagram/creator_ig",
+            }
+        ],
+    )
+    s2 = mgr.start_scan(col["id"], background=False)
+    assert s2["duplicate_groups"] == 1
+    grps = mgr.list_duplicate_groups(col["id"], status="pending")
+    assert any(m["is_existing_collection"] for m in grps[0]["members"])
+
+    # Verify prepare_playable_preview RPC handler accepts 'source_path' cleanly
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+    sample_mp4 = tmp_path / "sample_h264.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "testsrc2=size=128x128:rate=24:duration=1",
+            "-c:v", "libx264", "-preset", "ultrafast", str(sample_mp4),
+        ],
+        check=True,
+    )
+    dispatcher = RpcDispatcher(repository=media_repo)
+    resp = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="pv-1",
+            method="prepare_playable_preview",
+            params={"source_path": str(sample_mp4)},
+        )
+    )
+    assert resp.error is None
+    assert resp.result is not None
+    assert resp.result["preview_path"] == str(sample_mp4)
+    assert resp.result["transcoded"] is False

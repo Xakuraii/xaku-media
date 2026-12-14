@@ -12,6 +12,7 @@ import type {
   SmartCollectionItemRecord,
   SmartMediaAssetRecord,
 } from "../../../../desktop/shared/types";
+import { LocalVideoCardThumb } from "./LocalMediaPreview";
 import {
   collectionItemToDiscoveredItem,
   formatBytes,
@@ -212,11 +213,10 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
                           className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
                         />
                       ) : (
-                        <video
-                          src={`${src}#t=0.5`}
-                          muted
-                          playsInline
-                          preload="metadata"
+                        <LocalVideoCardThumb
+                          assetId={it.asset_id}
+                          absPath={it.absolute_path}
+                          videoCodec={it.video_codec}
                           className="w-full h-full object-cover"
                         />
                       )

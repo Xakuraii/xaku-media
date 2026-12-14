@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-SC_ALGO_VERSION = 1
+SC_ALGO_VERSION = 2
 SC_MANIFEST_SCHEMA_VERSION = 1
 
 StorageMode = Literal["hardlink", "copy", "move"]
@@ -123,6 +123,7 @@ class SmartDuplicateMember(BaseModel):
     fps: float | None = None
     bitrate_bps: int | None = None
     has_audio: bool = False
+    video_codec: str | None = None
     sharpness_score: float | None = None
     is_recommended: bool = False
 

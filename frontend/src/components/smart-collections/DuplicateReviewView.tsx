@@ -21,6 +21,7 @@ import type {
   SmartDuplicateGroupRecord,
   SmartDuplicateMemberRecord,
 } from "../../../../desktop/shared/types";
+import { LocalPlayableVideo, LocalVideoCardThumb } from "./LocalMediaPreview";
 import {
   formatBytes,
   formatDuration,
@@ -316,11 +317,10 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
                             className="w-full h-full object-cover"
                           />
                         ) : (
-                          <video
-                            src={`${mediaSrc}#t=0.5`}
-                            muted
-                            playsInline
-                            preload="metadata"
+                          <LocalVideoCardThumb
+                            assetId={m.asset_id}
+                            absPath={m.absolute_path}
+                            videoCodec={m.video_codec}
                             className="w-full h-full object-cover"
                           />
                         )
@@ -554,10 +554,10 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
                           onClick={() => setZoomed((z) => !z)}
                         />
                       ) : (
-                        <video
-                          ref={side === "left" ? leftVidRef : rightVidRef}
-                          src={src}
-                          controls
+                        <LocalPlayableVideo
+                          absPath={member.absolute_path}
+                          videoCodec={member.video_codec}
+                          videoRef={side === "left" ? leftVidRef : rightVidRef}
                           className="max-h-full max-w-full"
                         />
                       )

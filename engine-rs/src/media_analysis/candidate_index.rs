@@ -4,6 +4,17 @@ use super::image_hash::{hex_to_pdq, hex_to_u64};
 use super::{normalized_pair_key, AssetFingerprintInput};
 
 #[derive(Debug, Clone)]
+pub struct ParsedVideoFrame {
+    pub t: f64,
+    pub phash: u64,
+    pub dhash: u64,
+    pub center_phash: u64,
+    pub pdq: Option<[u64; 4]>,
+    pub luma_12x12: Vec<u8>,
+    pub color_16: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ParsedAssetSignals {
     pub pdq: Option<[u64; 4]>,
     pub phash: Option<u64>,
@@ -11,7 +22,22 @@ pub struct ParsedAssetSignals {
     pub crop_center: Option<u64>,
     pub crop_quadrants: [Option<u64>; 4],
     pub rotations: [Option<u64>; 3], // 90, 180, 270
-    pub video_frame_hashes: Vec<(f64, u64, u64, u64)>, // (t, phash, dhash, center_phash)
+    pub video_frame_hashes: Vec<ParsedVideoFrame>,
+}
+
+fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+    if hex.len() != 288 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(144);
+    for i in (0..288).step_by(2) {
+        if let Ok(b) = u8::from_str_radix(&hex[i..i + 2], 16) {
+            out.push(b);
+        } else {
+            return Vec::new();
+        }
+    }
+    out
 }
 
 pub fn parse_asset_signals(asset: &AssetFingerprintInput) -> ParsedAssetSignals {
@@ -47,7 +73,19 @@ pub fn parse_asset_signals(asset: &AssetFingerprintInput) -> ParsedAssetSignals 
             hex_to_u64(&vf.dhash_64),
             hex_to_u64(&vf.center_phash_64),
         ) {
-            video_frame_hashes.push((vf.t, p, d, cp));
+            video_frame_hashes.push(ParsedVideoFrame {
+                t: vf.t,
+                phash: p,
+                dhash: d,
+                center_phash: cp,
+                pdq: if vf.pdq_256.len() == 64 {
+                    hex_to_pdq(&vf.pdq_256)
+                } else {
+                    None
+                },
+                luma_12x12: decode_hex_bytes(&vf.luma_12x12),
+                color_16: vf.color_16.clone(),
+            });
         }
     }
 
@@ -128,6 +166,7 @@ pub fn generate_candidate_pairs(
     // Video frame MIH tables (maps 16-bit band keys from video frame phash / center_phash -> asset index)
     let mut video_frame_mih: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut video_center_mih: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut video_pdq_mih: HashMap<u32, Vec<usize>> = HashMap::new();
 
     for (idx, (asset, sig)) in assets.iter().zip(signals.iter()).enumerate() {
         if !asset.exact_blake3.is_empty() {
@@ -176,15 +215,23 @@ pub fn generate_candidate_pairs(
         } else if asset.media_type == "video" {
             let mut local_keys = HashSet::new();
             let mut local_ckeys = HashSet::new();
-            for &(_, p, _, cp) in &sig.video_frame_hashes {
-                for key in bands_u64(p) {
+            let mut local_pkeys = HashSet::new();
+            for vf in &sig.video_frame_hashes {
+                for key in bands_u64(vf.phash) {
                     if local_keys.insert(key) {
                         push_map(&mut video_frame_mih, key, idx);
                     }
                 }
-                for key in bands_u64(cp) {
+                for key in bands_u64(vf.center_phash) {
                     if local_ckeys.insert(key) {
                         push_map(&mut video_center_mih, key, idx);
+                    }
+                }
+                if let Some(ref pdq) = vf.pdq {
+                    for key in bands_pdq(pdq) {
+                        if local_pkeys.insert(key) {
+                            push_map(&mut video_pdq_mih, key, idx);
+                        }
                     }
                 }
             }
@@ -257,12 +304,19 @@ pub fn generate_candidate_pairs(
             }
         } else if a.media_type == "video" {
             video_hits.clear();
-            for &(_, p, _, cp) in &sig.video_frame_hashes {
-                for key in bands_u64(p) {
+            for vf in &sig.video_frame_hashes {
+                for key in bands_u64(vf.phash) {
                     query_band_with_1bit_neighbors(&video_frame_mih, key, &mut candidate_buf);
                 }
-                for key in bands_u64(cp) {
+                for key in bands_u64(vf.center_phash) {
                     query_band_with_1bit_neighbors(&video_center_mih, key, &mut candidate_buf);
+                }
+                if let Some(ref pdq) = vf.pdq {
+                    for key in bands_pdq(pdq) {
+                        if let Some(list) = video_pdq_mih.get(&key) {
+                            candidate_buf.extend(list.iter().copied());
+                        }
+                    }
                 }
             }
             // Count video band hits to avoid absurd bucket explosions if a flat black frame appears

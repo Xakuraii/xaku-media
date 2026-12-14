@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -67,6 +68,84 @@ class _ActiveScanRuntime:
 
 def _norm_pair(a: str, b: str) -> str:
     return f"{a}::{b}" if a <= b else f"{b}::{a}"
+
+
+def _collect_skipped_library_rel_paths(
+    download_dir: Path,
+    linked_sources: list[Any],
+) -> set[str]:
+    """Read ``xakumedia-library.json`` manifests in linked folders to ignore skipped files."""
+    from ..downloader.library import MANIFEST_FILENAME
+
+    skipped_rels: set[str] = set()
+    base = download_dir.resolve()
+    candidate_dirs: list[Path] = []
+    for src in linked_sources:
+        rel_path = getattr(src, "relative_path", None) or (
+            src.get("relative_path") if isinstance(src, dict) else ""
+        )
+        if not rel_path:
+            continue
+        src_dir = base.joinpath(*Path(str(rel_path)).parts)
+        if not src_dir.is_dir():
+            continue
+        candidate_dirs.append(src_dir)
+        for sub in ("images", "videos"):
+            sub_dir = src_dir / sub
+            if sub_dir.is_dir():
+                candidate_dirs.append(sub_dir)
+        # Also include any immediate child subdirectories containing manifests
+        try:
+            for child in src_dir.iterdir():
+                if (
+                    child.is_dir()
+                    and not child.is_symlink()
+                    and child.name not in ("images", "videos")
+                ):
+                    candidate_dirs.append(child)
+        except OSError:
+            pass
+
+    seen_dirs: set[Path] = set()
+    for d in candidate_dirs:
+        if d in seen_dirs:
+            continue
+        seen_dirs.add(d)
+        mf = d / MANIFEST_FILENAME
+        if not mf.is_file():
+            continue
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        items = data.get("items")
+        if not isinstance(items, dict):
+            continue
+        for entry in items.values():
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("status") or "").lower() != "skipped":
+                continue
+            fname = str(entry.get("filename") or "").strip()
+            fpath = str(entry.get("file_path") or "").strip()
+            if fname:
+                try:
+                    rel = (d / fname).resolve().relative_to(base).as_posix()
+                    skipped_rels.add(rel.lower())
+                except Exception:
+                    pass
+            if fpath:
+                try:
+                    p = Path(fpath)
+                    rel2 = (
+                        p.resolve().relative_to(base).as_posix()
+                        if p.is_absolute()
+                        else fpath.replace("\\", "/")
+                    )
+                    skipped_rels.add(rel2.lower())
+                except Exception:
+                    pass
+    return skipped_rels
 
 
 def _fp_is_reusable(
@@ -408,9 +487,18 @@ class SmartCollectionsManager:
             ]
             col_rel_dir = f"Collections/{col.folder_name}"
 
-            # Validate active vs missing sources
+            # Validate active vs missing sources and exclude manifest-skipped items
             refreshed_sources: list[tuple[str, int, int, str]] = []
-            scanned = enumerate_media_files(base_dl, source_specs, col_rel_dir)
+            raw_scanned = enumerate_media_files(base_dl, source_specs, col_rel_dir)
+            skipped_rels = _collect_skipped_library_rel_paths(base_dl, col.linked_sources)
+            scanned = [
+                entry
+                for entry in raw_scanned
+                if not (
+                    entry.get("origin") == "source"
+                    and str(entry.get("relative_path") or "").lower() in skipped_rels
+                )
+            ]
 
             src_counts: dict[str, tuple[int, int]] = {}
             for entry in scanned:
@@ -1103,7 +1191,7 @@ class SmartCollectionsManager:
                             self.repo,
                             collection_id=collection_id,
                             old_item=old_item,
-                            new_asset=new_asset,
+                            replacement_asset=new_asset,
                             exact_blake3=fp.exact_blake3 if fp else "",
                             storage_mode=col.storage_mode,
                             download_dir=self.download_dir,
@@ -1218,6 +1306,7 @@ class SmartCollectionsManager:
                 row["width"] = a.width
                 row["height"] = a.height
                 row["duration_seconds"] = a.duration_seconds
+                row["video_codec"] = a.video_codec
             out.append(row)
         return out
 

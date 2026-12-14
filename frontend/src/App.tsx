@@ -3429,6 +3429,15 @@ export const App: React.FC = () => {
                             )?.url ||
                             previewModal.mediaItem.original_url)
                       }
+                      onLoadedMetadata={(e) => {
+                        if (
+                          e.currentTarget.videoWidth === 0 &&
+                          previewModal.localPath &&
+                          !previewModal.fallbackTriedLocal
+                        ) {
+                          void handleVideoPlaybackError();
+                        }
+                      }}
                       onError={() => void handleVideoPlaybackError()}
                       className="w-full max-h-[62vh] rounded-xl bg-black object-contain shadow-2xl"
                     />

@@ -1023,7 +1023,7 @@ class SmartCollectionsRepository:
                 f"""
                 SELECT m.*, a.platform, a.relative_path, a.filename, a.media_type,
                        a.file_size, a.width, a.height, a.duration_seconds,
-                       a.fps, a.bitrate_bps, a.has_audio, a.sharpness_score
+                       a.fps, a.bitrate_bps, a.has_audio, a.video_codec, a.sharpness_score
                 FROM smart_duplicate_group_members m
                 JOIN smart_media_assets a ON a.id = m.asset_id
                 WHERE m.group_id IN ({placeholders})
@@ -1070,6 +1070,7 @@ class SmartCollectionsRepository:
                         fps=mr["fps"],
                         bitrate_bps=mr["bitrate_bps"],
                         has_audio=bool(mr["has_audio"]),
+                        video_codec=mr["video_codec"],
                         sharpness_score=mr["sharpness_score"],
                         is_recommended=(rec_by_group.get(gid) == aid),
                     )

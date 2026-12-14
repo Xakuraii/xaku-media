@@ -12,7 +12,7 @@ pub mod video_match;
 
 use serde::{Deserialize, Serialize};
 
-pub const SC_ALGO_VERSION: u32 = 1;
+pub const SC_ALGO_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDirSpec {
@@ -42,6 +42,12 @@ pub struct VideoFrameFingerprint {
     pub phash_64: String,
     pub dhash_64: String,
     pub center_phash_64: String,
+    #[serde(default)]
+    pub pdq_256: String,
+    #[serde(default)]
+    pub luma_12x12: String,
+    #[serde(default)]
+    pub color_16: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +440,9 @@ mod tests {
                 phash_64: image_hash::u64_to_hex(p_u64),
                 dhash_64: image_hash::u64_to_hex(p_u64 ^ 0x0F0F_0F0F_0F0F_0F0F),
                 center_phash_64: image_hash::u64_to_hex(p_u64),
+                pdq_256: String::new(),
+                luma_12x12: String::new(),
+                color_16: Vec::new(),
             };
             full_frames.push(fp.clone());
             if (5..=10).contains(&sec) {

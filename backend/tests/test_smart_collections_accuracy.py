@@ -198,6 +198,120 @@ def test_photo_duplicate_accuracy_precision_recall_and_mih(tmp_path: Path) -> No
     assert fp == 0
 
 
+def test_same_room_burst_selfie_photos_and_videos_do_not_false_positive(tmp_path: Path) -> None:
+    """Verify same-person/same-backdrop selfies (same duration/aspect) are NOT flagged."""
+    # Photo pair: identical beige classroom backdrop, different foreground outfit/pose
+    selfie_photos = []
+    for variant in ("pose_a", "pose_b"):
+        im = Image.new("RGB", (360, 480), (218, 204, 182))
+        d = ImageDraw.Draw(im)
+        # Same room walls/desks/window
+        d.rectangle([280, 30, 345, 210], fill=(175, 160, 140))
+        d.rectangle([0, 320, 360, 480], fill=(195, 178, 152))
+        if variant == "pose_a":
+            # Left-tilted face + white shirt
+            d.ellipse([90, 90, 260, 290], fill=(235, 200, 180))
+            d.rectangle([60, 295, 295, 480], fill=(240, 245, 255))
+            d.rectangle([60, 50, 120, 310], fill=(60, 40, 30))
+        else:
+            # Tilted close-up + dark jacket + different angle
+            d.ellipse([125, 130, 310, 340], fill=(228, 188, 168))
+            d.rectangle([100, 345, 355, 480], fill=(35, 32, 38))
+            d.polygon([(70, 80), (240, 40), (340, 190), (290, 360), (95, 260)], fill=(48, 32, 24))
+        p = tmp_path / f"{variant}.jpg"
+        im.save(p, format="JPEG", quality=88)
+        selfie_photos.append({"asset_id": variant, "abs_path": str(p)})
+
+    p_out = analyze_images_batch(selfie_photos)
+    p_pool = [
+        {
+            "asset_id": a["asset_id"],
+            "origin": "source",
+            "platform": "TikTok",
+            "relative_path": f"TikTok/{a['asset_id']}.jpg",
+            "abs_path": next(
+                x["abs_path"] for x in selfie_photos if x["asset_id"] == a["asset_id"]
+            ),
+            "filename": f"{a['asset_id']}.jpg",
+            "media_type": "image",
+            "extension": "jpg",
+            "file_size": 50000,
+            "width": a["width"],
+            "height": a["height"],
+            "has_audio": False,
+            "sharpness_score": a["sharpness_score"],
+            "exact_blake3": a["exact_blake3"],
+            "decoded_pixel_blake3": a["decoded_pixel_blake3"],
+            "phash_64": a["phash_64"],
+            "dhash_64": a["dhash_64"],
+            "pdq_256": a["pdq_256"],
+            "region_hashes": a["region_hashes"],
+            "color_hist": a["color_hist"],
+            "video_frames": [],
+            "is_query": True,
+        }
+        for a in p_out
+    ]
+    photo_resp = detect_duplicates(p_pool, verify_ssim_on_disk=True)
+    assert len(photo_resp["groups"]) == 0
+
+    # Video pair: two different 15s portrait clips with similar palette/room but different content
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+    v_a = tmp_path / "selfie_15s_a.mp4"
+    v_b = tmp_path / "selfie_15s_b.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0xD8CCB6:size=288x384:rate=24:duration=15",
+            "-f", "lavfi", "-i", "testsrc2=size=180x220:rate=24:duration=15",
+            "-filter_complex", "[0:v][1:v]overlay=50:70",
+            "-c:v", "libx264", "-preset", "ultrafast", str(v_a),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0xD8CCB6:size=288x384:rate=24:duration=15",
+            "-f", "lavfi", "-i", "mandelbrot=size=200x240:rate=24",
+            "-t", "15",
+            "-filter_complex", "[0:v][1:v]overlay=40:80:shortest=1",
+            "-c:v", "libx264", "-preset", "ultrafast", str(v_b),
+        ],
+        check=True,
+    )
+
+    v_pool = []
+    for aid, vp in [("selfie_v1", v_a), ("selfie_v2", v_b)]:
+        vr = analyze_single_video(aid, vp, f"hash_{aid}")
+        assert vr["ok"]
+        v_pool.append(
+            {
+                "asset_id": aid,
+                "origin": "source",
+                "platform": "TikTok",
+                "relative_path": f"TikTok/{vp.name}",
+                "abs_path": str(vp),
+                "filename": vp.name,
+                "media_type": "video",
+                "extension": "mp4",
+                "file_size": vp.stat().st_size,
+                "width": vr.get("width"),
+                "height": vr.get("height"),
+                "duration_seconds": vr.get("duration_seconds"),
+                "fps": vr.get("fps"),
+                "bitrate_bps": vr.get("bitrate_bps"),
+                "has_audio": False,
+                "exact_blake3": vr["exact_blake3"],
+                "video_frames": vr["video_frames"],
+                "is_query": True,
+            }
+        )
+    v_resp = detect_duplicates(v_pool, verify_ssim_on_disk=False)
+    assert len(v_resp["groups"]) == 0
+
+
 def test_video_duplicate_and_partial_overlap_accuracy(tmp_path: Path) -> None:
     """Verify FFmpeg video detection across re-encode, mute, overlay, trim & distinct."""
     ffmpeg = find_ffmpeg()

@@ -419,11 +419,36 @@ pub fn hash_video_frames_raw_bytes(
         let cy = (height - ch) / 2;
         let center_gray = crop_imm(&gray, cx, cy, cw, ch).to_image();
 
+        // Compact 12x12 luminance patch grid (144 bytes -> 288 hex chars) for fast SSIM check
+        let thumb_12 = resize(&gray, 12, 12, FilterType::Triangle);
+        let mut luma_hex = String::with_capacity(288);
+        for &b in thumb_12.as_raw() {
+            use std::fmt::Write;
+            let _ = write!(&mut luma_hex, "{b:02x}");
+        }
+
+        // Compact 16-bin coarse RGB color histogram quantized to u8 (sum ~ 255)
+        let mut bins_u32 = [0u32; 16];
+        let px_total = (slice.len() / 3).max(1) as u32;
+        for px in slice.chunks_exact(3) {
+            let ri = (px[0] >> 6) as usize;
+            let gi = (px[1] >> 7) as usize;
+            let bi = (px[2] >> 7) as usize;
+            bins_u32[(ri << 2) | (gi << 1) | bi] += 1;
+        }
+        let color_16: Vec<u8> = bins_u32
+            .iter()
+            .map(|&c| ((c * 255) / px_total).min(255) as u8)
+            .collect();
+
         out.push(super::VideoFrameFingerprint {
             t: timestamps[idx],
             phash_64: u64_to_hex(compute_phash_64(&gray)),
             dhash_64: u64_to_hex(compute_dhash_64(&gray)),
             center_phash_64: u64_to_hex(compute_phash_64(&center_gray)),
+            pdq_256: pdq_to_hex(&compute_pdq_256(&gray)),
+            luma_12x12: luma_hex,
+            color_16,
         });
     }
     Ok(out)

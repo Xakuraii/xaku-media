@@ -672,11 +672,21 @@ class RpcDispatcher:
 
             from ..processor.ffmpeg import prepare_playable_preview
 
-            file_path = params.get("file_path")
-            if not file_path:
-                raise TypeError("Parameter 'file_path' is required.")
-            playable = prepare_playable_preview(Path(str(file_path)))
-            return {"playable_path": str(playable)}
+            file_path = params.get("source_path") or params.get("file_path")
+            if not file_path or not isinstance(file_path, str):
+                raise TypeError("Parameter 'source_path' is required.")
+            src = Path(file_path)
+            playable = prepare_playable_preview(src)
+            transcoded = False
+            try:
+                transcoded = playable.resolve() != src.resolve()
+            except Exception:
+                transcoded = str(playable) != str(src)
+            return {
+                "preview_path": str(playable),
+                "playable_path": str(playable),
+                "transcoded": transcoded,
+            }
 
         def query_saved_media_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository

@@ -86,9 +86,31 @@ def compute_frame_hashes_python(
     out: list[dict[str, Any]] = []
     for i in range(count):
         chunk = raw_rgb[i * frame_bytes : (i + 1) * frame_bytes]
-        img = Image.frombytes("RGB", (width, height), chunk).convert("L")
+        rgb_img = Image.frombytes("RGB", (width, height), chunk)
+        img = rgb_img.convert("L")
         g32 = list(img.resize((32, 32), Image.Resampling.BILINEAR).getdata())
+        g64 = list(img.resize((64, 64), Image.Resampling.BILINEAR).getdata())
         g9x8 = list(img.resize((9, 8), Image.Resampling.BILINEAR).getdata())
+        g12 = list(img.resize((12, 12), Image.Resampling.BILINEAR).getdata())
+        luma_hex = bytes(int(v) & 0xFF for v in g12).hex()
+
+        bins = [0] * 16
+        px_total = max(1, len(chunk) // 3)
+        for off in range(0, px_total * 3, 3):
+            ri = chunk[off] >> 6
+            gi = chunk[off + 1] >> 7
+            bi = chunk[off + 2] >> 7
+            bins[(ri << 2) | (gi << 1) | bi] += 1
+        color_16 = [min(255, (c * 255) // px_total) for c in bins]
+
+        pdq_bits = _compute_dct_hash_bits(g64, 64, 64, 16)
+        pdq_hex = (
+            f"{(pdq_bits & 0xFFFFFFFFFFFFFFFF):016x}"
+            f"{((pdq_bits >> 64) & 0xFFFFFFFFFFFFFFFF):016x}"
+            f"{((pdq_bits >> 128) & 0xFFFFFFFFFFFFFFFF):016x}"
+            f"{((pdq_bits >> 192) & 0xFFFFFFFFFFFFFFFF):016x}"
+        )
+
         cw = max(8, int(width * 0.72))
         ch = max(8, int(height * 0.72))
         cx = (width - cw) // 2
@@ -101,6 +123,9 @@ def compute_frame_hashes_python(
                 "phash_64": f"{_compute_dct_hash_bits(g32, 32, 32, 8):016x}",
                 "dhash_64": _compute_dhash_64_py(g9x8),
                 "center_phash_64": f"{_compute_dct_hash_bits(c32, 32, 32, 8):016x}",
+                "pdq_256": pdq_hex,
+                "luma_12x12": luma_hex,
+                "color_16": color_16,
             }
         )
     return out

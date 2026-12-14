@@ -17,6 +17,7 @@ from .manifests import sync_collection_manifests
 from .models import (
     SmartCollectionItem,
     SmartMediaAsset,
+    SmartMediaFingerprint,
     SmartStorageOperation,
     StorageMode,
     StorageRecoveryCandidate,
@@ -99,6 +100,58 @@ def import_unique_or_keeper_asset(
         updated_at=now,
     )
     repo.upsert_collection_items_batch([item])
+    # Index collection copy immediately as an active origin='collection' target for future scans
+    try:
+        dest_stat = dest_path.stat()
+        col_asset_id = stable_id("sc_asset", collection_id, col_rel)
+        col_asset = SmartMediaAsset(
+            id=col_asset_id,
+            collection_id=collection_id,
+            source_id=None,
+            origin="collection",
+            platform="Collection",
+            relative_path=col_rel,
+            filename=dest_path.name,
+            media_type=asset.media_type,
+            extension=dest_path.suffix.lstrip(".").lower() or asset.extension,
+            file_size=size_bytes,
+            mtime_ns=int(dest_stat.st_mtime_ns),
+            width=asset.width,
+            height=asset.height,
+            duration_seconds=asset.duration_seconds,
+            fps=asset.fps,
+            bitrate_bps=asset.bitrate_bps,
+            has_audio=asset.has_audio,
+            video_codec=asset.video_codec,
+            audio_codec=asset.audio_codec,
+            sharpness_score=asset.sharpness_score,
+            analysis_status=asset.analysis_status,
+            analysis_error=asset.analysis_error,
+            last_analyzed_at=now,
+            is_missing=False,
+        )
+        repo.upsert_assets_batch([col_asset])
+        src_fp = repo.get_fingerprints_map(collection_id).get(asset.id)
+        if src_fp is not None:
+            col_fp = SmartMediaFingerprint(
+                asset_id=col_asset_id,
+                collection_id=collection_id,
+                algo_version=src_fp.algo_version,
+                schema_version=src_fp.schema_version,
+                exact_blake3=digest or src_fp.exact_blake3,
+                decoded_pixel_blake3=src_fp.decoded_pixel_blake3,
+                phash_64=src_fp.phash_64,
+                dhash_64=src_fp.dhash_64,
+                pdq_256=src_fp.pdq_256,
+                region_hashes=src_fp.region_hashes,
+                color_hist=src_fp.color_hist,
+                video_frames=src_fp.video_frames,
+                audio_fp=src_fp.audio_fp,
+                updated_at=now,
+            )
+            repo.upsert_fingerprints_batch([col_fp])
+    except Exception as exc:
+        logger.debug(f"Immediate collection asset index update skipped: {exc}")
     repo.record_storage_operation(
         SmartStorageOperation(
             id=f"op_{uuid.uuid4().hex[:12]}",
@@ -149,6 +202,15 @@ def safe_replace_collection_item(
     old_abs = resolve_safe_relative(old_item.collection_relative_path, base_dl)
     if old_abs.is_file():
         old_abs.unlink(missing_ok=True)
+    old_col_asset_id = stable_id("sc_asset", collection_id, old_item.collection_relative_path)
+    repo.mark_missing_assets(
+        collection_id,
+        {
+            (a.origin, a.relative_path)
+            for a in repo.list_assets(collection_id, include_missing=False)
+            if a.id != old_col_asset_id
+        },
+    )
     sync_collection_manifests(collection_id, repo, download_dir=base_dl)
     return new_item
 
