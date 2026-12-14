@@ -169,6 +169,7 @@ def plan_storage_recovery(
     items = repo.list_collection_items(collection_id, status="approved")
     item_by_asset = {it.asset_id: it for it in items}
     item_by_source_rel = {it.source_relative_path: it for it in items}
+    item_by_col_rel = {it.collection_relative_path: it for it in items}
     assets_by_id = {a.id: a for a in repo.list_assets(collection_id, include_missing=False)}
 
     candidates: list[StorageRecoveryCandidate] = []
@@ -180,12 +181,16 @@ def plan_storage_recovery(
     for grp in groups:
         keepers = [m for m in grp.members if m.decision == "keep" and m.asset_id in item_by_asset]
         if not keepers:
-            # Check if any keeper mapped via source_relative_path
+            # Map keeper via source_relative_path or existing collection_relative_path
             keepers = [
                 m
                 for m in grp.members
                 if m.decision == "keep"
-                and (m.asset_id in item_by_asset or m.relative_path in item_by_source_rel)
+                and (
+                    m.asset_id in item_by_asset
+                    or m.relative_path in item_by_source_rel
+                    or m.relative_path in item_by_col_rel
+                )
             ]
         if not keepers:
             continue
@@ -193,6 +198,7 @@ def plan_storage_recovery(
         retained_item = (
             item_by_asset.get(keepers[0].asset_id)
             or item_by_source_rel.get(keepers[0].relative_path)
+            or item_by_col_rel.get(keepers[0].relative_path)
         )
         if retained_item is None:
             continue
@@ -418,4 +424,10 @@ def restore_quarantine_operation(
     op.completed_at = datetime.now(UTC).isoformat()
     repo.record_storage_operation(op)
     sync_collection_manifests(op.collection_id, repo, download_dir=base_dl)
-    return {"operation_id": op_id, "restored_count": restored}
+    return {
+        "operation_id": op_id,
+        "collection_id": op.collection_id,
+        "restored": restored,
+        "restored_count": restored,
+        "errors": [],
+    }

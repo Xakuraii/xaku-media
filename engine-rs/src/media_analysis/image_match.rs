@@ -230,7 +230,7 @@ pub fn verify_image_pair(
     let global_composite = 0.50 * pdq_sim + 0.30 * phash_sim + 0.20 * dhash_sim;
     let is_global_cand = pdq_sim >= 0.85 || (phash_sim >= 0.86 && dhash_sim >= 0.82);
     let is_crop_cand = crop_best >= 0.88 && color_sim >= 0.48;
-    let is_rot_cand = rot_best >= 0.88 && color_sim >= 0.55;
+    let is_rot_cand = rot_best >= 0.90 && color_sim >= 0.58;
 
     if !(is_global_cand || is_crop_cand || is_rot_cand) {
         return None;
@@ -274,7 +274,7 @@ pub fn verify_image_pair(
     let passed = if let Some(ssim) = ssim_opt {
         (is_global_cand && (ssim >= 0.62 || pdq_sim >= 0.88))
             || (is_crop_cand && ssim >= 0.60)
-            || (is_rot_cand && ssim >= 0.62)
+            || (is_rot_cand && ssim >= 0.78)
     } else {
         best_score >= 0.85
     };

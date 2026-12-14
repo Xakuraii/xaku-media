@@ -1,0 +1,293 @@
+"""Comprehensive functional, storage, manifest, backup, and security tests."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+
+from xakumedia.db.backup import build_portable_backup, import_portable_backup
+from xakumedia.db.repository import MediaRepository
+from xakumedia.downloader.library import scan_download_library
+from xakumedia.smart_collections.manager import SmartCollectionsManager
+from xakumedia.smart_collections.repository import SmartCollectionsRepository
+from xakumedia.smart_collections.storage import SmartCollectionStorageError
+
+
+def _make_patterned_image(
+    dest: Path,
+    *,
+    width: int = 360,
+    height: int = 240,
+    seed: int = 1,
+    overlay_text: str | None = None,
+    fmt: str = "PNG",
+    quality: int = 92,
+) -> Path:
+    img = Image.new("RGB", (width, height))
+    px = img.load()
+    for y in range(height):
+        for x in range(width):
+            fx = (x / max(width, 1)) * 7.0
+            fy = (y / max(height, 1)) * 7.0
+            r = int((math.sin(fx + seed * 0.9) * 0.5 + 0.5) * 230)
+            g = int((math.cos(fy * 1.4 + seed * 0.3) * 0.5 + 0.5) * 230)
+            b = ((x * 3 ^ y * 5) + seed * 41) % 240
+            px[x, y] = (r, g, b)
+    if overlay_text:
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([10, height - 34, width - 10, height - 8], fill=(10, 10, 10))
+        draw.text((18, height - 28), overlay_text, fill=(255, 255, 255))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    save_kwargs = {"quality": quality} if fmt.upper() in ("JPEG", "WEBP") else {}
+    img.save(dest, format=fmt, **save_kwargs)
+    return dest
+
+
+def _init_env(tmp_path: Path) -> tuple[Path, Path, MediaRepository, SmartCollectionsManager]:
+    dl_dir = tmp_path / "Downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "app.db"
+    media_repo = MediaRepository(db_path=db_path)
+    sc_repo = SmartCollectionsRepository(db_path=db_path)
+    mgr = SmartCollectionsManager(repository=sc_repo, download_dir=dl_dir)
+    return dl_dir, db_path, media_repo, mgr
+
+
+def test_collection_structure_isolation_and_download_library_untouched(tmp_path: Path) -> None:
+    dl_dir, _, _, mgr = _init_env(tmp_path)
+    fb_dir = dl_dir / "Facebook" / "creator_fb" / "images"
+    ig_dir = dl_dir / "Instagram" / "creator_ig" / "images"
+    fb_dir.mkdir(parents=True, exist_ok=True)
+    ig_dir.mkdir(parents=True, exist_ok=True)
+    _make_patterned_image(fb_dir / "unique1.png", seed=1)
+    _make_patterned_image(ig_dir / "unique2.png", seed=77)
+
+    # Preserve existing Download Library manifest
+    lib_manifest = dl_dir / "Facebook" / "creator_fb" / "xakumedia-library.json"
+    lib_manifest.write_text(json.dumps({"items": {}}), encoding="utf-8")
+
+    # Block linking Collections root or Download Root itself
+    with pytest.raises(SmartCollectionStorageError):
+        mgr.create_collection(
+            name="Bad",
+            source_folders=[
+                {
+                    "platform": "Collections",
+                    "source_name": "Collections",
+                    "relative_path": "Collections",
+                }
+            ],
+        )
+
+    col = mgr.create_collection(
+        name="Hana Real",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "creator_fb",
+                "relative_path": "Facebook/creator_fb",
+            },
+            {
+                "platform": "Instagram",
+                "source_name": "creator_ig",
+                "relative_path": "Instagram/creator_ig",
+            },
+        ],
+    )
+
+    col_root = Path(col["folder_path"])
+    assert col_root.parent == dl_dir / "Collections"
+    assert (col_root / "images").is_dir()
+    assert (col_root / "videos").is_dir()
+    assert (col_root / "collection.json").is_file()
+    assert (col_root / "fingerprints.json").is_file()
+    assert (col_root / "review_history.json").is_file()
+    assert not any(col_root.joinpath("images").glob("*.json"))
+    assert not any(col_root.joinpath("videos").glob("*.json"))
+
+    session = mgr.start_scan(col["id"], background=False)
+    assert session["status"] == "completed"
+    assert session["unique_auto_imported"] == 2
+    assert session["duplicate_groups"] == 0
+
+    # Download Library must skip Collections/ and preserve xakumedia-library.json untouched
+    snap = scan_download_library(dl_dir)
+    assert all(p["name"].lower() != "collections" for p in snap["platforms"])
+    assert json.loads(lib_manifest.read_text(encoding="utf-8")) == {"items": {}}
+
+
+def test_cross_platform_initial_scan_review_incremental_and_storage_recovery(
+    tmp_path: Path,
+) -> None:
+    dl_dir, _, _, mgr = _init_env(tmp_path)
+    fb_img = dl_dir / "Facebook" / "acc_fb" / "images"
+    ig_img = dl_dir / "Instagram" / "acc_ig" / "images"
+    tt_img = dl_dir / "TikTok" / "acc_tt" / "images"
+    fb_img.mkdir(parents=True)
+    ig_img.mkdir(parents=True)
+    tt_img.mkdir(parents=True)
+
+    # Same visual image: high-res PNG on FB + resized compressed JPG on IG + distinct U1
+    orig_img = _make_patterned_image(
+        fb_img / "a_orig.png", width=480, height=320, seed=5, fmt="PNG"
+    )
+    with Image.open(orig_img) as im:
+        im.resize((360, 240), Image.Resampling.LANCZOS).save(
+            ig_img / "a_repost.jpg", format="JPEG", quality=75
+        )
+
+    # Distinct unique photo + 1 corrupted file
+    _make_patterned_image(fb_img / "unique_u1.png", seed=88)
+    (tt_img / "broken_empty.jpg").write_bytes(b"")
+    (tt_img / "bad_corrupt.jpg").write_bytes(b"NOT_A_VALID_IMAGE_HEADER_XYZ")
+
+    col = mgr.create_collection(
+        name="Creator Unified",
+        storage_mode="copy",
+        source_folders=[
+            {"platform": "Facebook", "source_name": "acc_fb", "relative_path": "Facebook/acc_fb"},
+            {"platform": "Instagram", "source_name": "acc_ig", "relative_path": "Instagram/acc_ig"},
+            {"platform": "TikTok", "source_name": "acc_tt", "relative_path": "TikTok/acc_tt"},
+        ],
+    )
+
+    s1 = mgr.start_scan(col["id"], background=False)
+    assert s1["status"] == "completed"
+    assert s1["unique_auto_imported"] == 1
+    assert s1["duplicate_groups"] == 1
+    assert s1["failed_files"] == 2
+
+    # Corrupted files must NEVER be auto-imported
+    failed = mgr.list_failed_assets(col["id"])
+    assert len(failed) == 2
+
+    groups = mgr.list_duplicate_groups(col["id"], status="pending")
+    assert len(groups) == 1
+    grp = groups[0]
+    assert {m["platform"] for m in grp["members"]} == {"Facebook", "Instagram"}
+    # Recommended best version must be the sharper/larger PNG
+    rec_member = next(m for m in grp["members"] if m["is_recommended"])
+    assert rec_member["platform"] == "Facebook"
+
+    # Resolve keeping recommended (Facebook PNG); Instagram JPG becomes excluded duplicate
+    mgr.resolve_review_group(
+        collection_id=col["id"],
+        group_id=grp["id"],
+        action="keep_recommended",
+    )
+
+    # Incremental New Scan with NO changes: reuses valid fingerprints without resurfacing pair
+    s2 = mgr.start_scan(col["id"], background=False)
+    assert s2["newly_analyzed"] == 0
+    assert s2["reused_fingerprints"] >= 2
+    assert s2["duplicate_groups"] == 0
+
+    # Add a third version on TikTok (cropped/captioned repost of orig) and a brand new unique photo
+    with Image.open(orig_img) as im:
+        tt_im = im.resize((360, 240), Image.Resampling.LANCZOS).convert("RGB")
+        draw = ImageDraw.Draw(tt_im)
+        draw.rectangle([10, 206, 350, 232], fill=(10, 10, 10))
+        draw.text((18, 212), "@creator", fill=(255, 255, 255))
+        tt_im.save(tt_img / "a_tiktok.jpg", format="JPEG", quality=80)
+    _make_patterned_image(tt_img / "new_unique.png", seed=123)
+
+    s3 = mgr.start_scan(col["id"], background=False)
+    assert s3["status"] == "completed"
+    assert s3["unique_auto_imported"] == 1
+
+    # Unified New Scan must compare TikTok repost against EXISTING Collection item
+    new_groups = mgr.list_duplicate_groups(col["id"], status="pending")
+    assert len(new_groups) == 1
+    assert any(m["is_existing_collection"] for m in new_groups[0]["members"])
+
+    # Resolve keeping the existing collection version -> TikTok version is excluded
+    existing_mem = next(m for m in new_groups[0]["members"] if m["is_existing_collection"])
+    mgr.resolve_review_group(
+        collection_id=col["id"],
+        group_id=new_groups[0]["id"],
+        action="keep_selected",
+        keeper_asset_ids=[existing_mem["asset_id"]],
+    )
+
+    # Plan & execute Recover Storage via quarantine (test Undo!)
+    plan = mgr.plan_storage_recovery(col["id"])
+    assert len(plan["candidates"]) == 2
+    assert plan["estimated_physical_bytes"] > 0
+
+    res = mgr.execute_storage_recovery(col["id"], method="quarantine")
+    assert res["removed_count"] == 2
+    assert res["can_undo"] is True
+    assert not (ig_img / "a_repost.jpg").exists()
+
+    undo_res = mgr.undo_storage_recovery(res["operation_id"])
+    assert undo_res["restored"] == 2
+    assert (ig_img / "a_repost.jpg").exists()
+
+
+def test_cross_device_relocation_and_backup_restore_preserve_progress(tmp_path: Path) -> None:
+    dl_a, db_a, media_repo_a, mgr_a = _init_env(tmp_path / "pc_old")
+    fb = dl_a / "Facebook" / "star" / "images"
+    _make_patterned_image(fb / "p1.png", seed=10)
+    _make_patterned_image(fb / "p2.png", seed=20)
+    _make_patterned_image(fb / "p2_dup.png", seed=20)
+
+    col = mgr_a.create_collection(
+        name="Star Archive",
+        storage_mode="hardlink",
+        source_folders=[
+            {"platform": "Facebook", "source_name": "star", "relative_path": "Facebook/star"}
+        ],
+    )
+    mgr_a.start_scan(col["id"], background=False)
+    grps = mgr_a.list_duplicate_groups(col["id"], status="pending")
+    assert len(grps) == 1
+    # Persist pending selection
+    mgr_a.update_group_selection(grps[0]["id"], [grps[0]["members"][0]["asset_id"]])
+    mgr_a.sync_manifests(col["id"])
+
+    # Backup DB to JSON
+    backup_payload = build_portable_backup(media_repo_a)
+    assert backup_payload["includes_media_files"] is False
+    assert backup_payload["counts"]["smart_collections"] == 1
+    assert backup_payload["counts"]["smart_fingerprints"] >= 3
+    backup_file = tmp_path / "backup.json"
+    backup_file.write_text(json.dumps(backup_payload), encoding="utf-8")
+
+    # Simulate physical relocation of Download Root to PC B drive E:/Media
+    dl_b = tmp_path / "pc_new" / "E_Media"
+    shutil.copytree(dl_a, dl_b)
+    db_b = tmp_path / "pc_new" / "app_b.db"
+    media_repo_b = MediaRepository(db_path=db_b)
+    sc_repo_b = SmartCollectionsRepository(db_path=db_b)
+
+    # Case A: Restore from Database Backup
+    restore_res = import_portable_backup(backup_file, media_repo_b, mode="merge")
+    assert restore_res["restored"]["smart_collections"] == 1
+    mgr_b = SmartCollectionsManager(repository=sc_repo_b, download_dir=dl_b)
+    restored_cols = mgr_b.list_collections()
+    assert len(restored_cols) == 1
+
+    # Case B: Fresh empty DB restoring directly from Collections/ JSON manifests on disk
+    db_c = tmp_path / "pc_manifest" / "app_c.db"
+    MediaRepository(db_path=db_c)
+    mgr_c = SmartCollectionsManager(
+        repository=SmartCollectionsRepository(db_path=db_c),
+        download_dir=dl_b,
+    )
+    discovered = mgr_c.discover_collections_from_root()
+    assert len(discovered) == 1
+    # Counter & pending review selection survived portable manifest reconstruction
+    assert discovered[0]["image_counter"] >= 1
+    pending_c = mgr_c.list_duplicate_groups(discovered[0]["id"], status="pending")
+    assert len(pending_c) == 1
+    assert len(pending_c[0]["selected_keeper_ids"]) == 1
+
+    # Incremental scan on relocated folder reuses fingerprints without re-decoding unchanged items
+    s_reloc = mgr_c.start_scan(discovered[0]["id"], background=False)
+    assert s_reloc["reused_fingerprints"] >= 3
+    assert s_reloc["newly_analyzed"] == 0

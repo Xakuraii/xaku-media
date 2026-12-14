@@ -213,11 +213,11 @@ class SmartCollectionsManager:
         )
 
     def discover_collections_from_root(self) -> list[dict[str, Any]]:
-        restored = discover_and_restore_collections_from_root(
+        discover_and_restore_collections_from_root(
             self.repo,
             download_dir=self.download_dir,
         )
-        return [c.model_dump() for c in restored]
+        return self.list_collections()
 
     def rebuild_collection_from_manifest(self, folder_path: str) -> dict[str, Any] | None:
         res = restore_collection_from_dir(
@@ -225,7 +225,8 @@ class SmartCollectionsManager:
             self.repo,
             download_dir=self.download_dir,
         )
-        return res.model_dump() if res else None
+        col_id = res.get("collection_id") if isinstance(res, dict) else None
+        return self.get_collection(str(col_id)) if col_id else None
 
     def sync_manifests(self, collection_id: str) -> dict[str, Any]:
         return sync_collection_manifests(
@@ -435,14 +436,8 @@ class SmartCollectionsManager:
                 if efp and efp.exact_blake3 and ea.analysis_status == "ok":
                     fp_by_exact.setdefault(efp.exact_blake3, (ea, efp))
 
-            active_rel_paths = {e["relative_path"] for e in scanned}
-            missing_ids = [
-                ea.id
-                for ea in existing_assets_list
-                if ea.relative_path not in active_rel_paths and not ea.is_missing
-            ]
-            if missing_ids:
-                self.repo.mark_missing_assets(col_id, missing_ids)
+            present_keys = {(str(e["origin"]), str(e["relative_path"])) for e in scanned}
+            self.repo.mark_missing_assets(col_id, present_keys)
 
             session.discovered_files = len(scanned)
             session.previously_indexed = sum(
@@ -925,7 +920,7 @@ class SmartCollectionsManager:
             self.repo.save_duplicate_groups_batch(
                 col_id,
                 groups_to_save,
-                replace_pending=True,
+                clear_pending=True,
             )
 
             # 7. Auto-import verified unique source assets (zero duplicate candidates)
@@ -1036,7 +1031,8 @@ class SmartCollectionsManager:
         group_id: str,
         selected_keeper_ids: list[str],
     ) -> bool:
-        return self.repo.update_group_selection(group_id, selected_keeper_ids)
+        self.repo.update_group_selection(group_id, selected_keeper_ids)
+        return True
 
     def resolve_review_group(
         self,
@@ -1192,7 +1188,10 @@ class SmartCollectionsManager:
         if decisions_to_save:
             self.repo.upsert_review_decisions_batch(decisions_to_save)
         if excluded_bytes_delta > 0:
-            self.repo.add_excluded_bytes(collection_id, excluded_bytes_delta)
+            self.repo.update_collection_scan_meta(
+                collection_id,
+                excluded_bytes_delta=excluded_bytes_delta,
+            )
 
         sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
         return {
@@ -1255,11 +1254,15 @@ class SmartCollectionsManager:
         asset_ids: list[str] | None = None,
         method: str = "recycle_bin",
     ) -> dict[str, Any]:
+        target_ids = asset_ids
+        if target_ids is None:
+            plan = self.plan_storage_recovery(collection_id)
+            target_ids = [c["asset_id"] for c in plan["candidates"]]
         res = execute_storage_recovery(
             self.repo,
             collection_id,
-            asset_ids=asset_ids,
-            method=method,
+            target_ids,
+            use_recycle_bin=(method != "quarantine"),
             download_dir=self.download_dir,
         )
         sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)

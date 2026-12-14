@@ -339,3 +339,7 @@ During discovery, the following key architectural decisions were identified in t
 ### ADR-7: Dual-Mode SPA (Desktop App vs Web Landing Page)
 - **Decision:** Use a single React codebase (`frontend/src/`) that dynamically evaluates `window.api` and URL query parameters to mount either the desktop application or the marketing landing page.
 - **Rationale:** Allows deploying the exact same repository directly to Vercel as a public marketing and download portal while simultaneously bundling it into the Electron desktop application.
+
+### ADR-8: Smart Collections Local-First Rust Analysis & Non-Destructive `Collections/` Storage
+- **Decision:** Keep content-based deduplication strictly isolated inside the Smart Collections pipeline (`engine-rs/src/media_analysis/` + `backend/src/xakumedia/smart_collections/`), storing unified creator archives under `<Download Root>/Collections/<Creator Name>/{images,videos,collection.json,fingerprints.json,review_history.json}` and defaulting to Hard Links without altering Scan Media, Downloads, or Download Library manifests.
+- **Rationale:** Preserves platform scan determinism and session safety while delivering high-speed Rust perceptual + FFmpeg temporal video deduplication, persistent fingerprints/review decisions, honest `st_nlink` storage accounting, and portable cross-device recovery.

@@ -81,21 +81,6 @@ function syncThemePreference(rawTheme: unknown): void {
     // Best-effort cache write
   }
   const bg = resolveThemePreferenceIsDark(rawTheme) ? "#0b0c10" : "#f4f5f7";
-  if (method === "smart_collections:progress") {
-    const colId = typeof params?.collection_id === "string" ? params.collection_id : null;
-    const status = typeof params?.status === "string" ? params.status : "";
-    if (colId && status === "running") {
-      pendingProgressUpdates.set(`sc:${colId}`, { method, params });
-      if (!progressFlushTimer) {
-        progressFlushTimer = setTimeout(flushProgressUpdates, 100);
-      }
-      return;
-    }
-    if (colId) {
-      pendingProgressUpdates.delete(`sc:${colId}`);
-    }
-  }
-
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setBackgroundColor(bg);
   }
@@ -451,22 +436,7 @@ function notifyLibraryChanged(): void {
   if (libraryNotifyTimer) clearTimeout(libraryNotifyTimer);
   libraryNotifyTimer = setTimeout(() => {
     libraryNotifyTimer = null;
-    if (method === "smart_collections:progress") {
-    const colId = typeof params?.collection_id === "string" ? params.collection_id : null;
-    const status = typeof params?.status === "string" ? params.status : "";
-    if (colId && status === "running") {
-      pendingProgressUpdates.set(`sc:${colId}`, { method, params });
-      if (!progressFlushTimer) {
-        progressFlushTimer = setTimeout(flushProgressUpdates, 100);
-      }
-      return;
-    }
-    if (colId) {
-      pendingProgressUpdates.delete(`sc:${colId}`);
-    }
-  }
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("library:changed");
     }
   }, 900);

@@ -73,18 +73,32 @@ def _run_subprocess_cancellable(
 
     proc = subprocess.Popen(cmd, **kwargs)
     reg.register(proc)
+    holder: dict[str, bytes] = {"out": b"", "err": b""}
+
+    def _drain() -> None:
+        # Drain stdout/stderr concurrently via communicate() to prevent OS pipe buffer deadlocks
+        try:
+            out_b, err_b = proc.communicate()
+            holder["out"] = out_b or b""
+            holder["err"] = err_b or b""
+        except Exception:
+            pass
+
+    drain_thread = threading.Thread(target=_drain, daemon=True)
+    drain_thread.start()
     try:
         start = time.monotonic()
-        while proc.poll() is None:
+        while drain_thread.is_alive():
             if cancel_event is not None and cancel_event.is_set():
                 proc.kill()
+                drain_thread.join(timeout=1.5)
                 raise InterruptedError("Video analysis cancelled")
             if time.monotonic() - start > timeout:
                 proc.kill()
+                drain_thread.join(timeout=1.5)
                 raise TimeoutError(f"Subprocess timed out after {timeout:.0f}s")
-            time.sleep(0.05)
-        out, err = proc.communicate()
-        return int(proc.returncode or 0), out or b"", err or b""
+            drain_thread.join(timeout=0.05)
+        return int(proc.returncode or 0), holder["out"], holder["err"]
     finally:
         reg.unregister(proc)
 

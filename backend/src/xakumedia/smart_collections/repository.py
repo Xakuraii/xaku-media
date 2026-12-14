@@ -35,6 +35,7 @@ from .storage import (
     rename_collection_folder_on_disk,
     resolve_safe_relative,
     sanitize_collection_folder_name,
+    validate_source_folder_link,
 )
 
 logger = get_logger("smart_collections.repository")
@@ -64,6 +65,7 @@ class SmartCollectionsRepository:
         download_dir: Path | None = None,
         collection_id: str | None = None,
         folder_name_override: str | None = None,
+        validate_sources: bool = True,
     ) -> SmartCollectionSummary:
         cleaned = " ".join((name or "").strip().split())
         if not cleaned:
@@ -73,6 +75,17 @@ class SmartCollectionsRepository:
             raise ValueError(f"Unsupported storage mode: {storage_mode}")
 
         base_dl = Path(download_dir) if download_dir else default_config.download_dir
+        normalized_sources: list[dict[str, str]] = []
+        if source_folders:
+            for src in source_folders:
+                raw_rel = str(src.get("relative_path") or "").strip()
+                if not raw_rel:
+                    continue
+                if validate_sources:
+                    _, canonical_rel = validate_source_folder_link(raw_rel, base_dl)
+                else:
+                    canonical_rel = raw_rel.replace("\\", "/")
+                normalized_sources.append({**src, "relative_path": canonical_rel})
         now = datetime.now(UTC).isoformat()
 
         with get_db_session(self.db_path) as conn:
@@ -110,8 +123,8 @@ class SmartCollectionsRepository:
                 (col_id, cleaned, norm, folder_name, storage_mode, now, now),
             )
 
-            if source_folders:
-                self._upsert_sources_conn(conn, col_id, source_folders, now)
+            if normalized_sources:
+                self._upsert_sources_conn(conn, col_id, normalized_sources, now)
 
         summary = self.get_collection(col_id, download_dir=base_dl)
         if summary is None:
@@ -155,6 +168,23 @@ class SmartCollectionsRepository:
         relink_map: dict[str, dict[str, str]] | None = None,
         download_dir: Path | None = None,
     ) -> SmartCollectionSummary | None:
+        base_dl = Path(download_dir) if download_dir else default_config.download_dir
+        validated_adds: list[dict[str, str]] = []
+        if add_sources:
+            for src in add_sources:
+                raw_rel = str(src.get("relative_path") or "").strip()
+                if raw_rel:
+                    _, crel = validate_source_folder_link(raw_rel, base_dl)
+                    validated_adds.append({**src, "relative_path": crel})
+
+        validated_relinks: dict[str, dict[str, str]] = {}
+        if relink_map:
+            for sid, info in relink_map.items():
+                raw_rel = str(info.get("relative_path") or "").strip()
+                if raw_rel:
+                    _, crel = validate_source_folder_link(raw_rel, base_dl)
+                    validated_relinks[sid] = {**info, "relative_path": crel}
+
         now = datetime.now(UTC).isoformat()
         with get_db_session(self.db_path) as conn:
             if not conn.execute(
@@ -170,11 +200,9 @@ class SmartCollectionsRepository:
                     f"WHERE collection_id = ? AND id IN ({placeholders})",
                     [collection_id, *remove_source_ids],
                 )
-            if relink_map:
-                for sid, info in relink_map.items():
-                    new_rel = str(info.get("relative_path") or "").strip()
-                    if not new_rel:
-                        continue
+            if validated_relinks:
+                for sid, info in validated_relinks.items():
+                    new_rel = info["relative_path"]
                     conn.execute(
                         """
                         UPDATE smart_collection_sources
@@ -190,14 +218,36 @@ class SmartCollectionsRepository:
                             collection_id,
                         ),
                     )
-            if add_sources:
-                self._upsert_sources_conn(conn, collection_id, add_sources, now)
+            if validated_adds:
+                self._upsert_sources_conn(conn, collection_id, validated_adds, now)
 
             conn.execute(
                 "UPDATE smart_collections SET updated_at = ? WHERE id = ?",
                 (now, collection_id),
             )
         return self.get_collection(collection_id, download_dir=download_dir)
+
+    def update_source_stats(
+        self,
+        collection_id: str,
+        updates: list[tuple[str, int, int, str]],
+    ) -> None:
+        """Persist availability status (active/missing) per linked source folder."""
+        if not updates:
+            return
+        params = [
+            (str(status), str(source_id), str(collection_id))
+            for source_id, _file_count, _total_bytes, status in updates
+        ]
+        with get_db_session(self.db_path) as conn:
+            conn.executemany(
+                """
+                UPDATE smart_collection_sources
+                SET status = ?
+                WHERE id = ? AND collection_id = ?
+                """,
+                params,
+            )
 
     def rename_collection(
         self,
