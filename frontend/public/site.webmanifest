@@ -1,0 +1,22 @@
+{
+  "name": "XakuMedia — Windows Bulk Media Downloader & Smart Collections",
+  "short_name": "XakuMedia",
+  "description": "Local-first Windows 10/11 desktop bulk media downloader and Smart Collections duplicate finder powered by Rust, Python, and FFmpeg.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b0c10",
+  "theme_color": "#e53945",
+  "icons": [
+    {
+      "src": "./XakuMedia.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./XakuMedia.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

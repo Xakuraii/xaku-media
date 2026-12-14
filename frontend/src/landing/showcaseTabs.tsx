@@ -36,6 +36,7 @@ import {
 export type ShowcaseTabId =
   | "scan"
   | "library"
+  | "collections"
   | "downloads"
   | "favorites"
   | "saved"
@@ -53,6 +54,7 @@ export interface ShowcaseTabMeta {
 export const SHOWCASE_TABS: ShowcaseTabMeta[] = [
   { id: "scan", group: "Workspace", label: "Scan Media", icon: Search },
   { id: "library", group: "Workspace", label: "Download Library", icon: HardDrive },
+  { id: "collections", group: "Workspace", label: "Smart Collections", icon: Sparkles },
   { id: "downloads", group: "Workspace", label: "Downloads", icon: Download, badge: "2" },
   { id: "favorites", group: "Sources", label: "Favorites", icon: Heart },
   { id: "saved", group: "Sources", label: "Saved Sources", icon: Bookmark },
@@ -361,7 +363,7 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
               xakuraii
             </span>
           </div>
-          <span className="font-mono text-[9px] text-faint">All · Downloaded · Skipped</span>
+          <span className="font-mono text-[9px] text-faint">Sort: Date ↓ · Name · All · Skipped</span>
         </div>
 
         {/* Child Subfolder Containers */}
@@ -447,6 +449,120 @@ export const ShowcaseTabContent: React.FC<{ tab: ShowcaseTabId }> = ({ tab }) =>
         <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
           <span>Non-destructive sync · Cross-device xakumedia-library.json active</span>
           <span className="font-semibold text-ink/85">Delete · Merge Folder · Unskip</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (tab === "collections") {
+    return (
+      <div className="flex h-full flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-accent/25 bg-accent/10 text-accent">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold tracking-tight text-ink">Smart Collections</h2>
+              <p className="font-mono text-[10px] text-muted">
+                Local Rust BLAKE3 + PDQ/SSIM &amp; FFmpeg deduplication into{" "}
+                <span className="text-ink/85">Collections/Creator/</span>
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9px]">
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+              NTFS Hard Link · 0 B Extra
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 font-semibold text-on-accent">
+              <RefreshCw className="h-3 w-3" />
+              New Scan
+            </span>
+          </div>
+        </div>
+
+        {/* Summary Metrics */}
+        <div className="grid grid-cols-3 gap-2 font-mono text-[10px]">
+          <div className="rounded-xl border border-hairline bg-surface px-3 py-2">
+            <p className="text-[9px] text-faint">Approved Archive</p>
+            <p className="mt-0.5 font-bold text-ink">342 unique · 1.48 GB</p>
+          </div>
+          <div className="rounded-xl border border-hairline bg-surface px-3 py-2">
+            <p className="text-[9px] text-faint">Linked Platforms</p>
+            <p className="mt-0.5 font-bold text-ink">Tiktok · Instagram · X</p>
+          </div>
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+            <p className="text-[9px] text-amber-700 dark:text-amber-300">Pending Review</p>
+            <p className="mt-0.5 font-bold text-amber-700 dark:text-amber-200">1 duplicate album</p>
+          </div>
+        </div>
+
+        {/* Suspected Duplicate Album Card */}
+        <div className="flex-1 rounded-xl border border-hairline bg-surface p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-mono text-[10px]">
+              <span className="font-semibold text-ink">Album #1 · 2 candidates</span>
+              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[9px] text-emerald-700 dark:text-emerald-300">
+                Visual Match · 98.4%
+              </span>
+            </div>
+            <div className="flex items-center gap-1 font-mono text-[9px]">
+              <span className="rounded-md bg-emerald-600 px-2 py-0.5 font-semibold text-white">
+                Keep Best Quality
+              </span>
+              <span className="rounded-md border border-hairline bg-page px-2 py-0.5 text-muted">
+                Not Duplicate
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            {[
+              {
+                platform: "Instagram",
+                file: "creator_img_0042.jpg",
+                spec: "1440×1800 · 1.2 MB",
+                badge: "Best · Sharpness 94",
+                best: true,
+              },
+              {
+                platform: "Tiktok",
+                file: "creator-repost-09.webp",
+                spec: "1080×1350 · 410 KB",
+                badge: "Cropped / compressed",
+                best: false,
+              },
+            ].map((item) => (
+              <div
+                key={item.file}
+                className={`rounded-xl border p-2.5 ${
+                  item.best ? "border-emerald-500/40 bg-emerald-500/5" : "border-hairline bg-page"
+                }`}
+              >
+                <div className="flex items-center justify-between font-mono text-[9px]">
+                  <span className="font-semibold text-ink">{item.platform}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 ${
+                      item.best
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "bg-raised text-faint"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                </div>
+                <p className="mt-1.5 truncate font-mono text-[10px] font-medium text-ink">
+                  {item.file}
+                </p>
+                <p className="font-mono text-[9px] text-muted">{item.spec}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="mt-auto flex items-center justify-between rounded-xl border border-hairline bg-surface px-3.5 py-2 font-mono text-[9px] text-muted">
+          <span>Incremental scan reuses persistent SQLite + fingerprints.json · Skipped items excluded</span>
+          <span className="font-semibold text-ink/85">Recover Storage</span>
         </div>
       </div>
     );
