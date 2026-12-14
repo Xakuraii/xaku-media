@@ -589,6 +589,7 @@ export interface SourceCollectionRecord {
   id: string;
   name: string;
   color?: string | null;
+  parent_id?: string | null;
   source_ids: string[];
   member_count: number;
   favorite_count: number;
@@ -1256,16 +1257,18 @@ export interface DesktopApi {
     name: string;
     source_ids?: string[];
     color?: string | null;
+    parent_id?: string | null;
     merge_if_exists?: boolean;
   }) => Promise<{ collection: SourceCollectionRecord }>;
 
   /**
-   * Rename, recolor, or replace members of a source collection folder.
+   * Rename, recolor, move under a parent folder, or replace members of a source collection folder.
    */
   updateSourceCollection?: (params: {
     collection_id: string;
     name?: string;
     color?: string | null;
+    parent_id?: string | null;
     source_ids?: string[];
   }) => Promise<{ collection: SourceCollectionRecord | null }>;
 

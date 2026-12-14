@@ -40,11 +40,14 @@ import {
   PLATFORM_CATEGORY_LABELS,
   PLATFORM_CATEGORY_TABS,
   COLLECTION_COLOR_PRESETS,
-  buildCollectionViews,
+  buildCollectionTree,
   classifySourcePlatform,
   formatSourceAuthorHandle,
+  getCollectionBreadcrumb,
   getCollectionColorPreset,
+  getInvalidParentIds,
   groupSourcesByPlatform,
+  type CollectionTreeNode,
   type PlatformCategory,
 } from "./savedSourcesUtils";
 import { decodeNonAsciiUri, decodePercentText } from "./bulk-scan/utils";
@@ -199,6 +202,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
   const [collectionTargetId, setCollectionTargetId] = useState<string>("__new__");
   const [collectionNameInput, setCollectionNameInput] = useState<string>("");
   const [collectionColorInput, setCollectionColorInput] = useState<string>("amber");
+  const [collectionParentInput, setCollectionParentInput] = useState<string>("");
   const [collectionSaving, setCollectionSaving] = useState<boolean>(false);
 
   const handleAvatarExpired = async (sourceId: string) => {
@@ -383,45 +387,50 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     return matchesPlatform && matchesCollection && matchesQuery && matchesTag;
   });
 
-  const collectionViews = useMemo(() => {
-    const baseViews = buildCollectionViews(collections, baseSources, {
-      favoritesOnly: isFavoritesMode,
-      searchQuery,
-    });
-    return baseViews
-      .map((view) => {
-        const filteredMembers = view.members.filter((m) => {
-          const matchesPlatform =
-            selectedPlatform === "all" || classifySourcePlatform(m) === selectedPlatform;
-          const matchesTag =
-            selectedTag === "all" ||
-            (m.tags && m.tags.some((t) => t.toLowerCase() === selectedTag.toLowerCase()));
-          return matchesPlatform && matchesTag;
-        });
-        return {
-          ...view,
-          members: filteredMembers,
-          favoriteMembers: filteredMembers.filter((m) => Boolean(m.is_favorite)),
-        };
+  const collectionTree = useMemo(
+    () =>
+      buildCollectionTree(collections, baseSources, {
+        favoritesOnly: isFavoritesMode,
+        searchQuery,
+        platformFilter: selectedPlatform,
+        tagFilter: selectedTag,
+      }),
+    [collections, baseSources, isFavoritesMode, searchQuery, selectedPlatform, selectedTag]
+  );
+
+  const displayedCollectionNodes = useMemo(() => {
+    if (selectedCollectionId !== "all") {
+      const focused = collectionTree.nodeById.get(selectedCollectionId);
+      return focused ? [focused] : [];
+    }
+    return collectionTree.roots;
+  }, [collectionTree, selectedCollectionId]);
+
+  const rootFilterNodes = useMemo(
+    () => collectionTree.roots,
+    [collectionTree]
+  );
+
+  const selectedBreadcrumb = useMemo(() => {
+    if (selectedCollectionId === "all") return [];
+    return getCollectionBreadcrumb(selectedCollectionId, collectionById);
+  }, [selectedCollectionId, collectionById]);
+
+  const eligibleParentOptions = useMemo(() => {
+    const blocked =
+      collectionModalMode === "edit" && editingCollection
+        ? getInvalidParentIds(editingCollection.id, collections)
+        : new Set<string>();
+    return collections
+      .filter((col) => !blocked.has(col.id))
+      .map((col) => {
+        const trail = getCollectionBreadcrumb(col.id, collectionById)
+          .map((c) => c.name)
+          .join(" / ");
+        return { id: col.id, label: trail || col.name };
       })
-      .filter((view) => {
-        if (selectedCollectionId !== "all" && view.collection.id !== selectedCollectionId) {
-          return false;
-        }
-        if (selectedPlatform !== "all" || selectedTag !== "all") {
-          return view.members.length > 0;
-        }
-        return true;
-      });
-  }, [
-    collections,
-    baseSources,
-    isFavoritesMode,
-    searchQuery,
-    selectedCollectionId,
-    selectedPlatform,
-    selectedTag,
-  ]);
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [collectionModalMode, editingCollection, collections, collectionById]);
 
   const groupedSources = useMemo(
     () => groupSourcesByPlatform(filteredSources),
@@ -442,12 +451,23 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     });
   };
 
-  const openCreateCollectionModal = () => {
+  const focusCollectionFolder = (collectionId: string) => {
+    setSelectedCollectionId(collectionId);
+    const trail = getCollectionBreadcrumb(collectionId, collectionById);
+    setExpandedCollectionIds((prev) => {
+      const next = new Set(prev);
+      for (const crumb of trail) next.add(crumb.id);
+      return next;
+    });
+  };
+
+  const openCreateCollectionModal = (defaultParentId = "") => {
     setCollectionModalMode("create");
     setEditingCollection(null);
     setCollectionTargetId("__new__");
     setCollectionNameInput("");
     setCollectionColorInput("amber");
+    setCollectionParentInput(defaultParentId);
   };
 
   const openEditCollectionModal = (col: SourceCollectionRecord) => {
@@ -456,12 +476,14 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     setCollectionTargetId(col.id);
     setCollectionNameInput(col.name);
     setCollectionColorInput(col.color || "amber");
+    setCollectionParentInput(col.parent_id || "");
   };
 
   const closeCollectionModal = () => {
     setCollectionModalMode(null);
     setEditingCollection(null);
     setCollectionNameInput("");
+    setCollectionParentInput("");
   };
 
   const handleSubmitCollectionModal = async () => {
@@ -478,6 +500,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           collection_id: editingCollection.id,
           name: trimmed,
           color: collectionColorInput,
+          parent_id: collectionParentInput || null,
         });
         if (res?.collection) {
           showFeedback(`Updated collection '${res.collection.name}'`);
@@ -492,7 +515,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
         const res = await window.api.addSourcesToCollection(collectionTargetId, ids);
         if (res?.collection) {
           showFeedback(`Wrapped ${ids.length} creator(s) into '${res.collection.name}'`);
-          setExpandedCollectionIds((prev) => new Set(prev).add(res.collection!.id));
+          focusCollectionFolder(res.collection.id);
           setSelectedSourceIds(new Set());
         }
       } else {
@@ -507,6 +530,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           name: trimmed,
           source_ids: ids,
           color: collectionColorInput,
+          parent_id: collectionParentInput || null,
           merge_if_exists: true,
         });
         if (res?.collection) {
@@ -515,7 +539,12 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
               ? `Created '${res.collection.name}' with ${ids.length} creator(s)`
               : `Created collection '${res.collection.name}'`
           );
-          setExpandedCollectionIds((prev) => new Set(prev).add(res.collection.id));
+          setExpandedCollectionIds((prev) => {
+            const next = new Set(prev);
+            if (res.collection.parent_id) next.add(res.collection.parent_id);
+            next.add(res.collection.id);
+            return next;
+          });
           setSelectedSourceIds(new Set());
         }
       }
@@ -879,10 +908,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   <button
                     key={col.id}
                     type="button"
-                    onClick={() => {
-                      setSelectedCollectionId(col.id);
-                      setExpandedCollectionIds((prev) => new Set(prev).add(col.id));
-                    }}
+                    onClick={() => focusCollectionFolder(col.id)}
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono border transition-opacity hover:opacity-85 ${preset.badgeClass}`}
                     title={`Filter by collection '${col.name}'`}
                   >
@@ -1042,7 +1068,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 
           <button
             type="button"
-            onClick={openCreateCollectionModal}
+            onClick={() => openCreateCollectionModal("")}
             className="whitespace-nowrap px-3.5 py-2 bg-surface hover:bg-raised border border-hairline text-ink/80 rounded-xl text-xs font-mono transition-colors flex items-center space-x-1.5"
             title="Create a collection folder to wrap creators together"
           >
@@ -1183,7 +1209,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           </div>
         </div>
 
-        {/* Collection Filter Strip */}
+        {/* Collection Filter Strip (root folders only + active subfolder breadcrumb) */}
         {collections.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-hairline text-xs font-mono">
             <Folder className="h-3.5 w-3.5 text-muted shrink-0 mr-0.5" />
@@ -1197,35 +1223,64 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   : "bg-page border border-hairline text-muted hover:text-ink"
               }`}
             >
-              All Folders ({collections.length})
+              All Folders ({rootFilterNodes.length})
             </button>
-            {collections.map((col) => {
-              const active = selectedCollectionId === col.id;
-              const preset = getCollectionColorPreset(col.color);
-              const count = isFavoritesMode ? col.favorite_count : col.member_count;
-              return (
-                <button
-                  key={col.id}
-                  type="button"
-                  onClick={() => {
-                    const nextId = active ? "all" : col.id;
-                    setSelectedCollectionId(nextId);
-                    if (nextId !== "all") {
-                      setExpandedCollectionIds((prev) => new Set(prev).add(col.id));
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
-                    active
-                      ? preset.badgeClass + " font-bold"
-                      : "bg-page border-hairline text-muted hover:text-ink"
-                  }`}
-                >
-                  <span className={`h-2 w-2 rounded-full ${preset.dotClass}`} />
-                  <span>{col.name}</span>
-                  <span className="text-[10px] opacity-80">({count})</span>
-                </button>
-              );
-            })}
+            {selectedBreadcrumb.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {selectedBreadcrumb.map((crumb, idx) => {
+                  const preset = getCollectionColorPreset(crumb.color);
+                  const isCurrent = idx === selectedBreadcrumb.length - 1;
+                  return (
+                    <React.Fragment key={crumb.id}>
+                      <ChevronRight className="h-3 w-3 text-faint" />
+                      <button
+                        type="button"
+                        onClick={() => focusCollectionFolder(crumb.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                          isCurrent
+                            ? preset.badgeClass + " font-bold"
+                            : "bg-page border-hairline text-muted hover:text-ink"
+                        }`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${preset.dotClass}`} />
+                        <span>{crumb.name}</span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            ) : (
+              rootFilterNodes.map((node) => {
+                const col = node.view.collection;
+                const active = selectedCollectionId === col.id;
+                const preset = getCollectionColorPreset(col.color);
+                const count = isFavoritesMode
+                  ? node.treeFavoriteMembers.length
+                  : node.treeMembers.length;
+                return (
+                  <button
+                    key={col.id}
+                    type="button"
+                    onClick={() => {
+                      if (active) setSelectedCollectionId("all");
+                      else focusCollectionFolder(col.id);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                      active
+                        ? preset.badgeClass + " font-bold"
+                        : "bg-page border-hairline text-muted hover:text-ink"
+                    }`}
+                  >
+                    <span className={`h-2 w-2 rounded-full ${preset.dotClass}`} />
+                    <span>{col.name}</span>
+                    {node.subfolderCount > 0 && (
+                      <span className="text-[10px] opacity-65">+{node.subfolderCount}f</span>
+                    )}
+                    <span className="text-[10px] opacity-80">({count})</span>
+                  </button>
+                );
+              })
+            )}
           </div>
         )}
       </div>
@@ -1249,7 +1304,11 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
             <button
               type="button"
-              onClick={openCreateCollectionModal}
+              onClick={() =>
+                openCreateCollectionModal(
+                  selectedCollectionId !== "all" ? selectedCollectionId : ""
+                )
+              }
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 px-3 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors"
             >
               <FolderPlus className="h-3.5 w-3.5" />
@@ -1277,7 +1336,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           <RefreshCw className="h-6 w-6 animate-spin text-amber-600 dark:text-amber-400" />
           <span>{isFavoritesMode ? "Loading favorite sources..." : "Loading bookmarked sources..."}</span>
         </div>
-      ) : groupedSources.length === 0 && collectionViews.length === 0 ? (
+      ) : groupedSources.length === 0 && displayedCollectionNodes.length === 0 ? (
         <div className="py-24 text-center border border-dashed border-hairline rounded-2xl bg-raised/40 p-8 space-y-3">
           {isFavoritesMode ? (
             <Heart className="h-8 w-8 text-faint mx-auto" />
@@ -1322,247 +1381,291 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Collections (Named User Folders) */}
-          {collectionViews.length > 0 && (
-            <section className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-mono">
-                  <FolderOpen className="h-4 w-4 text-accent" />
-                  <h2 className="text-xs font-bold uppercase tracking-wide text-ink">
-                    Collections
-                  </h2>
-                  <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-muted">
-                    {collectionViews.length} {collectionViews.length === 1 ? "folder" : "folders"}
-                  </span>
-                </div>
-                {collectionViews.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allExpanded = collectionViews.every((v) =>
-                        expandedCollectionIds.has(v.collection.id)
-                      );
-                      setExpandedCollectionIds(
-                        allExpanded ? new Set() : new Set(collectionViews.map((v) => v.collection.id))
-                      );
-                    }}
-                    className="text-[11px] font-mono text-muted hover:text-ink transition-colors"
+          {/* Collections (Hierarchical Nested User Folders) */}
+          {displayedCollectionNodes.length > 0 && (() => {
+            const renderCollectionNode = (node: CollectionTreeNode, depth = 0): React.ReactNode => {
+              const col = node.view.collection;
+              const directMembers = node.view.members;
+              const treeMembers = node.treeMembers;
+              const treeFavorites = node.treeFavoriteMembers;
+              const preset = getCollectionColorPreset(col.color);
+              const isExpanded =
+                expandedCollectionIds.has(col.id) ||
+                selectedCollectionId === col.id ||
+                searchQuery.trim() !== "";
+              const allFolderSelected =
+                treeMembers.length > 0 && treeMembers.every((m) => selectedSourceIds.has(m.id));
+              const previewNames = treeMembers
+                .slice(0, 3)
+                .map((m) => decodePercentText(m.title))
+                .join(" · ");
+              const extraNamesCount = Math.max(0, treeMembers.length - 3);
+
+              return (
+                <div
+                  key={col.id}
+                  className={`rounded-2xl border border-hairline border-l-4 ${preset.borderClass} ${
+                    depth > 0 ? "bg-surface/85" : "bg-surface shadow-card"
+                  } overflow-hidden`}
+                >
+                  {/* Folder Header */}
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 cursor-pointer hover:bg-raised/40 transition-colors"
+                    onClick={() => toggleCollectionExpanded(col.id)}
                   >
-                    {collectionViews.every((v) => expandedCollectionIds.has(v.collection.id))
-                      ? "Collapse All Folders"
-                      : "Expand All Folders"}
-                  </button>
-                )}
-              </div>
-
-              <div className="space-y-3">
-                {collectionViews.map((view) => {
-                  const col = view.collection;
-                  const preset = getCollectionColorPreset(col.color);
-                  const isExpanded =
-                    expandedCollectionIds.has(col.id) || selectedCollectionId === col.id;
-                  const members = view.members;
-                  const allFolderSelected =
-                    members.length > 0 && members.every((m) => selectedSourceIds.has(m.id));
-                  const previewNames = members
-                    .slice(0, 3)
-                    .map((m) => decodePercentText(m.title))
-                    .join(" · ");
-                  const extraNamesCount = Math.max(0, members.length - 3);
-
-                  return (
-                    <div
-                      key={col.id}
-                      className={`rounded-2xl border border-hairline border-l-4 ${preset.borderClass} bg-surface shadow-card overflow-hidden`}
-                    >
-                      {/* Folder Header */}
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <span className="text-muted shrink-0">
+                        {isExpanded ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </span>
                       <div
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 cursor-pointer hover:bg-raised/40 transition-colors"
-                        onClick={() => toggleCollectionExpanded(col.id)}
+                        className={`h-8 w-8 rounded-xl border flex items-center justify-center shrink-0 ${preset.badgeClass}`}
                       >
-                        <div className="flex items-center gap-3 min-w-0 flex-1">
-                          <span className="text-muted shrink-0">
-                            {isExpanded ? (
-                              <ChevronDown className="h-4 w-4" />
-                            ) : (
-                              <ChevronRight className="h-4 w-4" />
-                            )}
-                          </span>
-                          <div
-                            className={`h-8 w-8 rounded-xl border flex items-center justify-center shrink-0 ${preset.badgeClass}`}
-                          >
-                            {isExpanded ? (
-                              <FolderOpen className="h-4 w-4" />
-                            ) : (
-                              <Folder className="h-4 w-4" />
-                            )}
-                          </div>
-
-                          {/* Mini Stacked Member Avatars */}
-                          {members.length > 0 && (
-                            <div className="hidden sm:flex -space-x-2 shrink-0">
-                              {members.slice(0, 4).map((m) => {
-                                const thumb =
-                                  (m.cached_avatar_path &&
-                                    window.api?.toMediaLoaderUrl?.(m.cached_avatar_path)) ||
-                                  m.thumbnail_url;
-                                const init = (m.author || m.title || "?").replace(/^@/, "").slice(0, 2).toUpperCase();
-                                return thumb && !isVideoAvatarUrl(thumb) ? (
-                                  <img
-                                    key={m.id}
-                                    src={appendCacheBuster(thumb, m.updated_at)}
-                                    alt={m.title}
-                                    referrerPolicy="no-referrer"
-                                    className="h-7 w-7 rounded-full border-2 border-surface bg-raised object-cover"
-                                  />
-                                ) : (
-                                  <div
-                                    key={m.id}
-                                    className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-raised font-mono text-[9px] font-bold text-accent"
-                                  >
-                                    {init}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h3 className="text-sm font-bold text-ink truncate">
-                                {col.name}
-                              </h3>
-                              <span className="rounded-full border border-hairline bg-page px-2 py-0.5 font-mono text-[11px] text-muted">
-                                {members.length} {members.length === 1 ? "creator" : "creators"}
-                              </span>
-                              {view.platforms.map((plat) => (
-                                <span
-                                  key={plat}
-                                  className="rounded px-1.5 py-0.2 border border-hairline bg-page font-mono text-[10px] text-muted"
-                                >
-                                  {PLATFORM_CATEGORY_LABELS[plat]}
-                                </span>
-                              ))}
-                            </div>
-                            <p className="text-[11px] font-mono text-muted truncate mt-0.5">
-                              {members.length === 0
-                                ? "Empty folder — select users and click '+ Add Selected' to wrap them here."
-                                : `${previewNames}${extraNamesCount > 0 ? ` · +${extraNamesCount} more` : ""}`}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* Folder Actions */}
-                        <div
-                          className="flex flex-wrap items-center gap-1.5 font-mono text-xs shrink-0"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {selectedSourceIds.size > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => void handleAddSelectedToCollection(col)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition-colors"
-                              title={`Add ${selectedSourceIds.size} selected creator(s) into '${col.name}'`}
-                            >
-                              <Plus className="h-3 w-3" />
-                              <span>Add Selected</span>
-                            </button>
-                          )}
-
-                          {members.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => toggleSelectGroup(members)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 hover:bg-raised transition-colors"
-                              title={allFolderSelected ? "Deselect folder members" : "Select all creators in folder"}
-                            >
-                              {allFolderSelected ? (
-                                <CheckSquare className="h-3.5 w-3.5 text-accent" />
-                              ) : (
-                                <Square className="h-3.5 w-3.5 text-muted" />
-                              )}
-                              <span>{allFolderSelected ? "Deselect" : "Select"}</span>
-                            </button>
-                          )}
-
-                          {isFavoritesMode && view.favoriteMembers.length > 0 && onAutoRescanFavorites && (
-                            <button
-                              type="button"
-                              onClick={() => onAutoRescanFavorites(view.favoriteMembers)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-vivid px-3 py-1.5 text-[11px] font-bold text-on-accent shadow-sm shadow-accent/25 transition-colors"
-                              title={`Auto rescan all ${view.favoriteMembers.length} favorite creator(s) inside '${col.name}' (New Only)`}
-                            >
-                              <Play className="h-3 w-3 fill-current" />
-                              <span>Auto Rescan ({view.favoriteMembers.length})</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => openEditCollectionModal(col)}
-                            className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-ink hover:bg-raised transition-colors"
-                            title={`Rename or edit '${col.name}'`}
-                            aria-label={`Edit collection ${col.name}`}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-
-                          {confirmDeleteCollectionId === col.id ? (
-                            <div className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[10px]">
-                              <span className="text-red-600 dark:text-red-300 font-bold">Delete folder?</span>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteCollection(col)}
-                                className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold hover:bg-red-500"
-                              >
-                                Yes
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteCollectionId(null)}
-                                className="px-1.5 py-0.5 rounded bg-page text-muted hover:text-ink"
-                              >
-                                No
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteCollectionId(col.id)}
-                              className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-red-600 dark:hover:text-red-300 hover:border-red-500/30 transition-colors"
-                              title="Delete collection folder (saved creators are kept)"
-                              aria-label={`Delete collection ${col.name}`}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
+                        {isExpanded ? (
+                          <FolderOpen className="h-4 w-4" />
+                        ) : (
+                          <Folder className="h-4 w-4" />
+                        )}
                       </div>
 
-                      {/* Expanded Folder Contents */}
-                      {isExpanded && (
-                        <div className="border-t border-hairline bg-page/50 p-4">
-                          {members.length === 0 ? (
-                            <div className="py-6 text-center text-xs font-mono text-muted">
-                              No creators wrapped in this collection yet. Check any user card and click &quot;Wrap in Collection&quot; or &quot;+ Add Selected&quot;.
-                            </div>
-                          ) : (
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                              {members.map((member) =>
-                                renderSourceCard(member, {
-                                  collectionContext: { id: col.id, name: col.name },
-                                })
-                              )}
-                            </div>
-                          )}
+                      {/* Mini Stacked Member Avatars */}
+                      {treeMembers.length > 0 && (
+                        <div className="hidden sm:flex -space-x-2 shrink-0">
+                          {treeMembers.slice(0, 4).map((m) => {
+                            const thumb =
+                              (m.cached_avatar_path &&
+                                window.api?.toMediaLoaderUrl?.(m.cached_avatar_path)) ||
+                              m.thumbnail_url;
+                            const init = (m.author || m.title || "?")
+                              .replace(/^@/, "")
+                              .slice(0, 2)
+                              .toUpperCase();
+                            return thumb && !isVideoAvatarUrl(thumb) ? (
+                              <img
+                                key={m.id}
+                                src={appendCacheBuster(thumb, m.updated_at)}
+                                alt={m.title}
+                                referrerPolicy="no-referrer"
+                                className="h-7 w-7 rounded-full border-2 border-surface bg-raised object-cover"
+                              />
+                            ) : (
+                              <div
+                                key={m.id}
+                                className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-surface bg-raised font-mono text-[9px] font-bold text-accent"
+                              >
+                                {init}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-bold text-ink truncate">{col.name}</h3>
+                          {node.children.length > 0 && (
+                            <span className="rounded-full border border-hairline bg-raised px-2 py-0.5 font-mono text-[11px] text-ink/80">
+                              {node.children.length}{" "}
+                              {node.children.length === 1 ? "subfolder" : "subfolders"}
+                            </span>
+                          )}
+                          <span className="rounded-full border border-hairline bg-page px-2 py-0.5 font-mono text-[11px] text-muted">
+                            {treeMembers.length} {treeMembers.length === 1 ? "creator" : "creators"}
+                          </span>
+                          {node.platforms.map((plat) => (
+                            <span
+                              key={plat}
+                              className="rounded px-1.5 py-0.2 border border-hairline bg-page font-mono text-[10px] text-muted"
+                            >
+                              {PLATFORM_CATEGORY_LABELS[plat]}
+                            </span>
+                          ))}
+                        </div>
+                        <p className="text-[11px] font-mono text-muted truncate mt-0.5">
+                          {treeMembers.length === 0 && node.children.length === 0
+                            ? "Empty folder — add subfolders or check creators and click '+ Add Selected'."
+                            : treeMembers.length === 0
+                              ? `${node.children.map((c) => c.view.collection.name).join(" · ")}`
+                              : `${previewNames}${extraNamesCount > 0 ? ` · +${extraNamesCount} more` : ""}`}
+                        </p>
+                      </div>
                     </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+
+                    {/* Folder Actions */}
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 font-mono text-xs shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {selectedSourceIds.size > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleAddSelectedToCollection(col)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition-colors"
+                          title={`Add ${selectedSourceIds.size} selected creator(s) into '${col.name}'`}
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>Add Selected</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openCreateCollectionModal(col.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-muted hover:text-accent hover:bg-raised transition-colors"
+                        title={`Create a subfolder inside '${col.name}'`}
+                      >
+                        <FolderPlus className="h-3.5 w-3.5" />
+                        <span>Subfolder</span>
+                      </button>
+
+                      {treeMembers.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleSelectGroup(treeMembers)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-page px-2.5 py-1.5 text-[11px] text-ink/80 hover:bg-raised transition-colors"
+                          title={
+                            allFolderSelected
+                              ? "Deselect folder creators"
+                              : "Select all creators inside folder & subfolders"
+                          }
+                        >
+                          {allFolderSelected ? (
+                            <CheckSquare className="h-3.5 w-3.5 text-accent" />
+                          ) : (
+                            <Square className="h-3.5 w-3.5 text-muted" />
+                          )}
+                          <span>{allFolderSelected ? "Deselect" : "Select"}</span>
+                        </button>
+                      )}
+
+                      {isFavoritesMode && treeFavorites.length > 0 && onAutoRescanFavorites && (
+                        <button
+                          type="button"
+                          onClick={() => onAutoRescanFavorites(treeFavorites)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-vivid px-3 py-1.5 text-[11px] font-bold text-on-accent shadow-sm shadow-accent/25 transition-colors"
+                          title={`Auto rescan all ${treeFavorites.length} favorite creator(s) in '${col.name}'${node.children.length > 0 ? " and its subfolders" : ""} (New Only)`}
+                        >
+                          <Play className="h-3 w-3 fill-current" />
+                          <span>Auto Rescan ({treeFavorites.length})</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openEditCollectionModal(col)}
+                        className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-ink hover:bg-raised transition-colors"
+                        title={`Rename, recolor, or move '${col.name}'`}
+                        aria-label={`Edit collection ${col.name}`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+
+                      {confirmDeleteCollectionId === col.id ? (
+                        <div className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[10px]">
+                          <span className="text-red-600 dark:text-red-300 font-bold">
+                            Delete folder?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCollection(col)}
+                            className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold hover:bg-red-500"
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCollectionId(null)}
+                            className="px-1.5 py-0.5 rounded bg-page text-muted hover:text-ink"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCollectionId(col.id)}
+                          className="p-1.5 rounded-lg border border-hairline bg-page text-muted hover:text-red-600 dark:hover:text-red-300 hover:border-red-500/30 transition-colors"
+                          title="Delete folder (creators and child subfolders are preserved)"
+                          aria-label={`Delete collection ${col.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Expanded Folder Contents (Subfolders + Direct Creators) */}
+                  {isExpanded && (
+                    <div className="border-t border-hairline bg-page/50 p-4 space-y-4">
+                      {node.children.length > 0 && (
+                        <div className="space-y-2.5 pl-2 sm:pl-4 border-l-2 border-hairline">
+                          {node.children.map((child) => renderCollectionNode(child, depth + 1))}
+                        </div>
+                      )}
+
+                      {directMembers.length > 0 ? (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                          {directMembers.map((member) =>
+                            renderSourceCard(member, {
+                              collectionContext: { id: col.id, name: col.name },
+                            })
+                          )}
+                        </div>
+                      ) : node.children.length === 0 ? (
+                        <div className="py-6 text-center text-xs font-mono text-muted">
+                          No creators wrapped in this collection yet. Check any user card and click
+                          &quot;Wrap in Collection&quot; or create a subfolder inside it.
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono">
+                    <FolderOpen className="h-4 w-4 text-accent" />
+                    <h2 className="text-xs font-bold uppercase tracking-wide text-ink">
+                      Collections
+                    </h2>
+                    <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-muted">
+                      {displayedCollectionNodes.length}{" "}
+                      {displayedCollectionNodes.length === 1 ? "root folder" : "root folders"}
+                    </span>
+                  </div>
+                  {displayedCollectionNodes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allRootIds = Array.from(collectionTree.nodeById.keys());
+                        const allExpanded = displayedCollectionNodes.every((n) =>
+                          expandedCollectionIds.has(n.view.collection.id)
+                        );
+                        setExpandedCollectionIds(allExpanded ? new Set() : new Set(allRootIds));
+                      }}
+                      className="text-[11px] font-mono text-muted hover:text-ink transition-colors"
+                    >
+                      {displayedCollectionNodes.every((n) =>
+                        expandedCollectionIds.has(n.view.collection.id)
+                      )
+                        ? "Collapse All Folders"
+                        : "Expand All Folders"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-3">
+                  {displayedCollectionNodes.map((node) => renderCollectionNode(node, 0))}
+                </div>
+              </section>
+            );
+          })()}
 
           {/* Platform Category Sections (hidden when inspecting a single isolated collection) */}
           {selectedCollectionId === "all" && groupedSources.map((group) => {
@@ -1721,6 +1824,22 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                     }}
                     className="w-full mt-1 bg-surface border border-hairline rounded-lg px-3 py-2 text-xs text-ink/90 placeholder-faint focus:border-accent focus:outline-none"
                   />
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-muted uppercase">Parent Folder (Optional)</label>
+                  <select
+                    value={collectionParentInput}
+                    onChange={(e) => setCollectionParentInput(e.target.value)}
+                    className="w-full mt-1 bg-surface border border-hairline rounded-lg px-3 py-2 text-xs text-ink/90 focus:border-accent focus:outline-none"
+                  >
+                    <option value="">Root (Top-level folder)</option>
+                    {eligibleParentOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>

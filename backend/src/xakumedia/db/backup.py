@@ -219,10 +219,14 @@ def build_portable_backup(
             )
 
         col_rows = conn.execute(
-            "SELECT id, name, normalized_name, color, created_at, updated_at "
+            "SELECT id, name, normalized_name, color, parent_id, created_at, updated_at "
             "FROM source_collections "
             "ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
         ).fetchall()
+        col_name_by_id = {
+            str(crow["id"]): " ".join(str(crow["name"] or "").strip().split())
+            for crow in col_rows
+        }
         col_member_rows = conn.execute(
             "SELECT sci.collection_id, ss.url "
             "FROM source_collection_items sci "
@@ -242,11 +246,17 @@ def build_portable_backup(
             if not cname:
                 continue
             raw_cid = str(crow["id"])
+            raw_pid = str(crow["parent_id"]) if crow["parent_id"] else None
+            parent_name = col_name_by_id.get(raw_pid) if raw_pid else None
             source_collections.append(
                 {
                     "id": stable_id("collection", cname.lower()),
                     "name": cname,
                     "color": crow["color"],
+                    "parent_id": stable_id("collection", parent_name.lower())
+                    if parent_name
+                    else None,
+                    "parent_name": parent_name,
                     "member_urls": list(dict.fromkeys(member_urls_by_col.get(raw_cid, []))),
                     "created_at": crow["created_at"],
                     "updated_at": crow["updated_at"],
@@ -687,6 +697,10 @@ def import_portable_backup(
             restored_sources += 1
 
         # Restore saved source collection folders and attach resolved local member sources
+        restored_col_ids_by_norm: dict[str, str] = {}
+        restored_col_ids_by_legacy: dict[str, str] = {}
+        pending_parent_links: list[tuple[str, str | None, str | None]] = []
+
         for col_entry in incoming_collections:
             if not isinstance(col_entry, dict):
                 continue
@@ -735,6 +749,20 @@ def import_portable_backup(
                     ),
                 )
 
+            restored_col_ids_by_norm[cnorm] = col_id
+            if col_entry.get("id"):
+                restored_col_ids_by_legacy[str(col_entry["id"])] = col_id
+            raw_pname = col_entry.get("parent_name")
+            raw_pid = col_entry.get("parent_id")
+            if raw_pname or raw_pid:
+                pending_parent_links.append(
+                    (
+                        col_id,
+                        " ".join(str(raw_pname).strip().split()).lower() if raw_pname else None,
+                        str(raw_pid).strip() if raw_pid else None,
+                    )
+                )
+
             member_urls = col_entry.get("member_urls") or []
             if isinstance(member_urls, list):
                 max_pos_row = conn.execute(
@@ -758,6 +786,25 @@ def import_portable_backup(
                     )
                     next_pos += 1
             restored_collections += 1
+
+        # Second pass: link nested parent folders once all collections exist
+        for child_col_id, pnorm, legacy_pid in pending_parent_links:
+            resolved_pid = None
+            if pnorm:
+                resolved_pid = restored_col_ids_by_norm.get(pnorm)
+            if not resolved_pid and legacy_pid:
+                resolved_pid = restored_col_ids_by_legacy.get(legacy_pid)
+            if not resolved_pid or resolved_pid == child_col_id:
+                continue
+            try:
+                repo._resolve_valid_parent_id(conn, resolved_pid, child_id=child_col_id)
+                conn.execute(
+                    "UPDATE source_collections SET parent_id = ? WHERE id = ? "
+                    "AND (parent_id IS NULL OR ? = 'replace')",
+                    (resolved_pid, child_col_id, normalized_mode),
+                )
+            except ValueError:
+                continue
 
         # Restore favorite_scan_cache entries (prefer 'settled' over 'pending')
         for item in incoming_cache:

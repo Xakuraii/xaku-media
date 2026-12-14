@@ -9,10 +9,13 @@ import {
   formatScanSourceLabel,
 } from "../src/components/bulk-scan/utils";
 import {
+  buildCollectionTree,
   buildCollectionViews,
   classifySourcePlatform,
   formatSourceAuthorHandle,
+  getCollectionBreadcrumb,
   getCollectionColorPreset,
+  getInvalidParentIds,
   groupSourcesByPlatform,
 } from "../src/components/savedSourcesUtils";
 
@@ -190,4 +193,64 @@ test("buildCollectionViews groups cross-platform creators and filters favorites 
   assert.equal(searchMatch.length, 1);
   assert.equal(searchMatch[0].collection.id, "col-gaming");
   assert.equal(getCollectionColorPreset("unknown-color").id, "amber");
+});
+
+test("buildCollectionTree keeps root folders compact and nests subfolders cleanly", () => {
+  const favInChild = makeSource("tt1", "https://www.tiktok.com/@cos_sub", "Tiktok", true);
+  const nonFavRoot = makeSource("yt1", "https://www.youtube.com/@root_only", "Youtube", false);
+
+  const rootCol: SourceCollectionRecord = {
+    id: "col-root",
+    name: "Reference Root",
+    color: "amber",
+    parent_id: null,
+    source_ids: [nonFavRoot.id],
+    member_count: 1,
+    favorite_count: 0,
+    created_at: "2026-12-14T00:00:00Z",
+    updated_at: "2026-12-14T00:00:00Z",
+  };
+  const subCol: SourceCollectionRecord = {
+    id: "col-sub",
+    name: "Cosplay TikTok",
+    color: "rose",
+    parent_id: "col-root",
+    source_ids: [favInChild.id],
+    member_count: 1,
+    favorite_count: 1,
+    created_at: "2026-12-14T00:00:00Z",
+    updated_at: "2026-12-14T00:00:00Z",
+  };
+
+  const savedTree = buildCollectionTree([rootCol, subCol], [favInChild, nonFavRoot], {
+    favoritesOnly: false,
+  });
+  assert.equal(savedTree.roots.length, 1);
+  assert.equal(savedTree.roots[0].subfolderCount, 1);
+  assert.deepEqual(
+    savedTree.roots[0].treeMembers.map((m) => m.id),
+    ["yt1", "tt1"]
+  );
+
+  // Favorites mode keeps parent root visible when nested subfolder contains favorite creators
+  const favTree = buildCollectionTree([rootCol, subCol], [favInChild], {
+    favoritesOnly: true,
+  });
+  assert.equal(favTree.roots.length, 1);
+  assert.deepEqual(
+    favTree.roots[0].treeFavoriteMembers.map((m) => m.id),
+    ["tt1"]
+  );
+
+  // Cycle protection & breadcrumb helpers
+  const invalidParents = getInvalidParentIds("col-root", [rootCol, subCol]);
+  assert.deepEqual(Array.from(invalidParents).sort(), ["col-root", "col-sub"]);
+  const map = new Map([
+    [rootCol.id, rootCol],
+    [subCol.id, subCol],
+  ]);
+  assert.deepEqual(
+    getCollectionBreadcrumb("col-sub", map).map((c) => c.name),
+    ["Reference Root", "Cosplay TikTok"]
+  );
 });

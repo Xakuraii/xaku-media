@@ -7,7 +7,7 @@ from ..exceptions.base import DatabaseError
 
 logger = get_logger("db.schema")
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 
 MIGRATION_V1 = """
 -- Schema version tracking
@@ -371,6 +371,22 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.commit()
             logger.info("Database migration V9 applied successfully.")
 
+        if current_v < 10:
+            logger.info("Applying database migration V10...")
+            _add_column_if_missing(
+                conn,
+                "source_collections",
+                "parent_id",
+                "TEXT REFERENCES source_collections(id) ON DELETE SET NULL",
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_collections_parent_id "
+                "ON source_collections(parent_id)"
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (10)")
+            conn.commit()
+            logger.info("Database migration V10 applied successfully.")
+
         # Self-healing column checks for pre-existing local databases
         _add_column_if_missing(
             conn,
@@ -383,6 +399,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
             "saved_sources",
             "last_favorite_scan_at",
             "TIMESTAMP",
+        )
+        _add_column_if_missing(
+            conn,
+            "source_collections",
+            "parent_id",
+            "TEXT REFERENCES source_collections(id) ON DELETE SET NULL",
         )
         conn.executescript(
             """

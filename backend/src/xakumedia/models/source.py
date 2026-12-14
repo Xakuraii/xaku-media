@@ -35,6 +35,7 @@ class SourceCollection(BaseModel):
     id: str
     name: str
     color: str | None = None
+    parent_id: str | None = None
     source_ids: list[str] = Field(default_factory=list)
     member_count: int = Field(default=0, ge=0)
     favorite_count: int = Field(default=0, ge=0)

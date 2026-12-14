@@ -1155,11 +1155,13 @@ class RpcDispatcher:
             if not isinstance(source_ids, list):
                 raise TypeError("Parameter 'source_ids' must be a list of strings.")
             color = params.get("color")
+            parent_id = params.get("parent_id")
             merge_if_exists = bool(params.get("merge_if_exists", False))
             created = repo.create_source_collection(
                 name=name,
                 source_ids=[str(sid) for sid in source_ids],
                 color=color if isinstance(color, str) else None,
+                parent_id=str(parent_id) if parent_id else None,
                 merge_if_exists=merge_if_exists,
             )
             return {"collection": created.model_dump()}
@@ -1174,6 +1176,8 @@ class RpcDispatcher:
             name = params.get("name")
             has_color = "color" in params
             color = params.get("color")
+            has_parent = "parent_id" in params
+            parent_id = params.get("parent_id")
             source_ids = params.get("source_ids")
             normalized_source_ids = (
                 [str(sid) for sid in source_ids] if isinstance(source_ids, list) else None
@@ -1183,6 +1187,8 @@ class RpcDispatcher:
                 name=str(name) if name is not None else None,
                 color=color if isinstance(color, str) else None,
                 update_color=has_color,
+                parent_id=str(parent_id) if parent_id else None,
+                update_parent=has_parent,
                 source_ids=normalized_source_ids,
             )
             return {"collection": updated.model_dump() if updated else None}

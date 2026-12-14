@@ -400,12 +400,18 @@ def test_cross_device_backup_preserves_source_collections(
     )
     col = device_a_repo.create_source_collection(
         "Cosplay Creators",
-        source_ids=[s1.id, s2.id],
+        source_ids=[s1.id],
         color="rose",
+    )
+    sub_col = device_a_repo.create_source_collection(
+        "Cosplay Instagram",
+        source_ids=[s2.id],
+        color="violet",
+        parent_id=col.id,
     )
 
     info = get_backup_info(repository=device_a_repo)
-    assert info["source_collections"] == 1
+    assert info["source_collections"] == 2
 
     backup_file = tmp_path / "collections_backup.json"
     with (
@@ -416,19 +422,20 @@ def test_cross_device_backup_preserves_source_collections(
         patch("xakumedia.db.backup.prefetch_missing_avatars_async"),
     ):
         exp = export_portable_backup(backup_file, repository=device_a_repo)
-        assert exp["counts"]["source_collections"] == 1
+        assert exp["counts"]["source_collections"] == 2
 
         imp = import_portable_backup(backup_file, repository=device_b_repo, mode="merge")
-        assert imp["restored"]["source_collections"] == 1
+        assert imp["restored"]["source_collections"] == 2
 
-    restored_cols = device_b_repo.list_source_collections()
-    assert len(restored_cols) == 1
-    assert restored_cols[0].name == col.name
-    assert restored_cols[0].color == "rose"
-    assert restored_cols[0].member_count == 2
-    assert restored_cols[0].favorite_count == 2
+    restored_by_name = {c.name: c for c in device_b_repo.list_source_collections()}
+    assert set(restored_by_name.keys()) == {col.name, sub_col.name}
+    assert restored_by_name[col.name].parent_id is None
+    assert restored_by_name[sub_col.name].parent_id == restored_by_name[col.name].id
+    assert restored_by_name[col.name].color == "rose"
+    assert restored_by_name[sub_col.name].member_count == 1
+    assert restored_by_name[sub_col.name].favorite_count == 1
 
-    # Replace mode replaces collections cleanly while retaining deterministic links
+    # Replace mode replaces collections cleanly while retaining nested hierarchy
     imp_rep = import_portable_backup(backup_file, repository=device_b_repo, mode="replace")
-    assert imp_rep["restored"]["source_collections"] == 1
-    assert len(device_b_repo.list_source_collections()) == 1
+    assert imp_rep["restored"]["source_collections"] == 2
+    assert len(device_b_repo.list_source_collections()) == 2

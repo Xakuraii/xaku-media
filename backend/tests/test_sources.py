@@ -1133,3 +1133,57 @@ def test_source_collections_repository_and_rpc_lifecycle(repo: MediaRepository) 
     assert repo.list_source_collections() == []
     assert repo.get_source(s_tt.id) is not None
     assert repo.get_source(s_x.id) is not None
+
+
+def test_nested_source_collections_cycle_guard_and_promote_on_delete(
+    repo: MediaRepository,
+) -> None:
+    s1 = repo.save_source(
+        SavedSource(
+            id="src-nest-1",
+            url="https://www.tiktok.com/@nested_one",
+            title="Nested One",
+            platform="Tiktok",
+            is_favorite=True,
+        )
+    )
+    dispatcher = RpcDispatcher(repository=repo)
+
+    root = repo.create_source_collection("Media Root", color="blue")
+    child = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="nest-1",
+            method="create_source_collection",
+            params={
+                "name": "3D Art",
+                "parent_id": root.id,
+                "source_ids": [s1.id],
+            },
+        )
+    ).result["collection"]
+    grandchild = repo.create_source_collection("Blender Sculpt", parent_id=child["id"])
+
+    assert child["parent_id"] == root.id
+    assert grandchild.parent_id == child["id"]
+
+    # Reject moving parent inside itself or a descendant subfolder
+    with pytest.raises(ValueError, match="itself"):
+        repo.update_source_collection(root.id, parent_id=root.id, update_parent=True)
+    with pytest.raises(ValueError, match="subfolders"):
+        repo.update_source_collection(root.id, parent_id=grandchild.id, update_parent=True)
+
+    # Deleting middle folder promotes grandchild up (keeps grandchild under root.id)
+    assert repo.delete_source_collection(child["id"]) is True
+    promoted = repo.get_source_collection(grandchild.id)
+    assert promoted is not None
+    assert promoted.parent_id == root.id
+
+    # Explicit move to root (parent_id=None) works cleanly
+    moved = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="nest-2",
+            method="update_source_collection",
+            params={"collection_id": grandchild.id, "parent_id": None},
+        )
+    ).result["collection"]
+    assert moved["parent_id"] is None

@@ -32,7 +32,7 @@ def test_schema_initialization(temp_db: Path) -> None:
     conn = get_db_connection(temp_db)
     try:
         init_schema(conn)
-        assert get_current_version(conn) == CURRENT_SCHEMA_VERSION == 9
+        assert get_current_version(conn) == CURRENT_SCHEMA_VERSION == 10
 
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")

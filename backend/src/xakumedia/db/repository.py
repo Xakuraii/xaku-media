@@ -1844,11 +1844,16 @@ class MediaRepository:
         for r in collection_rows:
             cid = str(r["id"])
             sids = members_by_col.get(cid, [])
+            try:
+                parent_id = r["parent_id"]
+            except (KeyError, IndexError):
+                parent_id = None
             result.append(
                 SourceCollection(
                     id=cid,
                     name=str(r["name"]),
                     color=r["color"],
+                    parent_id=str(parent_id) if parent_id else None,
                     source_ids=sids,
                     member_count=len(sids),
                     favorite_count=favs_by_col.get(cid, 0),
@@ -1891,12 +1896,50 @@ class MediaRepository:
         valid = {str(r["id"]) for r in rows}
         return [sid for sid in unique_ids if sid in valid]
 
+    def _resolve_valid_parent_id(
+        self,
+        conn: sqlite3.Connection,
+        parent_id: str | None,
+        *,
+        child_id: str | None = None,
+    ) -> str | None:
+        cleaned = str(parent_id).strip() if isinstance(parent_id, str) else ""
+        if not cleaned:
+            return None
+        if child_id and cleaned == child_id:
+            raise ValueError("A collection folder cannot be placed inside itself.")
+
+        cursor_id: str | None = cleaned
+        visited: set[str] = set()
+        depth = 0
+        while cursor_id and depth < 64:
+            if cursor_id in visited:
+                raise ValueError("Circular folder hierarchy detected.")
+            visited.add(cursor_id)
+            row = conn.execute(
+                "SELECT id, parent_id FROM source_collections WHERE id = ?",
+                (cursor_id,),
+            ).fetchone()
+            if row is None:
+                if depth == 0:
+                    raise ValueError("Parent collection folder not found.")
+                break
+            next_parent = str(row["parent_id"]) if row["parent_id"] else None
+            if child_id and next_parent == child_id:
+                raise ValueError(
+                    "Cannot move a collection folder inside one of its own subfolders."
+                )
+            cursor_id = next_parent
+            depth += 1
+        return cleaned
+
     def create_source_collection(
         self,
         name: str,
         source_ids: list[str] | None = None,
         color: str | None = None,
         *,
+        parent_id: str | None = None,
         merge_if_exists: bool = False,
     ) -> Any:
         """Create a named collection folder and attach optional member source IDs."""
@@ -1909,6 +1952,7 @@ class MediaRepository:
         now = datetime.now(UTC).isoformat()
 
         with get_db_session(self.db_path) as conn:
+            resolved_parent = self._resolve_valid_parent_id(conn, parent_id)
             existing = conn.execute(
                 "SELECT id, name FROM source_collections WHERE normalized_name = ?",
                 (norm_name,),
@@ -1921,6 +1965,14 @@ class MediaRepository:
                     conn.execute(
                         "UPDATE source_collections SET color = ?, updated_at = ? WHERE id = ?",
                         (color.strip() or None, now, target_id),
+                    )
+                if parent_id is not None:
+                    checked_parent = self._resolve_valid_parent_id(
+                        conn, parent_id, child_id=target_id
+                    )
+                    conn.execute(
+                        "UPDATE source_collections SET parent_id = ?, updated_at = ? WHERE id = ?",
+                        (checked_parent, now, target_id),
                     )
                 valid_ids = self._filter_existing_source_ids(conn, list(source_ids or []))
                 if valid_ids:
@@ -1950,10 +2002,18 @@ class MediaRepository:
                 conn.execute(
                     """
                     INSERT INTO source_collections (
-                        id, name, normalized_name, color, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        id, name, normalized_name, color, parent_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (target_id, display_name, norm_name, clean_color, now, now),
+                    (
+                        target_id,
+                        display_name,
+                        norm_name,
+                        clean_color,
+                        resolved_parent,
+                        now,
+                        now,
+                    ),
                 )
                 valid_ids = self._filter_existing_source_ids(conn, list(source_ids or []))
                 for pos, sid in enumerate(valid_ids):
@@ -1974,9 +2034,11 @@ class MediaRepository:
         name: str | None = None,
         color: str | None = None,
         update_color: bool = False,
+        parent_id: str | None = None,
+        update_parent: bool = False,
         source_ids: list[str] | None = None,
     ) -> Any | None:
-        """Rename, recolor, or replace members of a source collection."""
+        """Rename, recolor, move under a parent folder, or replace members."""
         now = datetime.now(UTC).isoformat()
         with get_db_session(self.db_path) as conn:
             existing = conn.execute(
@@ -2006,13 +2068,22 @@ class MediaRepository:
                 if update_color
                 else existing["color"]
             )
+            try:
+                current_parent = existing["parent_id"]
+            except (KeyError, IndexError):
+                current_parent = None
+            next_parent = (
+                self._resolve_valid_parent_id(conn, parent_id, child_id=collection_id)
+                if update_parent
+                else current_parent
+            )
             conn.execute(
                 """
                 UPDATE source_collections
-                SET name = ?, normalized_name = ?, color = ?, updated_at = ?
+                SET name = ?, normalized_name = ?, color = ?, parent_id = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (next_name, next_norm, next_color, now, collection_id),
+                (next_name, next_norm, next_color, next_parent, now, collection_id),
             )
             if source_ids is not None:
                 conn.execute(
@@ -2085,8 +2156,19 @@ class MediaRepository:
         return self.get_source_collection(collection_id)
 
     def delete_source_collection(self, collection_id: str) -> bool:
-        """Delete a collection folder without deleting any saved sources inside it."""
+        """Delete a collection folder while preserving creators and promoting subfolders."""
         with get_db_session(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT parent_id FROM source_collections WHERE id = ?",
+                (collection_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            parent_id = row["parent_id"]
+            conn.execute(
+                "UPDATE source_collections SET parent_id = ? WHERE parent_id = ?",
+                (parent_id, collection_id),
+            )
             cursor = conn.execute(
                 "DELETE FROM source_collections WHERE id = ?", (collection_id,)
             )
