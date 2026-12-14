@@ -1,6 +1,6 @@
-# XakuMedia v2.2.0 — Accelerated Rust Core, Universal Scan Cache & Portable Backup
+# XakuMedia v2.3.0 — Smart Collections Deduplication, HEVC Previews & Nested Folders
 
-**Release Date:** December 9, 2026  
+**Release Date:** December 15, 2026  
 **Maintainer:** Xakuraii (`XAKURAII`)  
 **Target Platform:** Windows 11 / Windows 10 (64-bit)  
 **License:** MIT License
@@ -9,57 +9,54 @@
 
 ## 1. Executive Summary
 
-**XakuMedia v2.2.0** delivers **Cross-Device Portable Backup & Restore**, a much faster **Rust multi-part & parallel stream download core**, a **Universal Scan Cache** across all scans, **real-time Saved Source avatar refresh**, and **X / YouTube / Unicode discovery fixes** on top of the **v2.1.0** Favorites & Chrome TLS session-safe core.
+**XakuMedia v2.3.0** introduces **Smart Collections** (local Rust + FFmpeg media deduplication, NTFS hard links, `Recover Storage`, and cross-device manifests), **Nested Collection Folders** across Saved Sources & Favorites, **Download Library sorting & Saved Source avatar previews**, **HEVC local video preview fallback**, **Google Search SEO upgrades** on the public landing page, and **per-version `dist-package/v<version>/` packaging isolation**.
 
 ---
 
-## 2. What Changed in v2.2.0
+## 2. What Changed in v2.3.0
 
-### Cross-Device Portable Database & Scan Cache Backup / Restore (`db/backup.py`, `SettingsView.tsx`, `dispatcher.py`)
-- **Seamless Device Migration:** Added **Settings → Portable Database Backup & Restore** exporting **Saved Sources** (deterministic cross-device IDs via `stable_id("source", ...)`), **Favorites**, **Scan Cache (`favorite_scan_cache`)** including settled downloaded/skipped keys folded from `xakumedia-library.json`, **portable preferences**, **sanitized non-secret headers**, and recent scan history summaries to a single JSON file (`xakumedia-backup-*.json`).
-- **Safe & Lightweight:** Never exports or overwrites media files, local download paths (`download_dir`), browser cookie sessions (`cookie_profiles`), or auth tokens.
-- **Merge & Replace Restore:** Supports **Merge (Recommended)** (deduplicating URL variants such as `twitter.com` vs `x.com`, unioning tags, preserving favorites, and preferring `settled` cache state) and **Replace**, then reloads runtime preferences and prefetches missing source avatars.
+### Smart Collections — Local Rust + FFmpeg Media Deduplication (`engine-rs/src/media_analysis/`, `backend/src/xakumedia/smart_collections/`, `db/schema.py` V11)
+- **Unified Cross-Platform Creator Archives:** Combine downloaded folders from Facebook, Instagram, TikTok, X, YouTube, and web sources into `Collections/<Creator Name>/{images/,videos/,collection.json,fingerprints.json,review_history.json}` using **NTFS Hard Links** (default, 0 extra bytes), safe **Copy**, or explicit **Move** without altering Scan Media, Downloads, or Download Library manifests.
+- **Calibrated High-Precision Detection (`SC_ALGO_VERSION = 2`):** Combines 128 KB streaming BLAKE3 exact hashing, `64×64` 16-block windowed luminance SSIM + 256-bit PDQ DCT + 5-region crop + dihedral rotation verification for photos (`1.000` precision/recall), and FFmpeg `12×12` patch-SSIM + color histogram temporal alignment for videos (`exact`, `visual`, `partial_overlap` >= 2.5s), eliminating coincidental same-duration / same-room selfie false positives.
+- **Skip-Aware & Incremental Full-Collection Matching:** Excludes `xakumedia-library.json` `status == "skipped"` files automatically, indexes imported collection items immediately so incremental `New Scan`s check new items against all existing collection media as well as new items across platforms, and integrates metadata + fingerprints cleanly into `db/backup.py`.
 
-### Accelerated Rust Download Engine (`engine-rs/src/transfer.rs`, `engine-rs/src/security.rs`, `downloader/manager.py`)
-- **4-Part Parallel Range & Parallel Dual-Stream Transfers:** Added segmented 4-part concurrent Range fetching for large unlimited transfers (`>= 8 MB`, `200 OK` + `Accept-Ranges: bytes`) and concurrent video+audio fetching in `DownloadManager`.
-- **Keep Rust Active Under Speed Limits & Tune Throughput:** Enabled `NativeRustTransferClient` across both unlimited and rate-limited downloads, enlarged chunk sizes to `1 MB`, enabled `tcp_nodelay`, `tcp_keepalive`, and `pool_max_idle_per_host(64)`, raised static CDN per-host limits, and added faster stall & `< 2 KB/s` zombie connection abort+resume.
+### Local HEVC Video Previews (`desktop/main/index.ts`, `server/dispatcher.py`, `LocalMediaPreview.tsx`, `App.tsx`)
+- Fixed `prepare_playable_preview_handler` parameter wiring (`source_path` + `file_path`) and added automatic thumbnail poster extraction + on-demand FFmpeg H.264 preview transcoding whenever Chromium hits HEVC/ByteVC1/unsupported streams or `videoWidth === 0`.
 
-### Universal Scan Cache & Real-Time Saved Source Avatars (`repository.py`, `scanning/manager.py`, `avatars.py`, `SavedSourcesView.tsx`, `BulkScanView.tsx`)
-- **Universal Warm Scan Cache:** Every scan (`only_new=False` or `only_new=True`) now records `favorite_scan_cache` entries in SQLite so `Only New` scans skip already-downloaded and skipped items cleanly on repeat scans, while normal scans continue returning everything and Facebook/Instagram session safety limits remain untouched.
-- **Instant Avatar Updates:** Added `Cache-Control: no-cache` on `media-loader://` responses, `?v=<updated_at>` cache-busters on `SourceAvatar` / preview lightbox images, non-blocking `save_source` avatar caching with stale-cache invalidation, optimistic UI updates, and live `source:updated` push events.
+### Nested Collection Folders & Download Library Improvements (`SavedSourcesView.tsx`, `DownloadLibraryView.tsx`, `CollectionArchiveGrid.tsx`)
+- **Multi-Folder Collections:** Create collection folders across Saved Sources and Favorites and wrap multiple child folders directly inside a collection modal.
+- **Download Library Sorting & Avatars:** Sort platforms, creator folders, and files by date or character ascending/descending, and display + preview Saved Source profile avatars across creator folders.
 
-### X, YouTube & Unicode Fixes (`providers/platforms/x.py`, `providers/ytdlp.py`, `providers/base.py`, `utils.ts`)
-- Restored X (Twitter) scanning reliability, fixed YouTube video & Shorts stream selection so real video+audio streams download instead of single-frame audio artifacts, and improved international/Unicode (CJK) creator handle & URL decoding.
-
-### Workspace & Scripts Cleanup (`scripts/`, `package.json`)
-- Removed unused milestone benchmark script `scripts/benchmark_engine.py` and dead `scripts/generate_icons.py` references, upgraded `package-prepare.mjs` to self-heal icons from `frontend/public/`, fixed `db-tool.mjs` (`compact`, `raw_url`, `media_item.title`), extended `verify-env.mjs` with `curl_cffi` + Rust checks, and kept `scripts/run.ps1` updated for `v2.2.0`.
+### Public Landing SEO & Versioned Windows Packaging (`frontend/index.html`, `frontend/src/landing/`, `scripts/package-build.mjs`)
+- Added **Smart Collections** to the landing app showcase, upgraded Google Search SEO (`robots.txt`, `site.webmanifest`, Schema.org `SoftwareApplication` + `HowTo` + `FAQPage` JSON-LD, OpenGraph/Twitter tags, dynamic canonical URLs, and semantic `<noscript>` markup), and updated `npm run package:*` to emit clean isolated releases inside `dist-package/v<version>/`.
 
 ---
 
-## 3. Distribution Artifacts (`dist-package/`)
+## 3. Distribution Artifacts (`dist-package/v2.3.0/`)
 
 1. **Windows NSIS Setup Installer:**
-   - File: `dist-package/XakuMedia-Setup-2.2.0.exe` (`184,622,955` bytes / ~176 MiB)
+   - File: `dist-package/v2.3.0/XakuMedia-Setup-2.3.0.exe` (`185,718,561` bytes / ~177 MiB)
    - Features: Standard Windows installation wizard, Start Menu & Desktop shortcuts, uninstaller.
 2. **Windows Portable Executable:**
-   - File: `dist-package/XakuMedia-Portable-2.2.0.exe` (`163,013,241` bytes / ~155 MiB)
+   - File: `dist-package/v2.3.0/XakuMedia-Portable-2.3.0.exe` (`164,009,298` bytes / ~156 MiB)
    - Features: Single-file zero-install executable suitable for portable drives or ad-hoc runs.
 3. **Unpacked Application Bundle:**
-   - Folder: `dist-package/win-unpacked/XakuMedia.exe` (`188,875,776` bytes)
-   - Features: Bundled standalone Electron 33 + Python 3.12 (`curl_cffi 0.16.3`) + `_xaku_native.pyd` / `xakumedia-worker.exe` + FFmpeg/FFprobe binaries.
+   - Folder: `dist-package/v2.3.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes)
+   - Features: Bundled standalone Electron 33 + Python 3.12 + `_xaku_native.pyd` / `xakumedia-worker.exe` + FFmpeg/FFprobe binaries.
 
 ---
 
 ## 4. Verification Summary
 
-- **Rust Native Engine:** `cargo test --manifest-path engine-rs/Cargo.toml` (**5 passed; 0 failed**).
-- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); full `pytest backend/tests` (**365 passed**).
-- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**22 passed**).
-- **Desktop & Packaging:** `npm run build` clean; `npm run test:desktop` and `npm run package:win` verified cleanly.
+- **Rust Native Engine:** `cargo test --manifest-path engine-rs/Cargo.toml` (**8 passed; 0 failed**).
+- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); full `pytest backend/tests` (**377 passed**).
+- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**29 passed**).
+- **Desktop & Packaging:** `npm run build` clean; `npm run test:desktop` and `npm run package:win` verified cleanly into `dist-package/v2.3.0/`.
 
 ---
 
 ## Previous Releases
+- **`v2.2.0` (Dec 9, 2026):** Introduced **Cross-Device Portable Database & Scan Cache Backup / Restore**, **4-Part Range & Parallel Dual-Stream Rust Transfers**, **Universal Scan Cache**, **Real-Time Saved Source Avatar Refresh**, and X / YouTube / Unicode fixes (`184,622,955` bytes Setup / `163,013,241` bytes Portable).
 - **`v2.1.0` (Dec 3, 2026):** Introduced the **Favorites** workflow, sequential **Auto Rescan**, `favorite_scan_cache` (Migration V8), `Only New` toggle, tab-persistent scans, creator-name scan labels, **1-click Delete All**, Facebook `profile.php?id=` canonicalization, and 24h Stories.
 - **`v2.0.1` (Dec 1, 2026):** Session-safety patch introducing Chrome BoringSSL TLS (`curl_cffi chrome136`), checkpoint/429 circuit breaker, zero background/CDN cookie leaks, standalone cross-platform PhotoShelf, H.264/Range playback fixes, TikTok avatar recovery, and unified Facebook folders.
 - **`v2.0.0` (Dec 1, 2026):** Major release introducing hybrid Rust + Python (`_xaku_native.pyd`), multi-account cookie failover, 5-platform story/highlight/album extraction, 60 FPS virtualized grids, folder delete/merge, and chronological naming.

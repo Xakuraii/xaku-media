@@ -42,7 +42,7 @@ XakuMedia enforces strict security boundaries between the three runtime layers:
 
 | Method | Parameters | Return Type | Description |
 | :--- | :--- | :--- | :--- |
-| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "2.2.0"}` | Verifies stdio round-trip communication and engine health. |
+| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "2.3.0"}` | Verifies stdio round-trip communication and engine health. |
 | `system_info` | `{}` | `{"version": str, "python": str, "os": str, "paths": dict}` | Returns engine version, Python runtime path, and OS environment. |
 | `get_ffmpeg_info` | `{}` | `{"installed": bool, "version": str, "ffmpeg_path": str, "ffprobe_path": str}` | Detects local FFmpeg and FFprobe binaries. |
 

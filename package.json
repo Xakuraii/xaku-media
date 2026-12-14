@@ -1,6 +1,6 @@
 {
   "name": "xakumedia",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Local-first Windows Desktop Bulk Media Downloader",
   "private": true,
   "main": "desktop/dist/main.cjs",
@@ -30,10 +30,10 @@
     "db:stats": "node scripts/db-tool.mjs stats",
     "run:ps1": "powershell -ExecutionPolicy Bypass -File .\\scripts\\run.ps1",
     "package:prepare": "node scripts/package-prepare.mjs",
-    "package:dir": "npm run package:prepare && npx --prefix frontend electron-builder --config config/electron-builder.yml --dir",
-    "package:nsis": "npm run package:prepare && npx --prefix frontend electron-builder --config config/electron-builder.yml --win nsis",
-    "package:portable": "npm run package:prepare && npx --prefix frontend electron-builder --config config/electron-builder.yml --win portable",
-    "package:win": "npm run package:prepare && npx --prefix frontend electron-builder --config config/electron-builder.yml --win",
+    "package:dir": "node scripts/package-build.mjs --dir",
+    "package:nsis": "node scripts/package-build.mjs --win nsis",
+    "package:portable": "node scripts/package-build.mjs --win portable",
+    "package:win": "node scripts/package-build.mjs --win",
     "package": "npm run package:win"
   }
 }

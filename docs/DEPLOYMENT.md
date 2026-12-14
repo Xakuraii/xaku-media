@@ -59,41 +59,41 @@ Run the packaging pipeline on a 64-bit Windows machine:
 npm run package:win
 ```
 
-This creates verified distribution assets in `dist-package/`:
+This creates verified distribution assets inside a versioned subfolder `dist-package/v2.3.0/`:
 
 | Asset File | Distribution Format | Verified Size | Description |
 | :--- | :--- | :--- | :--- |
-| `XakuMedia-Setup-2.2.0.exe` | NSIS Windows Setup Wizard | ~176 MB | Desktop shortcuts, Start menu icon, auto-uninstaller |
-| `XakuMedia-Portable-2.2.0.exe` | Single Standalone Binary | ~155 MB | Zero installation, registry-free portable executable |
+| `XakuMedia-Setup-2.3.0.exe` | NSIS Windows Setup Wizard | ~177 MB (`185,718,561` bytes) | Desktop shortcuts, Start menu icon, auto-uninstaller |
+| `XakuMedia-Portable-2.3.0.exe` | Single Standalone Binary | ~156 MB (`164,009,298` bytes) | Zero installation, registry-free portable executable |
 
 ### Publishing via GitHub CLI (`gh`)
 
 ```powershell
-gh release create v2.2.0 `
-  dist-package/XakuMedia-Setup-2.2.0.exe `
-  dist-package/XakuMedia-Portable-2.2.0.exe `
-  --title "XakuMedia v2.2.0 — Fast Rust Core, Universal Scan Cache & Portable Backup" `
+gh release create v2.3.0 `
+  dist-package/v2.3.0/XakuMedia-Setup-2.3.0.exe `
+  dist-package/v2.3.0/XakuMedia-Portable-2.3.0.exe `
+  --title "XakuMedia v2.3.0 — Smart Collections Deduplication, HEVC Previews & Nested Folders" `
   --notes-file docs/RELEASE_NOTES.md
 ```
 
 ### Publishing via GitHub Web Interface
 
 1. Navigate to: `https://github.com/Xakuraii/xaku-media/releases/new`
-2. Set **Tag version:** `v2.2.0` (create tag on publish).
-3. Set **Release title:** `XakuMedia v2.2.0 — Fast Rust Core, Universal Scan Cache & Portable Backup`.
+2. Set **Tag version:** `v2.3.0` (create tag on publish).
+3. Set **Release title:** `XakuMedia v2.3.0 — Smart Collections Deduplication, HEVC Previews & Nested Folders`.
 4. Copy the contents of `docs/RELEASE_NOTES.md` into the release description.
-5. Drag and drop both executables from `dist-package/`:
-   - `XakuMedia-Setup-2.2.0.exe`
-   - `XakuMedia-Portable-2.2.0.exe`
+5. Drag and drop both executables from `dist-package/v2.3.0/`:
+   - `XakuMedia-Setup-2.3.0.exe`
+   - `XakuMedia-Portable-2.3.0.exe`
 6. Click **Publish release**.
 
 ---
 
 ## 4. Release Verification Checklist
 
-- [x] Landing page builds statically without Python dependencies (`npm run build:frontend`).
+- [x] Landing page builds statically without Python dependencies (`npm run build:frontend`) with `robots.txt`, `site.webmanifest`, JSON-LD Schema.org metadata, and `<noscript>` SEO fallback.
 - [x] TypeScript compiler passes without errors (`npm run typecheck`).
 - [x] Desktop smoke test verifies unchanged Electron application behavior (`npm run test:desktop`).
-- [x] Landing page provides verified download links pointing directly to `v2.2.0` release assets.
+- [x] Landing page provides verified download links pointing directly to `v2.3.0` release assets.
 - [x] Unused placeholder directories in `frontend/src` removed.
 - [x] `vercel.json` files removed for clean manual deployments.
