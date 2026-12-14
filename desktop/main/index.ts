@@ -81,6 +81,21 @@ function syncThemePreference(rawTheme: unknown): void {
     // Best-effort cache write
   }
   const bg = resolveThemePreferenceIsDark(rawTheme) ? "#0b0c10" : "#f4f5f7";
+  if (method === "smart_collections:progress") {
+    const colId = typeof params?.collection_id === "string" ? params.collection_id : null;
+    const status = typeof params?.status === "string" ? params.status : "";
+    if (colId && status === "running") {
+      pendingProgressUpdates.set(`sc:${colId}`, { method, params });
+      if (!progressFlushTimer) {
+        progressFlushTimer = setTimeout(flushProgressUpdates, 100);
+      }
+      return;
+    }
+    if (colId) {
+      pendingProgressUpdates.delete(`sc:${colId}`);
+    }
+  }
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setBackgroundColor(bg);
   }
@@ -436,7 +451,22 @@ function notifyLibraryChanged(): void {
   if (libraryNotifyTimer) clearTimeout(libraryNotifyTimer);
   libraryNotifyTimer = setTimeout(() => {
     libraryNotifyTimer = null;
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (method === "smart_collections:progress") {
+    const colId = typeof params?.collection_id === "string" ? params.collection_id : null;
+    const status = typeof params?.status === "string" ? params.status : "";
+    if (colId && status === "running") {
+      pendingProgressUpdates.set(`sc:${colId}`, { method, params });
+      if (!progressFlushTimer) {
+        progressFlushTimer = setTimeout(flushProgressUpdates, 100);
+      }
+      return;
+    }
+    if (colId) {
+      pendingProgressUpdates.delete(`sc:${colId}`);
+    }
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("library:changed");
     }
   }, 900);
@@ -517,6 +547,21 @@ pythonBridge.onNotification((method, params) => {
     if (taskId) {
       pendingProgressUpdates.delete(`download:progress:${taskId}`);
       pendingProgressUpdates.delete(`download_progress:${taskId}`);
+    }
+  }
+
+  if (method === "smart_collections:progress") {
+    const colId = typeof params?.collection_id === "string" ? params.collection_id : null;
+    const status = typeof params?.status === "string" ? params.status : "";
+    if (colId && status === "running") {
+      pendingProgressUpdates.set(`sc:${colId}`, { method, params });
+      if (!progressFlushTimer) {
+        progressFlushTimer = setTimeout(flushProgressUpdates, 100);
+      }
+      return;
+    }
+    if (colId) {
+      pendingProgressUpdates.delete(`sc:${colId}`);
     }
   }
 
@@ -1499,6 +1544,119 @@ function safeHttpsUrl(raw: unknown): string | null {
 
   ipcMain.handle("python:importDatabaseBackup", async (_event, params: any) => {
     const res = await pythonBridge.sendRequest("import_database_backup", params, 60000);
+    notifyLibraryChanged();
+    return res;
+  });
+
+  // Smart Collections IPC handlers
+  ipcMain.handle("python:scListCollections", async () => {
+    return pythonBridge.sendRequest("sc_list_collections", {});
+  });
+  ipcMain.handle("python:scGetCollection", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_get_collection", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scCreateCollection", async (_event, params: any) => {
+    return pythonBridge.sendRequest("sc_create_collection", params);
+  });
+  ipcMain.handle("python:scUpdateSources", async (_event, params: any) => {
+    return pythonBridge.sendRequest("sc_update_sources", params);
+  });
+  ipcMain.handle(
+    "python:scRenameCollection",
+    async (_event, collectionId: string, newName: string) => {
+      const res = await pythonBridge.sendRequest("sc_rename_collection", {
+        collection_id: collectionId,
+        new_name: newName,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+  ipcMain.handle("python:scUpdateSettings", async (_event, params: any) => {
+    return pythonBridge.sendRequest("sc_update_settings", params);
+  });
+  ipcMain.handle(
+    "python:scDeleteCollection",
+    async (_event, collectionId: string, deleteFiles = false) => {
+      const res = await pythonBridge.sendRequest("sc_delete_collection", {
+        collection_id: collectionId,
+        delete_files: deleteFiles,
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+  ipcMain.handle("python:scDiscoverCollections", async () => {
+    return pythonBridge.sendRequest("sc_discover_collections", {}, 60000);
+  });
+  ipcMain.handle("python:scSyncManifests", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_sync_manifests", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scRebuildFromManifest", async (_event, folderPath: string) => {
+    return pythonBridge.sendRequest("sc_rebuild_from_manifest", { folder_path: folderPath }, 60000);
+  });
+  ipcMain.handle("python:scStartScan", async (_event, params: any) => {
+    return pythonBridge.sendRequest("sc_start_scan", params);
+  });
+  ipcMain.handle("python:scPauseScan", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_pause_scan", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scResumeScan", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_resume_scan", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scCancelScan", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_cancel_scan", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scGetScanStatus", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_get_scan_status", { collection_id: collectionId });
+  });
+  ipcMain.handle(
+    "python:scListDuplicateGroups",
+    async (_event, collectionId: string, status?: string) => {
+      return pythonBridge.sendRequest("sc_list_duplicate_groups", {
+        collection_id: collectionId,
+        status,
+      });
+    }
+  );
+  ipcMain.handle(
+    "python:scUpdateGroupSelection",
+    async (_event, groupId: string, selectedKeeperIds: string[]) => {
+      return pythonBridge.sendRequest("sc_update_group_selection", {
+        group_id: groupId,
+        selected_keeper_ids: selectedKeeperIds,
+      });
+    }
+  );
+  ipcMain.handle("python:scResolveReviewGroup", async (_event, params: any) => {
+    const res = await pythonBridge.sendRequest("sc_resolve_review_group", params, 60000);
+    notifyLibraryChanged();
+    return res;
+  });
+  ipcMain.handle("python:scListCollectionItems", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_list_collection_items", {
+      collection_id: collectionId,
+    });
+  });
+  ipcMain.handle("python:scListFailedAssets", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_list_failed_assets", { collection_id: collectionId });
+  });
+  ipcMain.handle("python:scPlanStorageRecovery", async (_event, collectionId: string) => {
+    return pythonBridge.sendRequest("sc_plan_storage_recovery", {
+      collection_id: collectionId,
+    });
+  });
+  ipcMain.handle("python:scExecuteStorageRecovery", async (_event, params: any) => {
+    const res = await pythonBridge.sendRequest("sc_execute_storage_recovery", params, 60000);
+    notifyLibraryChanged();
+    return res;
+  });
+  ipcMain.handle("python:scUndoStorageRecovery", async (_event, operationId: string) => {
+    const res = await pythonBridge.sendRequest(
+      "sc_undo_storage_recovery",
+      { operation_id: operationId },
+      60000
+    );
     notifyLibraryChanged();
     return res;
   });

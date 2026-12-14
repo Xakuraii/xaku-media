@@ -655,6 +655,183 @@ export interface RecoverySummary {
   message: string;
 }
 
+export interface SmartCollectionSourceRecord {
+  id: string;
+  collection_id: string;
+  platform: string;
+  source_name: string;
+  relative_path: string;
+  status: "active" | "missing" | string;
+  file_count: number;
+  total_bytes: number;
+  added_at: string;
+}
+
+export interface SmartCollectionSummary {
+  id: string;
+  name: string;
+  folder_name: string;
+  folder_path: string;
+  thumbnail_path?: string | null;
+  storage_mode: "hardlink" | "copy" | "move";
+  image_counter: number;
+  video_counter: number;
+  manifest_revision: number;
+  last_scan_at?: string | null;
+  last_scan_status?: string | null;
+  recovered_bytes_actual: number;
+  excluded_duplicate_bytes: number;
+  photos_count: number;
+  videos_count: number;
+  approved_count: number;
+  collection_size_bytes: number;
+  additional_physical_bytes: number;
+  indexed_count: number;
+  pending_review_count: number;
+  failed_count: number;
+  linked_sources: SmartCollectionSourceRecord[];
+  linked_platforms: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SmartDuplicateMemberRecord {
+  group_id: string;
+  asset_id: string;
+  is_existing_collection: boolean;
+  similarity_score: number;
+  match_kind: "exact" | "visual" | "partial_overlap" | string;
+  match_reason: string;
+  overlap_seconds?: number | null;
+  overlap_coverage?: number | null;
+  quality_score: number;
+  quality_notes: string;
+  decision: string;
+  platform: string;
+  relative_path: string;
+  absolute_path?: string | null;
+  filename: string;
+  media_type: "image" | "video";
+  file_size: number;
+  width?: number | null;
+  height?: number | null;
+  duration_seconds?: number | null;
+  fps?: number | null;
+  bitrate_bps?: number | null;
+  has_audio: boolean;
+  sharpness_score?: number | null;
+  is_recommended: boolean;
+}
+
+export interface SmartDuplicateGroupRecord {
+  id: string;
+  collection_id: string;
+  scan_id?: string | null;
+  media_type: "image" | "video";
+  match_kind: "exact" | "visual" | "partial_overlap" | string;
+  status: "pending" | "resolved" | string;
+  recommended_asset_id?: string | null;
+  recommendation_reason?: string | null;
+  confidence: number;
+  summary_reason?: string | null;
+  selected_keeper_ids: string[];
+  members: SmartDuplicateMemberRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SmartCollectionItemRecord {
+  id: string;
+  collection_id: string;
+  asset_id: string;
+  source_relative_path: string;
+  source_platform: string;
+  collection_relative_path: string;
+  absolute_path?: string | null;
+  media_type: "image" | "video";
+  filename: string;
+  file_size: number;
+  storage_mode_used: "hardlink" | "copy" | "move";
+  exact_blake3: string;
+  status: string;
+  width?: number | null;
+  height?: number | null;
+  duration_seconds?: number | null;
+  imported_at: string;
+  updated_at: string;
+}
+
+export interface SmartMediaAssetRecord {
+  id: string;
+  collection_id: string;
+  origin: "source" | "collection";
+  platform: string;
+  relative_path: string;
+  absolute_path?: string | null;
+  filename: string;
+  media_type: "image" | "video";
+  extension: string;
+  file_size: number;
+  analysis_status: string;
+  analysis_error?: string | null;
+  last_analyzed_at?: string | null;
+}
+
+export interface SmartScanSessionRecord {
+  id: string;
+  collection_id: string;
+  scan_type: "initial" | "incremental";
+  status: string;
+  phase: string;
+  discovered_files: number;
+  previously_indexed: number;
+  reused_fingerprints: number;
+  newly_analyzed: number;
+  remaining_files: number;
+  duplicate_candidates: number;
+  duplicate_groups: number;
+  unique_auto_imported: number;
+  failed_files: number;
+  elapsed_seconds: number;
+  eta_seconds?: number | null;
+  error_message?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface SmartStorageRecoveryCandidate {
+  asset_id: string;
+  platform: string;
+  source_relative_path: string;
+  source_absolute_path: string;
+  retained_collection_path: string;
+  retained_absolute_path: string;
+  file_size: number;
+  nlink_count: number;
+  reclaimable_physical_bytes: number;
+  reason: string;
+}
+
+export interface SmartStorageRecoveryPlan {
+  collection_id: string;
+  collection_name: string;
+  candidates: SmartStorageRecoveryCandidate[];
+  total_logical_bytes: number;
+  estimated_physical_bytes: number;
+  hardlinked_shared_count: number;
+}
+
+export interface SmartStorageRecoveryResult {
+  operation_id?: string | null;
+  removed_count: number;
+  skipped_count: number;
+  logical_bytes_removed: number;
+  actual_physical_bytes_reclaimed: number;
+  method: "recycle_bin" | "quarantine";
+  can_undo: boolean;
+  errors: string[];
+}
+
 export interface DatabaseBackupInfo {
   backup_version: number;
   schema_version: number;
@@ -668,6 +845,12 @@ export interface DatabaseBackupInfo {
   scan_history: number;
   portable_preferences: number;
   domain_headers: number;
+  includes_media_files?: boolean;
+  smart_collections?: number;
+  smart_collection_items?: number;
+  smart_fingerprints?: number;
+  smart_review_decisions?: number;
+  smart_pending_reviews?: number;
 }
 
 export interface DatabaseBackupExportResult {
@@ -682,6 +865,10 @@ export interface DatabaseBackupExportResult {
     preferences: number;
     domain_headers: number;
     scan_history: number;
+    smart_collections?: number;
+    smart_collection_items?: number;
+    smart_fingerprints?: number;
+    smart_review_decisions?: number;
   };
 }
 
@@ -697,6 +884,10 @@ export interface DatabaseBackupImportResult {
     preferences: number;
     domain_headers: number;
     scan_history: number;
+    smart_collections?: number;
+    smart_collection_items?: number;
+    smart_fingerprints?: number;
+    smart_review_decisions?: number;
   };
 }
 
@@ -1360,6 +1551,90 @@ export interface DesktopApi {
    * Open an existing verified local media file in the system default media player.
    */
   openMediaExternally?: (targetPath: string) => Promise<boolean>;
+
+  // Smart Collections API
+  scListCollections?: () => Promise<{ collections: SmartCollectionSummary[] }>;
+  scGetCollection?: (collectionId: string) => Promise<{ collection: SmartCollectionSummary }>;
+  scCreateCollection?: (params: {
+    name: string;
+    source_folders: Array<{ platform: string; source_name: string; relative_path: string }>;
+    storage_mode?: "hardlink" | "copy" | "move";
+  }) => Promise<{ collection: SmartCollectionSummary }>;
+  scUpdateSources?: (params: {
+    collection_id: string;
+    add_sources?: Array<{ platform: string; source_name: string; relative_path: string }>;
+    remove_source_ids?: string[];
+    relink_map?: Record<string, { relative_path: string; source_name?: string; platform?: string }>;
+  }) => Promise<{ collection: SmartCollectionSummary }>;
+  scRenameCollection?: (
+    collectionId: string,
+    newName: string
+  ) => Promise<{ collection: SmartCollectionSummary }>;
+  scUpdateSettings?: (params: {
+    collection_id: string;
+    storage_mode?: "hardlink" | "copy" | "move";
+    thumbnail_path?: string | null;
+  }) => Promise<{ collection: SmartCollectionSummary }>;
+  scDeleteCollection?: (
+    collectionId: string,
+    deleteFiles?: boolean
+  ) => Promise<{ deleted: boolean; collection_id: string }>;
+  scDiscoverCollections?: () => Promise<{
+    restored: SmartCollectionSummary[];
+    collections: SmartCollectionSummary[];
+  }>;
+  scSyncManifests?: (collectionId: string) => Promise<Record<string, unknown>>;
+  scRebuildFromManifest?: (
+    folderPath: string
+  ) => Promise<{ collection: SmartCollectionSummary | null }>;
+  scStartScan?: (params: {
+    collection_id: string;
+    retry_failed_only?: boolean;
+    force_reanalyze?: boolean;
+  }) => Promise<{ session: SmartScanSessionRecord }>;
+  scPauseScan?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;
+  scResumeScan?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;
+  scCancelScan?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;
+  scGetScanStatus?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;
+  scListDuplicateGroups?: (
+    collectionId: string,
+    status?: string
+  ) => Promise<{ groups: SmartDuplicateGroupRecord[] }>;
+  scUpdateGroupSelection?: (
+    groupId: string,
+    selectedKeeperIds: string[]
+  ) => Promise<{ updated: boolean }>;
+  scResolveReviewGroup?: (params: {
+    collection_id: string;
+    group_id: string;
+    action: string;
+    keeper_asset_ids?: string[];
+  }) => Promise<{
+    status: string;
+    group_id: string;
+    imported_count?: number;
+    kept_ids?: string[];
+  }>;
+  scListCollectionItems?: (
+    collectionId: string
+  ) => Promise<{ items: SmartCollectionItemRecord[] }>;
+  scListFailedAssets?: (
+    collectionId: string
+  ) => Promise<{ assets: SmartMediaAssetRecord[] }>;
+  scPlanStorageRecovery?: (
+    collectionId: string
+  ) => Promise<{ plan: SmartStorageRecoveryPlan }>;
+  scExecuteStorageRecovery?: (params: {
+    collection_id: string;
+    asset_ids?: string[];
+    method?: "recycle_bin" | "quarantine";
+  }) => Promise<{ result: SmartStorageRecoveryResult }>;
+  scUndoStorageRecovery?: (
+    operationId: string
+  ) => Promise<{ restored: number; errors: string[] }>;
+  onSmartCollectionsProgress?: (
+    callback: (session: SmartScanSessionRecord) => void
+  ) => () => void;
 }
 
 export interface AppPreferences {

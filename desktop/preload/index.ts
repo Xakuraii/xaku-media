@@ -53,6 +53,7 @@ import type {
   ScanProgressEventPayload,
   ScanStartedPayload,
   SetDownloadConcurrencyResult,
+  SmartScanSessionRecord,
   SourceCollectionRecord,
   SkipMediaItemsResult,
   StartBatchDownloadResult,
@@ -671,6 +672,62 @@ const api: DesktopApi = {
   },
   openMediaExternally: async (targetPath: string): Promise<boolean> => {
     return ipcRenderer.invoke("app:openMediaExternally", targetPath);
+  },
+  scListCollections: async () => ipcRenderer.invoke("python:scListCollections"),
+  scGetCollection: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scGetCollection", collectionId),
+  scCreateCollection: async (params) => ipcRenderer.invoke("python:scCreateCollection", params),
+  scUpdateSources: async (params) => ipcRenderer.invoke("python:scUpdateSources", params),
+  scRenameCollection: async (collectionId: string, newName: string) =>
+    ipcRenderer.invoke("python:scRenameCollection", collectionId, newName),
+  scUpdateSettings: async (params) => ipcRenderer.invoke("python:scUpdateSettings", params),
+  scDeleteCollection: async (collectionId: string, deleteFiles = false) =>
+    ipcRenderer.invoke("python:scDeleteCollection", collectionId, deleteFiles),
+  scDiscoverCollections: async () => ipcRenderer.invoke("python:scDiscoverCollections"),
+  scSyncManifests: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scSyncManifests", collectionId),
+  scRebuildFromManifest: async (folderPath: string) =>
+    ipcRenderer.invoke("python:scRebuildFromManifest", folderPath),
+  scStartScan: async (params) => ipcRenderer.invoke("python:scStartScan", params),
+  scPauseScan: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scPauseScan", collectionId),
+  scResumeScan: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scResumeScan", collectionId),
+  scCancelScan: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scCancelScan", collectionId),
+  scGetScanStatus: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scGetScanStatus", collectionId),
+  scListDuplicateGroups: async (collectionId: string, status?: string) =>
+    ipcRenderer.invoke("python:scListDuplicateGroups", collectionId, status),
+  scUpdateGroupSelection: async (groupId: string, selectedKeeperIds: string[]) =>
+    ipcRenderer.invoke("python:scUpdateGroupSelection", groupId, selectedKeeperIds),
+  scResolveReviewGroup: async (params) =>
+    ipcRenderer.invoke("python:scResolveReviewGroup", params),
+  scListCollectionItems: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scListCollectionItems", collectionId),
+  scListFailedAssets: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scListFailedAssets", collectionId),
+  scPlanStorageRecovery: async (collectionId: string) =>
+    ipcRenderer.invoke("python:scPlanStorageRecovery", collectionId),
+  scExecuteStorageRecovery: async (params) =>
+    ipcRenderer.invoke("python:scExecuteStorageRecovery", params),
+  scUndoStorageRecovery: async (operationId: string) =>
+    ipcRenderer.invoke("python:scUndoStorageRecovery", operationId),
+  onSmartCollectionsProgress: (
+    callback: (session: SmartScanSessionRecord) => void
+  ): (() => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      session: SmartScanSessionRecord
+    ) => {
+      if (session && session.collection_id) {
+        callback(session);
+      }
+    };
+    ipcRenderer.on("smart_collections:progress", handler);
+    return () => {
+      ipcRenderer.removeListener("smart_collections:progress", handler);
+    };
   },
 };
 

@@ -1431,3 +1431,7 @@ class RpcDispatcher:
         self.register("delete_library_user_folder", delete_library_user_folder_handler)
         self.register("merge_library_user_folders", merge_library_user_folders_handler)
 
+        from ..smart_collections.rpc import register_smart_collections_handlers
+
+        register_smart_collections_handlers(self)
+

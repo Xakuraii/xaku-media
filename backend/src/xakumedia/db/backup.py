@@ -137,6 +137,10 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         pref_rows = conn.execute("SELECT key FROM app_preferences").fetchall()
         header_rows = conn.execute("SELECT domain, headers_json FROM domain_headers").fetchall()
 
+        from ..smart_collections.backup_sync import collect_smart_collections_backup_counts
+
+        sc_counts = collect_smart_collections_backup_counts(conn)
+
     portable_prefs = sum(1 for r in pref_rows if _is_portable_pref_key(str(r["key"])))
     portable_headers = 0
     for row in header_rows:
@@ -160,6 +164,8 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         "scan_history": int(history_row["total"] or 0),
         "portable_preferences": portable_prefs,
         "domain_headers": portable_headers,
+        "includes_media_files": False,
+        **sc_counts,
     }
 
 
@@ -295,6 +301,9 @@ def build_portable_backup(
             )
 
         pref_rows = conn.execute("SELECT key, value FROM app_preferences").fetchall()
+        from ..smart_collections.backup_sync import export_smart_collections_payload
+
+        sc_payload = export_smart_collections_payload(conn)
         portable_prefs: dict[str, Any] = {}
         for row in pref_rows:
             k = str(row["key"] or "")
@@ -394,6 +403,10 @@ def build_portable_backup(
         except Exception as exc:
             logger.debug(f"Manifest cache folding skipped during backup export: {exc}")
 
+    sc_col_cnt = len(sc_payload.get("collections") or []) if sc_payload else 0
+    sc_item_cnt = len(sc_payload.get("items") or []) if sc_payload else 0
+    sc_fp_cnt = len(sc_payload.get("fingerprints") or []) if sc_payload else 0
+    sc_dec_cnt = len(sc_payload.get("review_decisions") or []) if sc_payload else 0
     counts = {
         "saved_sources": len(saved_sources),
         "favorites": sum(1 for s in saved_sources if s.get("is_favorite")),
@@ -402,12 +415,17 @@ def build_portable_backup(
         "preferences": len(portable_prefs),
         "domain_headers": len(sanitized_headers),
         "scan_history": len(scan_history),
+        "smart_collections": sc_col_cnt,
+        "smart_collection_items": sc_item_cnt,
+        "smart_fingerprints": sc_fp_cnt,
+        "smart_review_decisions": sc_dec_cnt,
     }
     return {
         "format": BACKUP_FORMAT,
         "version": BACKUP_VERSION,
         "app_version": __version__,
         "exported_at": now_iso,
+        "includes_media_files": False,
         "counts": counts,
         "data": {
             "saved_sources": saved_sources,
@@ -416,6 +434,7 @@ def build_portable_backup(
             "preferences": portable_prefs,
             "domain_headers": sanitized_headers,
             "scan_history": scan_history,
+            "smart_collections": sc_payload,
         },
     }
 
@@ -507,6 +526,7 @@ def import_portable_backup(
     incoming_prefs = data.get("preferences") or {}
     incoming_headers = data.get("domain_headers") or {}
     incoming_history = data.get("scan_history") or []
+    incoming_sc = data.get("smart_collections") or {}
 
     if (
         not isinstance(incoming_sources, list)
@@ -956,10 +976,18 @@ def import_portable_backup(
                 )
                 restored_history += 1
 
+        from ..smart_collections.backup_sync import import_smart_collections_payload
+
+        sc_restored = import_smart_collections_payload(conn, incoming_sc, mode=normalized_mode)
+
     # Reload runtime configuration & clear cached domain headers after commit
     with repo._auth_cache_lock:
         repo._domain_headers_cache = None
     repo.load_saved_preferences()
+
+    from ..smart_collections.backup_sync import reconcile_smart_collections_after_restore
+
+    reconcile_smart_collections_after_restore(repo.db_path)
 
     try:
         prefetch_missing_avatars_async(repo.list_saved_sources(), max_count=80, repository=repo)
@@ -978,5 +1006,6 @@ def import_portable_backup(
             "preferences": restored_prefs,
             "domain_headers": restored_headers,
             "scan_history": restored_history,
+            **sc_restored,
         },
     }
