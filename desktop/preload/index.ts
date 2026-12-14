@@ -569,6 +569,7 @@ const api: DesktopApi = {
     source_ids?: string[];
     color?: string | null;
     parent_id?: string | null;
+    child_ids?: string[];
     merge_if_exists?: boolean;
   }): Promise<{ collection: SourceCollectionRecord }> => {
     return ipcRenderer.invoke("python:createSourceCollection", params);
@@ -579,6 +580,7 @@ const api: DesktopApi = {
     color?: string | null;
     parent_id?: string | null;
     source_ids?: string[];
+    child_ids?: string[];
   }): Promise<{ collection: SourceCollectionRecord | null }> => {
     return ipcRenderer.invoke("python:updateSourceCollection", params);
   },

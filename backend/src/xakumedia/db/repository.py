@@ -1933,6 +1933,51 @@ class MediaRepository:
             depth += 1
         return cleaned
 
+    def _assign_child_collections(
+        self,
+        conn: sqlite3.Connection,
+        parent_id: str,
+        child_ids: list[str],
+        *,
+        sync_exact: bool,
+        now: str,
+    ) -> None:
+        unique_children = [
+            str(cid).strip() for cid in dict.fromkeys(child_ids) if str(cid).strip()
+        ]
+        valid_children: list[str] = []
+        for cid in unique_children:
+            row = conn.execute(
+                "SELECT id FROM source_collections WHERE id = ?", (cid,)
+            ).fetchone()
+            if row is None:
+                continue
+            self._resolve_valid_parent_id(conn, parent_id, child_id=cid)
+            valid_children.append(cid)
+
+        if sync_exact:
+            if valid_children:
+                placeholders = ",".join("?" for _ in valid_children)
+                conn.execute(
+                    f"UPDATE source_collections SET parent_id = NULL, updated_at = ? "
+                    f"WHERE parent_id = ? AND id NOT IN ({placeholders})",
+                    [now, parent_id, *valid_children],
+                )
+            else:
+                conn.execute(
+                    "UPDATE source_collections SET parent_id = NULL, updated_at = ? "
+                    "WHERE parent_id = ?",
+                    (now, parent_id),
+                )
+
+        if valid_children:
+            placeholders = ",".join("?" for _ in valid_children)
+            conn.execute(
+                f"UPDATE source_collections SET parent_id = ?, updated_at = ? "
+                f"WHERE id IN ({placeholders})",
+                [parent_id, now, *valid_children],
+            )
+
     def create_source_collection(
         self,
         name: str,
@@ -1940,9 +1985,10 @@ class MediaRepository:
         color: str | None = None,
         *,
         parent_id: str | None = None,
+        child_ids: list[str] | None = None,
         merge_if_exists: bool = False,
     ) -> Any:
-        """Create a named collection folder and attach optional member source IDs."""
+        """Create a named collection folder and attach optional creators & subfolders."""
         from ..utils.stable_ids import stable_id
 
         display_name = " ".join((name or "").strip().split())
@@ -1992,6 +2038,10 @@ class MediaRepository:
                         "UPDATE source_collections SET updated_at = ? WHERE id = ?",
                         (now, target_id),
                     )
+                if child_ids:
+                    self._assign_child_collections(
+                        conn, target_id, list(child_ids), sync_exact=False, now=now
+                    )
             else:
                 target_id = stable_id("collection", norm_name)
                 if conn.execute(
@@ -2022,6 +2072,10 @@ class MediaRepository:
                         "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
                         (target_id, sid, pos, now),
                     )
+                if child_ids:
+                    self._assign_child_collections(
+                        conn, target_id, list(child_ids), sync_exact=False, now=now
+                    )
         created = self.get_source_collection(target_id)
         if created is None:
             raise DatabaseError("Failed to read created source collection.")
@@ -2037,8 +2091,9 @@ class MediaRepository:
         parent_id: str | None = None,
         update_parent: bool = False,
         source_ids: list[str] | None = None,
+        child_ids: list[str] | None = None,
     ) -> Any | None:
-        """Rename, recolor, move under a parent folder, or replace members."""
+        """Rename, recolor, move, or update creator members & nested subfolders."""
         now = datetime.now(UTC).isoformat()
         with get_db_session(self.db_path) as conn:
             existing = conn.execute(
@@ -2097,6 +2152,10 @@ class MediaRepository:
                         "(collection_id, source_id, position, added_at) VALUES (?, ?, ?, ?)",
                         (collection_id, sid, pos, now),
                     )
+            if child_ids is not None:
+                self._assign_child_collections(
+                    conn, collection_id, list(child_ids), sync_exact=True, now=now
+                )
         return self.get_source_collection(collection_id)
 
     def add_sources_to_collection(

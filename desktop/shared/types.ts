@@ -1258,11 +1258,12 @@ export interface DesktopApi {
     source_ids?: string[];
     color?: string | null;
     parent_id?: string | null;
+    child_ids?: string[];
     merge_if_exists?: boolean;
   }) => Promise<{ collection: SourceCollectionRecord }>;
 
   /**
-   * Rename, recolor, move under a parent folder, or replace members of a source collection folder.
+   * Rename, recolor, move, or update creator members & nested subfolders.
    */
   updateSourceCollection?: (params: {
     collection_id: string;
@@ -1270,6 +1271,7 @@ export interface DesktopApi {
     color?: string | null;
     parent_id?: string | null;
     source_ids?: string[];
+    child_ids?: string[];
   }) => Promise<{ collection: SourceCollectionRecord | null }>;
 
   /**

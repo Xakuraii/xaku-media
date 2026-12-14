@@ -45,7 +45,7 @@ import {
   formatSourceAuthorHandle,
   getCollectionBreadcrumb,
   getCollectionColorPreset,
-  getInvalidParentIds,
+  getEligibleSubfolderOptions,
   groupSourcesByPlatform,
   type CollectionTreeNode,
   type PlatformCategory,
@@ -203,6 +203,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
   const [collectionNameInput, setCollectionNameInput] = useState<string>("");
   const [collectionColorInput, setCollectionColorInput] = useState<string>("amber");
   const [collectionParentInput, setCollectionParentInput] = useState<string>("");
+  const [collectionChildIdsInput, setCollectionChildIdsInput] = useState<Set<string>>(new Set());
+  const [collectionSubfolderSearch, setCollectionSubfolderSearch] = useState<string>("");
   const [collectionSaving, setCollectionSaving] = useState<boolean>(false);
 
   const handleAvatarExpired = async (sourceId: string) => {
@@ -416,21 +418,21 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     return getCollectionBreadcrumb(selectedCollectionId, collectionById);
   }, [selectedCollectionId, collectionById]);
 
-  const eligibleParentOptions = useMemo(() => {
-    const blocked =
-      collectionModalMode === "edit" && editingCollection
-        ? getInvalidParentIds(editingCollection.id, collections)
-        : new Set<string>();
-    return collections
-      .filter((col) => !blocked.has(col.id))
-      .map((col) => {
-        const trail = getCollectionBreadcrumb(col.id, collectionById)
-          .map((c) => c.name)
-          .join(" / ");
-        return { id: col.id, label: trail || col.name };
-      })
-      .sort((a, b) => a.label.localeCompare(b.label));
-  }, [collectionModalMode, editingCollection, collections, collectionById]);
+  const eligibleSubfolderOptions = useMemo(() => {
+    const base = getEligibleSubfolderOptions(collections, {
+      editingId: collectionModalMode === "edit" ? editingCollection?.id ?? null : null,
+      parentId: collectionParentInput || null,
+    });
+    const q = collectionSubfolderSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((opt) => opt.collection.name.toLowerCase().includes(q));
+  }, [
+    collections,
+    collectionModalMode,
+    editingCollection,
+    collectionParentInput,
+    collectionSubfolderSearch,
+  ]);
 
   const groupedSources = useMemo(
     () => groupSourcesByPlatform(filteredSources),
@@ -468,6 +470,8 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     setCollectionNameInput("");
     setCollectionColorInput("amber");
     setCollectionParentInput(defaultParentId);
+    setCollectionChildIdsInput(new Set());
+    setCollectionSubfolderSearch("");
   };
 
   const openEditCollectionModal = (col: SourceCollectionRecord) => {
@@ -477,6 +481,11 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     setCollectionNameInput(col.name);
     setCollectionColorInput(col.color || "amber");
     setCollectionParentInput(col.parent_id || "");
+    const directChildren = collections
+      .filter((c) => c.parent_id === col.id)
+      .map((c) => c.id);
+    setCollectionChildIdsInput(new Set(directChildren));
+    setCollectionSubfolderSearch("");
   };
 
   const closeCollectionModal = () => {
@@ -484,11 +493,23 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
     setEditingCollection(null);
     setCollectionNameInput("");
     setCollectionParentInput("");
+    setCollectionChildIdsInput(new Set());
+    setCollectionSubfolderSearch("");
+  };
+
+  const toggleSubfolderSelection = (folderId: string) => {
+    setCollectionChildIdsInput((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
   };
 
   const handleSubmitCollectionModal = async () => {
     setCollectionSaving(true);
     try {
+      const selectedChildIds = Array.from(collectionChildIdsInput);
       if (collectionModalMode === "edit" && editingCollection) {
         if (!window.api?.updateSourceCollection) return;
         const trimmed = collectionNameInput.trim();
@@ -501,9 +522,17 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           name: trimmed,
           color: collectionColorInput,
           parent_id: collectionParentInput || null,
+          child_ids: selectedChildIds,
         });
         if (res?.collection) {
-          showFeedback(`Updated collection '${res.collection.name}'`);
+          showFeedback(
+            selectedChildIds.length > 0
+              ? `Updated '${res.collection.name}' with ${selectedChildIds.length} subfolder(s)`
+              : `Updated collection '${res.collection.name}'`
+          );
+          if (selectedChildIds.length > 0) {
+            setExpandedCollectionIds((prev) => new Set(prev).add(res.collection!.id));
+          }
         }
       } else if (collectionTargetId !== "__new__") {
         if (!window.api?.addSourcesToCollection) return;
@@ -531,12 +560,20 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           source_ids: ids,
           color: collectionColorInput,
           parent_id: collectionParentInput || null,
+          child_ids: selectedChildIds,
           merge_if_exists: true,
         });
         if (res?.collection) {
+          const parts: string[] = [];
+          if (selectedChildIds.length > 0) {
+            parts.push(`${selectedChildIds.length} subfolder(s)`);
+          }
+          if (ids.length > 0) {
+            parts.push(`${ids.length} creator(s)`);
+          }
           showFeedback(
-            ids.length > 0
-              ? `Created '${res.collection.name}' with ${ids.length} creator(s)`
+            parts.length > 0
+              ? `Created '${res.collection.name}' wrapping ${parts.join(" & ")}`
               : `Created collection '${res.collection.name}'`
           );
           setExpandedCollectionIds((prev) => {
@@ -1746,7 +1783,7 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
           onClick={closeCollectionModal}
         >
           <div
-            className="bg-page border border-hairline rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4"
+            className="bg-page border border-hairline rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -1809,6 +1846,24 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
 
             {(collectionModalMode === "edit" || collectionTargetId === "__new__") && (
               <div className="space-y-3 font-mono">
+                {collectionParentInput && collectionById.get(collectionParentInput) && (
+                  <div className="flex items-center justify-between rounded-lg border border-hairline bg-surface px-3 py-2 text-[11px]">
+                    <span className="text-muted">
+                      Inside:{" "}
+                      <span className="font-bold text-ink">
+                        {collectionById.get(collectionParentInput)?.name}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCollectionParentInput("")}
+                      className="text-accent hover:underline"
+                    >
+                      Move to Root
+                    </button>
+                  </div>
+                )}
+
                 <div>
                   <label className="text-[11px] text-muted uppercase">Collection Name *</label>
                   <input
@@ -1826,21 +1881,102 @@ export const SavedSourcesView: React.FC<SavedSourcesViewProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="text-[11px] text-muted uppercase">Parent Folder (Optional)</label>
-                  <select
-                    value={collectionParentInput}
-                    onChange={(e) => setCollectionParentInput(e.target.value)}
-                    className="w-full mt-1 bg-surface border border-hairline rounded-lg px-3 py-2 text-xs text-ink/90 focus:border-accent focus:outline-none"
-                  >
-                    <option value="">Root (Top-level folder)</option>
-                    {eligibleParentOptions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {collections.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-muted uppercase">
+                        Wrap Folders Inside (Multi-select)
+                      </label>
+                      <div className="flex items-center gap-2 text-[10px]">
+                        {collectionChildIdsInput.size > 0 && (
+                          <span className="font-bold text-accent">
+                            {collectionChildIdsInput.size} picked
+                          </span>
+                        )}
+                        {eligibleSubfolderOptions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const visibleIds = eligibleSubfolderOptions.map(
+                                (o) => o.collection.id
+                              );
+                              const allSelected = visibleIds.every((id) =>
+                                collectionChildIdsInput.has(id)
+                              );
+                              setCollectionChildIdsInput((prev) => {
+                                const next = new Set(prev);
+                                if (allSelected) {
+                                  for (const id of visibleIds) next.delete(id);
+                                } else {
+                                  for (const id of visibleIds) next.add(id);
+                                }
+                                return next;
+                              });
+                            }}
+                            className="text-muted hover:text-ink underline"
+                          >
+                            {eligibleSubfolderOptions.every((o) =>
+                              collectionChildIdsInput.has(o.collection.id)
+                            )
+                              ? "Clear"
+                              : "Select All"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {collections.length > 6 && (
+                      <input
+                        type="text"
+                        placeholder="Filter folders to put inside..."
+                        value={collectionSubfolderSearch}
+                        onChange={(e) => setCollectionSubfolderSearch(e.target.value)}
+                        className="w-full bg-surface border border-hairline rounded-lg px-2.5 py-1.5 text-[11px] text-ink/90 placeholder-faint focus:border-accent focus:outline-none"
+                      />
+                    )}
+
+                    {eligibleSubfolderOptions.length === 0 ? (
+                      <p className="text-[11px] text-faint py-1">
+                        No other eligible folders to wrap inside.
+                      </p>
+                    ) : (
+                      <div className="max-h-44 overflow-y-auto rounded-xl border border-hairline bg-surface/60 p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {eligibleSubfolderOptions.map(({ collection: sub, currentParentName }) => {
+                          const checked = collectionChildIdsInput.has(sub.id);
+                          const preset = getCollectionColorPreset(sub.color);
+                          const count = isFavoritesMode
+                            ? sub.favorite_count
+                            : sub.member_count;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => toggleSubfolderSelection(sub.id)}
+                              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                                checked
+                                  ? "border-accent bg-accent/15 text-ink font-semibold"
+                                  : "border-hairline bg-page text-muted hover:text-ink hover:bg-raised"
+                              }`}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {checked ? (
+                                  <CheckSquare className="h-3.5 w-3.5 shrink-0 text-accent" />
+                                ) : (
+                                  <Square className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                                )}
+                                <span className={`h-2 w-2 rounded-full shrink-0 ${preset.dotClass}`} />
+                                <span className="truncate">{sub.name}</span>
+                              </div>
+                              <span className="shrink-0 text-[10px] opacity-75">
+                                {currentParentName ? `in ${currentParentName}` : `${count}`}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div>
                   <label className="text-[11px] text-muted uppercase">Folder Color</label>

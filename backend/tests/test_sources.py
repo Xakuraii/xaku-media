@@ -1187,3 +1187,30 @@ def test_nested_source_collections_cycle_guard_and_promote_on_delete(
         )
     ).result["collection"]
     assert moved["parent_id"] is None
+
+    # Multi-pick child_ids wraps multiple folders on create and syncs on update
+    f_a = repo.create_source_collection("Thailand Girls")
+    f_b = repo.create_source_collection("Japan Girls")
+    f_c = repo.create_source_collection("Korea Girls")
+
+    wrapper = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="nest-3",
+            method="create_source_collection",
+            params={"name": "Girls Hub", "child_ids": [f_a.id, f_b.id]},
+        )
+    ).result["collection"]
+    assert repo.get_source_collection(f_a.id).parent_id == wrapper["id"]
+    assert repo.get_source_collection(f_b.id).parent_id == wrapper["id"]
+
+    # Syncing child_ids replaces f_b with f_c cleanly (promoting f_b back to root)
+    dispatcher.dispatch(
+        JsonRpcRequest(
+            id="nest-4",
+            method="update_source_collection",
+            params={"collection_id": wrapper["id"], "child_ids": [f_a.id, f_c.id]},
+        )
+    )
+    assert repo.get_source_collection(f_a.id).parent_id == wrapper["id"]
+    assert repo.get_source_collection(f_b.id).parent_id is None
+    assert repo.get_source_collection(f_c.id).parent_id == wrapper["id"]

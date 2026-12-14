@@ -176,6 +176,60 @@ export function getCollectionBreadcrumb(
   return trail.reverse();
 }
 
+export function getCollectionAncestorIds(
+  collectionId: string,
+  collectionById: Map<string, SourceCollectionRecord>
+): Set<string> {
+  const ancestors = new Set<string>([collectionId]);
+  let cur = collectionById.get(collectionId);
+  while (cur?.parent_id && !ancestors.has(cur.parent_id)) {
+    ancestors.add(cur.parent_id);
+    cur = collectionById.get(cur.parent_id);
+  }
+  return ancestors;
+}
+
+export interface SubfolderOption {
+  collection: SourceCollectionRecord;
+  currentParentName: string | null;
+}
+
+export function getEligibleSubfolderOptions(
+  collections: SourceCollectionRecord[],
+  options?: { editingId?: string | null; parentId?: string | null }
+): SubfolderOption[] {
+  const byId = new Map<string, SourceCollectionRecord>();
+  for (const col of collections) {
+    byId.set(col.id, col);
+  }
+  const blocked = new Set<string>();
+  if (options?.editingId) {
+    for (const id of getCollectionAncestorIds(options.editingId, byId)) {
+      blocked.add(id);
+    }
+  }
+  if (options?.parentId) {
+    for (const id of getCollectionAncestorIds(options.parentId, byId)) {
+      blocked.add(id);
+    }
+  }
+
+  return collections
+    .filter((col) => !blocked.has(col.id))
+    .map((col) => ({
+      collection: col,
+      currentParentName:
+        col.parent_id && byId.has(col.parent_id) ? byId.get(col.parent_id)!.name : null,
+    }))
+    .sort((a, b) => {
+      // Unnested root folders first so wrapping them is immediate
+      const aRoot = a.currentParentName === null ? 0 : 1;
+      const bRoot = b.currentParentName === null ? 0 : 1;
+      if (aRoot !== bRoot) return aRoot - bRoot;
+      return a.collection.name.localeCompare(b.collection.name);
+    });
+}
+
 export function buildCollectionTree(
   collections: SourceCollectionRecord[],
   sources: SavedSourceRecord[],

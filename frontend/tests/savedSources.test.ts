@@ -15,6 +15,7 @@ import {
   formatSourceAuthorHandle,
   getCollectionBreadcrumb,
   getCollectionColorPreset,
+  getEligibleSubfolderOptions,
   getInvalidParentIds,
   groupSourcesByPlatform,
 } from "../src/components/savedSourcesUtils";
@@ -252,5 +253,24 @@ test("buildCollectionTree keeps root folders compact and nests subfolders cleanl
   assert.deepEqual(
     getCollectionBreadcrumb("col-sub", map).map((c) => c.name),
     ["Reference Root", "Cosplay TikTok"]
+  );
+
+  // Eligible subfolder picker excludes self/ancestors and shows root folders first
+  const otherRoot: SourceCollectionRecord = {
+    ...rootCol,
+    id: "col-other",
+    name: "Friends",
+    parent_id: null,
+    source_ids: [],
+  };
+  const opts = getEligibleSubfolderOptions([rootCol, subCol, otherRoot], {
+    editingId: "col-root",
+  });
+  assert.deepEqual(
+    opts.map((o) => [o.collection.id, o.currentParentName]),
+    [
+      ["col-other", null],
+      ["col-sub", "Reference Root"],
+    ]
   );
 });
