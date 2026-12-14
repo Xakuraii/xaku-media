@@ -895,6 +895,7 @@ def _discover_manifest_dirs(
                         depth < max_depth
                         and not name.startswith(".")
                         and name not in skip_dirs
+                        and not (depth == 0 and name.lower() == "collections")
                         and entry.is_dir(follow_symlinks=False)
                     ):
                         subdirs.append(Path(entry.path))

@@ -92,7 +92,11 @@ pub fn discover_manifest_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
             }
             if name == MANIFEST_FILENAME && ft.is_file() {
                 has_manifest = true;
-            } else if depth < max_depth && !is_skip_dir(name) && ft.is_dir() {
+            } else if depth < max_depth
+                && !is_skip_dir(name)
+                && !(depth == 0 && name.eq_ignore_ascii_case("Collections"))
+                && ft.is_dir()
+            {
                 subdirs.push(entry.path());
             }
         }
