@@ -60,6 +60,7 @@ import type {
 import { SettingsView } from "./components/SettingsView";
 import { SavedSourcesView } from "./components/SavedSourcesView";
 import { DownloadLibraryView } from "./components/DownloadLibraryView";
+import { SmartCollectionsView } from "./components/smart-collections/SmartCollectionsView";
 import { BulkScanView } from "./components/bulk-scan/BulkScanView";
 import { useScanJobs } from "./components/bulk-scan/useScanJobs";
 import {
@@ -1349,6 +1350,7 @@ export const App: React.FC = () => {
       items: [
         { id: "scan", label: "Scan Media", icon: Search },
         { id: "library", label: "Download Library", icon: FolderArchive },
+        { id: "smart-collections", label: "Smart Collections", icon: Sparkles },
         { id: "downloads", label: "Downloads", icon: Download },
       ],
     },
@@ -2359,6 +2361,12 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeTab === "smart-collections" && (
+            <SmartCollectionsView
+              onOpenPreview={(item, localPath) => void handleOpenPreview(item, localPath)}
+            />
+          )}
+
           {/* Download Manager View */}
           {activeTab === "downloads" && (
             <div className="max-w-4xl mx-auto space-y-6">
@@ -3057,6 +3065,7 @@ export const App: React.FC = () => {
           {activeTab !== "scan" &&
             activeTab !== "history" &&
             activeTab !== "library" &&
+            activeTab !== "smart-collections" &&
             activeTab !== "favorites" &&
             activeTab !== "saved" &&
             activeTab !== "downloads" &&
