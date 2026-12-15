@@ -22,7 +22,7 @@ import { DuplicateReviewView } from "./DuplicateReviewView";
 import { ManageSourcesModal } from "./ManageSourcesModal";
 import { ScanProgressPanel } from "./ScanProgressPanel";
 import { StorageRecoveryModal } from "./StorageRecoveryModal";
-import { formatBytes } from "./smartCollectionsUtils";
+import { formatBytes, type BulkResolutionItem } from "./smartCollectionsUtils";
 
 interface SmartCollectionsViewProps {
   onOpenPreview: (item: DiscoveredMediaItem, localPath?: string | null) => void;
@@ -45,6 +45,8 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
   const [collectionItems, setCollectionItems] = useState<SmartCollectionItemRecord[]>([]);
   const [failedAssets, setFailedAssets] = useState<SmartMediaAssetRecord[]>([]);
   const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
+  const [bulkResolving, setBulkResolving] = useState(false);
+  const [deletingArchiveItems, setDeletingArchiveItems] = useState(false);
   const [startingScanId, setStartingScanId] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -183,6 +185,74 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
       setBanner(err?.message || "Failed resolving duplicate album.");
     } finally {
       setBusyGroupId(null);
+    }
+  };
+
+  const handleBatchResolveGroups = async (resolutions: BulkResolutionItem[]) => {
+    if (!selectedCollectionId || resolutions.length === 0) return;
+    setBulkResolving(true);
+    try {
+      if (window.api?.scBatchResolveReviewGroups) {
+        const res = await window.api.scBatchResolveReviewGroups({
+          collection_id: selectedCollectionId,
+          resolutions,
+        });
+        if (res?.errors?.length) {
+          setBanner(
+            `Resolved ${res.resolved_count} albums (${res.errors.length} errors): ${res.errors[0]}`
+          );
+        } else {
+          setBanner(
+            `Resolved ${res?.resolved_count ?? resolutions.length} duplicate album(s).`
+          );
+        }
+      } else {
+        for (const item of resolutions) {
+          await window.api?.scResolveReviewGroup?.({
+            collection_id: selectedCollectionId,
+            ...item,
+          });
+        }
+      }
+      await refreshCollectionDetail(selectedCollectionId);
+      await refreshCollections();
+    } catch (err: any) {
+      setBanner(err?.message || "Failed resolving duplicate albums.");
+    } finally {
+      setBulkResolving(false);
+    }
+  };
+
+  const handleClearAllSelections = async (groupIds: string[]) => {
+    if (groupIds.length === 0) return;
+    const clearSet = new Set(groupIds);
+    setPendingGroups((prev) =>
+      prev.map((g) => (clearSet.has(g.id) ? { ...g, selected_keeper_ids: [] } : g))
+    );
+    await Promise.all(
+      groupIds.map((gid) => window.api?.scUpdateGroupSelection?.(gid, []))
+    );
+  };
+
+  const handleDeleteArchiveItems = async (itemIds: string[]) => {
+    if (!selectedCollectionId || itemIds.length === 0) return;
+    setDeletingArchiveItems(true);
+    try {
+      const res = await window.api?.scDeleteCollectionItems?.({
+        collection_id: selectedCollectionId,
+        item_ids: itemIds,
+      });
+      await refreshCollectionDetail(selectedCollectionId);
+      await refreshCollections();
+      if (res) {
+        setBanner(
+          `Removed ${res.deleted_count} item(s) (${formatBytes(res.deleted_bytes)}) from Collection archive and manifests.`
+        );
+      }
+    } catch (err: any) {
+      setBanner(err?.message || "Failed deleting selected collection items.");
+    } finally {
+      setDeletingArchiveItems(false);
     }
   };
 
@@ -428,8 +498,11 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
                 <DuplicateReviewView
                   groups={pendingGroups}
                   busyGroupId={busyGroupId}
+                  bulkBusy={bulkResolving}
                   onUpdateSelection={handleUpdateGroupSelection}
                   onResolveGroup={handleResolveGroup}
+                  onBatchResolveGroups={handleBatchResolveGroups}
+                  onClearAllSelections={handleClearAllSelections}
                   onOpenPreview={onOpenPreview}
                 />
               )}
@@ -440,8 +513,11 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
             <DuplicateReviewView
               groups={pendingGroups}
               busyGroupId={busyGroupId}
+              bulkBusy={bulkResolving}
               onUpdateSelection={handleUpdateGroupSelection}
               onResolveGroup={handleResolveGroup}
+              onBatchResolveGroups={handleBatchResolveGroups}
+              onClearAllSelections={handleClearAllSelections}
               onOpenPreview={onOpenPreview}
             />
           )}
@@ -451,6 +527,8 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
               items={collectionItems}
               failedAssets={failedAssets}
               mode="archive"
+              deletingItems={deletingArchiveItems}
+              onDeleteItems={handleDeleteArchiveItems}
               onRetryFailed={() =>
                 void handleStartScan(activeCollection.id, { retryFailed: true })
               }

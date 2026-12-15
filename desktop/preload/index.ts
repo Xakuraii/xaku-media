@@ -703,8 +703,12 @@ const api: DesktopApi = {
     ipcRenderer.invoke("python:scUpdateGroupSelection", groupId, selectedKeeperIds),
   scResolveReviewGroup: async (params) =>
     ipcRenderer.invoke("python:scResolveReviewGroup", params),
+  scBatchResolveReviewGroups: async (params) =>
+    ipcRenderer.invoke("python:scBatchResolveReviewGroups", params),
   scListCollectionItems: async (collectionId: string) =>
     ipcRenderer.invoke("python:scListCollectionItems", collectionId),
+  scDeleteCollectionItems: async (params) =>
+    ipcRenderer.invoke("python:scDeleteCollectionItems", params),
   scListFailedAssets: async (collectionId: string) =>
     ipcRenderer.invoke("python:scListFailedAssets", collectionId),
   scPlanStorageRecovery: async (collectionId: string) =>

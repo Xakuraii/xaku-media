@@ -1620,9 +1620,31 @@ export interface DesktopApi {
     imported_count?: number;
     kept_ids?: string[];
   }>;
+  scBatchResolveReviewGroups?: (params: {
+    collection_id: string;
+    resolutions: Array<{
+      group_id: string;
+      action: string;
+      keeper_asset_ids?: string[];
+    }>;
+  }) => Promise<{
+    status: string;
+    resolved_count: number;
+    imported_count: number;
+    resolved_group_ids: string[];
+    errors: string[];
+  }>;
   scListCollectionItems?: (
     collectionId: string
   ) => Promise<{ items: SmartCollectionItemRecord[] }>;
+  scDeleteCollectionItems?: (params: {
+    collection_id: string;
+    item_ids: string[];
+  }) => Promise<{
+    deleted_count: number;
+    deleted_bytes: number;
+    deleted_item_ids: string[];
+  }>;
   scListFailedAssets?: (
     collectionId: string
   ) => Promise<{ assets: SmartMediaAssetRecord[] }>;

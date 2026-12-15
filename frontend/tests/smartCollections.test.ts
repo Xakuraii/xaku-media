@@ -3,12 +3,15 @@ import test from "node:test";
 import type {
   DownloadLibrarySnapshot,
   SavedSourceRecord,
+  SmartDuplicateGroupRecord,
 } from "../../desktop/shared/types";
 import {
   buildPlatformCategories,
   extractSelectableFolders,
 } from "../src/components/smart-collections/LibraryFolderPickerRow";
 import {
+  buildBulkActionResolutions,
+  buildSelectedGroupResolutions,
   formatBytes,
   formatDuration,
   formatSimilarityPercent,
@@ -228,4 +231,106 @@ test("extractSelectableFolders resolves Saved Source avatars and builds platform
     cats.map((c) => `${c.label}:${c.count}`),
     ["All:2", "Facebook:1", "Tiktok:1"]
   );
+});
+
+test("bulk resolution builders build per-selected and all-album action payloads", () => {
+  const sampleGroups: SmartDuplicateGroupRecord[] = [
+    {
+      id: "g1",
+      collection_id: "col_1",
+      media_type: "image",
+      match_kind: "visual",
+      status: "pending",
+      recommended_asset_id: "a1",
+      confidence: 0.99,
+      selected_keeper_ids: ["a1"],
+      created_at: "2026-12-15T00:00:00Z",
+      updated_at: "2026-12-15T00:00:00Z",
+      members: [
+        {
+          group_id: "g1",
+          asset_id: "a1",
+          is_existing_collection: false,
+          similarity_score: 0.99,
+          match_kind: "visual",
+          match_reason: "pdq",
+          quality_score: 80,
+          quality_notes: "",
+          decision: "pending",
+          platform: "TikTok",
+          relative_path: "TikTok/a1.jpg",
+          filename: "a1.jpg",
+          media_type: "image",
+          file_size: 1000,
+          has_audio: false,
+          is_recommended: true,
+        },
+        {
+          group_id: "g1",
+          asset_id: "a2",
+          is_existing_collection: true,
+          similarity_score: 0.99,
+          match_kind: "visual",
+          match_reason: "pdq",
+          quality_score: 70,
+          quality_notes: "",
+          decision: "pending",
+          platform: "Collection",
+          relative_path: "Collections/C/images/a2.jpg",
+          filename: "a2.jpg",
+          media_type: "image",
+          file_size: 800,
+          has_audio: false,
+          is_recommended: false,
+        },
+      ],
+    },
+    {
+      id: "g2",
+      collection_id: "col_1",
+      media_type: "image",
+      match_kind: "exact",
+      status: "pending",
+      recommended_asset_id: "b1",
+      confidence: 1.0,
+      selected_keeper_ids: [],
+      created_at: "2026-12-15T00:00:00Z",
+      updated_at: "2026-12-15T00:00:00Z",
+      members: [
+        {
+          group_id: "g2",
+          asset_id: "b1",
+          is_existing_collection: false,
+          similarity_score: 1.0,
+          match_kind: "exact",
+          match_reason: "exact",
+          quality_score: 85,
+          quality_notes: "",
+          decision: "pending",
+          platform: "Facebook",
+          relative_path: "Facebook/b1.jpg",
+          filename: "b1.jpg",
+          media_type: "image",
+          file_size: 1200,
+          has_audio: false,
+          is_recommended: true,
+        },
+      ],
+    },
+  ];
+
+  const selectedPayloads = buildSelectedGroupResolutions(sampleGroups);
+  assert.equal(selectedPayloads.length, 1);
+  assert.equal(selectedPayloads[0].group_id, "g1");
+  assert.equal(selectedPayloads[0].action, "replace_existing");
+  assert.deepEqual(selectedPayloads[0].keeper_asset_ids, ["a1"]);
+
+  const bestPayloads = buildBulkActionResolutions(sampleGroups, "keep_recommended");
+  assert.equal(bestPayloads.length, 2);
+  assert.equal(bestPayloads[0].action, "keep_recommended");
+  assert.deepEqual(bestPayloads[1].keeper_asset_ids, ["b1"]);
+
+  const notDupPayloads = buildBulkActionResolutions(sampleGroups, "not_duplicate");
+  assert.equal(notDupPayloads.length, 2);
+  assert.equal(notDupPayloads[0].action, "not_duplicate");
 });

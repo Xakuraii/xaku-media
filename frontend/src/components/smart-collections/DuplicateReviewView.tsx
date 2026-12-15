@@ -23,6 +23,8 @@ import type {
 } from "../../../../desktop/shared/types";
 import { LocalPlayableVideo, LocalVideoCardThumb } from "./LocalMediaPreview";
 import {
+  buildBulkActionResolutions,
+  buildSelectedGroupResolutions,
   formatBytes,
   formatDuration,
   formatSimilarityPercent,
@@ -30,11 +32,13 @@ import {
   matchKindBadgeInfo,
   memberToDiscoveredItem,
   toggleShiftRangeSelection,
+  type BulkResolutionItem,
 } from "./smartCollectionsUtils";
 
 interface DuplicateReviewViewProps {
   groups: SmartDuplicateGroupRecord[];
   busyGroupId: string | null;
+  bulkBusy?: boolean;
   onUpdateSelection: (groupId: string, selectedKeeperIds: string[]) => void;
   onResolveGroup: (params: {
     group_id: string;
@@ -47,6 +51,8 @@ interface DuplicateReviewViewProps {
       | "review_later";
     keeper_asset_ids?: string[];
   }) => Promise<void>;
+  onBatchResolveGroups?: (resolutions: BulkResolutionItem[]) => Promise<void>;
+  onClearAllSelections?: (groupIds: string[]) => Promise<void>;
   onOpenPreview: (item: DiscoveredMediaItem, localPath?: string | null) => void;
 }
 
@@ -55,12 +61,18 @@ const ALBUMS_PAGE_SIZE = 15;
 export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
   groups,
   busyGroupId,
+  bulkBusy = false,
   onUpdateSelection,
   onResolveGroup,
+  onBatchResolveGroups,
+  onClearAllSelections,
   onOpenPreview,
 }) => {
   const [visibleLimit, setVisibleLimit] = useState(ALBUMS_PAGE_SIZE);
   const [anchors, setAnchors] = useState<Record<string, string | null>>({});
+  const [confirmBulkAction, setConfirmBulkAction] = useState<
+    "keep_recommended" | "keep_all" | "not_duplicate" | null
+  >(null);
   const [comparePair, setComparePair] = useState<{
     group: SmartDuplicateGroupRecord;
     left: SmartDuplicateMemberRecord;
@@ -70,6 +82,23 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
   const [syncPlaying, setSyncPlaying] = useState(false);
   const leftVidRef = useRef<HTMLVideoElement | null>(null);
   const rightVidRef = useRef<HTMLVideoElement | null>(null);
+
+  const selectedResolutions = useMemo(
+    () => buildSelectedGroupResolutions(groups),
+    [groups]
+  );
+  const recommendedCount = useMemo(
+    () => groups.filter((g) => Boolean(g.recommended_asset_id)).length,
+    [groups]
+  );
+  const totalSelectedVersions = useMemo(
+    () =>
+      groups.reduce(
+        (acc, g) => acc + (g.selected_keeper_ids ? g.selected_keeper_ids.length : 0),
+        0
+      ),
+    [groups]
+  );
 
   const visibleGroups = useMemo(
     () => groups.slice(0, visibleLimit),
@@ -129,12 +158,143 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
     );
   }
 
+  const runBulkResolutions = async (resolutions: BulkResolutionItem[]) => {
+    if (resolutions.length === 0 || bulkBusy) return;
+    setConfirmBulkAction(null);
+    if (onBatchResolveGroups) {
+      await onBatchResolveGroups(resolutions);
+      return;
+    }
+    for (const r of resolutions) {
+      await onResolveGroup({
+        group_id: r.group_id,
+        action: r.action,
+        keeper_asset_ids: r.keeper_asset_ids,
+      });
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-muted">
-        <span>
-          Showing {visibleGroups.length} of {groups.length} suspected duplicate albums. Shift-click selects a range; you can keep one or multiple versions.
-        </span>
+      <div className="sticky top-0 z-20 bg-surface/95 backdrop-blur border border-hairline rounded-2xl p-3.5 shadow-card space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <span className="font-semibold text-ink">
+              Showing {visibleGroups.length} of {groups.length} suspected duplicate albums
+            </span>
+            {selectedResolutions.length > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-[#e53945]/15 text-[#e53945] text-[10px] font-semibold">
+                {selectedResolutions.length}{" "}
+                {selectedResolutions.length === 1 ? "album" : "albums"} selected (
+                {totalSelectedVersions} {totalSelectedVersions === 1 ? "item" : "items"})
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedResolutions.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkBusy || busyGroupId !== null}
+                  onClick={() => void runBulkResolutions(selectedResolutions)}
+                  className="px-3 py-1.5 rounded-lg bg-[#e53945] hover:bg-[#d32f3b] text-white text-[11px] font-semibold flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  <span>
+                    Apply Selected ({selectedResolutions.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy || busyGroupId !== null}
+                  onClick={() => {
+                    const gids = groups
+                      .filter((g) => (g.selected_keeper_ids?.length || 0) > 0)
+                      .map((g) => g.id);
+                    if (onClearAllSelections) {
+                      void onClearAllSelections(gids);
+                    } else {
+                      gids.forEach((gid) => onUpdateSelection(gid, []));
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-[11px] font-medium text-muted hover:text-ink hover:bg-hairline/40 cursor-pointer disabled:opacity-50"
+                >
+                  Clear Selections
+                </button>
+              </>
+            )}
+
+            {recommendedCount > 0 && (
+              <button
+                type="button"
+                disabled={bulkBusy || busyGroupId !== null}
+                onClick={() => setConfirmBulkAction("keep_recommended")}
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 hover:bg-emerald-500/25 text-[11px] font-semibold flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+              >
+                <Crown className="h-3.5 w-3.5" />
+                <span>Keep Best All ({recommendedCount})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={bulkBusy || busyGroupId !== null}
+              onClick={() => setConfirmBulkAction("keep_all")}
+              className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-[11px] font-medium text-ink hover:bg-hairline/40 flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>Keep All ({groups.length})</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkBusy || busyGroupId !== null}
+              onClick={() => setConfirmBulkAction("not_duplicate")}
+              className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-[11px] font-medium text-muted hover:text-ink hover:bg-hairline/40 cursor-pointer disabled:opacity-50"
+            >
+              Not Duplicate All ({groups.length})
+            </button>
+          </div>
+        </div>
+
+        <p className="text-[11px] font-mono text-muted">
+          Check keepers across multiple albums and click Apply Selected at the top, or use Shift-click to select ranges inside an album.
+        </p>
+
+        {confirmBulkAction && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-hairline text-xs font-mono">
+            <span className="text-ink">
+              {confirmBulkAction === "keep_recommended"
+                ? `Apply Keep Best across all ${recommendedCount} recommended albums? Lower-quality Collection copies will be safely swapped.`
+                : confirmBulkAction === "keep_all"
+                  ? `Keep every version across all ${groups.length} pending albums?`
+                  : `Mark all ${groups.length} pending albums as Not Duplicate?`}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() =>
+                  void runBulkResolutions(
+                    buildBulkActionResolutions(groups, confirmBulkAction)
+                  )
+                }
+                className="px-3 py-1 rounded-lg bg-[#e53945] hover:bg-[#d32f3b] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {bulkBusy ? "Applying..." : "Confirm All"}
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setConfirmBulkAction(null)}
+                className="px-2.5 py-1 rounded-lg bg-raised border border-hairline text-[11px] text-ink hover:bg-hairline/40 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {visibleGroups.map((group, idx) => {
@@ -205,7 +365,7 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
                 {selectedSet.size > 0 && (
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || bulkBusy}
                     onClick={() =>
                       void onResolveGroup({
                         group_id: group.id,
@@ -226,7 +386,7 @@ export const DuplicateReviewView: React.FC<DuplicateReviewViewProps> = ({
                 {group.recommended_asset_id && (
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || bulkBusy}
                     onClick={() =>
                       void onResolveGroup({
                         group_id: group.id,

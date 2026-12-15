@@ -514,3 +514,97 @@ def test_delete_collection_removes_db_and_smart_collection_manifests(tmp_path: P
     assert res2["files_removed"] is True
     assert not col2_dir.exists()
     assert (fb_img / "keep_source.png").is_file()
+
+
+def test_batch_resolve_and_archive_item_deletion_sync_db_and_manifests(tmp_path: Path) -> None:
+    """Batch resolve and archive deletion keep DB, JSON manifests, and rescans synced."""
+    dl_dir, _, _, mgr = _init_env(tmp_path)
+    fb_img = dl_dir / "Facebook" / "batch_creator" / "images"
+    ig_img = dl_dir / "Instagram" / "batch_creator" / "images"
+    ig_img.mkdir(parents=True, exist_ok=True)
+
+    # Two independent duplicate pairs + one unique file
+    _make_patterned_image(fb_img / "p1_hq.png", seed=11, width=640, height=480)
+    with Image.open(fb_img / "p1_hq.png") as im:
+        im.resize((320, 240)).save(ig_img / "p1_lq.jpg", format="JPEG", quality=75)
+
+    _make_patterned_image(fb_img / "p2_hq.png", seed=22, width=640, height=480)
+    with Image.open(fb_img / "p2_hq.png") as im:
+        im.resize((320, 240)).save(ig_img / "p2_lq.jpg", format="JPEG", quality=75)
+
+    _make_patterned_image(fb_img / "u1.png", seed=33, width=480, height=360)
+
+    col = mgr.create_collection(
+        name="Batch Archive",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "batch_creator",
+                "relative_path": "Facebook/batch_creator",
+            },
+            {
+                "platform": "Instagram",
+                "source_name": "batch_creator",
+                "relative_path": "Instagram/batch_creator",
+            },
+        ],
+    )
+    s1 = mgr.start_scan(col["id"], background=False)
+    assert s1["duplicate_groups"] == 2
+    assert s1["unique_auto_imported"] == 1
+
+    pending = mgr.list_duplicate_groups(col["id"], status="pending")
+    assert len(pending) == 2
+
+    # Resolve both groups at once via batch_resolve_review_groups
+    resolutions = [
+        {
+            "group_id": g["id"],
+            "action": "keep_recommended",
+            "keeper_asset_ids": [g["recommended_asset_id"]],
+        }
+        for g in pending
+    ]
+    batch_res = mgr.batch_resolve_review_groups(collection_id=col["id"], resolutions=resolutions)
+    assert batch_res["resolved_count"] == 2
+    assert batch_res["errors"] == []
+    assert len(mgr.list_duplicate_groups(col["id"], status="pending")) == 0
+
+    archive = mgr.list_collection_items(col["id"])
+    assert len(archive) == 3
+
+    # Manually delete 1 item from Collection Archive
+    to_del = next(it for it in archive if "u1.png" in it["source_relative_path"])
+    col_file = Path(to_del["absolute_path"])
+    assert col_file.is_file()
+
+    del_res = mgr.delete_collection_items(collection_id=col["id"], item_ids=[to_del["id"]])
+    assert del_res["deleted_count"] == 1
+    assert not col_file.exists()
+    # Original source file remains safe in Facebook folder
+    assert (fb_img / "u1.png").is_file()
+
+    remaining_archive = mgr.list_collection_items(col["id"])
+    assert len(remaining_archive) == 2
+    assert all(it["id"] != to_del["id"] for it in remaining_archive)
+
+    # collection.json & fingerprints.json & review_history.json must reflect deletion
+    col_dir = Path(col["folder_path"])
+    col_manifest = json.loads((col_dir / "collection.json").read_text(encoding="utf-8"))
+    assert all(it["id"] != to_del["id"] for it in col_manifest["items"])
+    fp_manifest = json.loads((col_dir / "fingerprints.json").read_text(encoding="utf-8"))
+    assert all(
+        a["relative_path"] != to_del["collection_relative_path"]
+        for a in fp_manifest["assets"]
+    )
+    rev_manifest = json.loads((col_dir / "review_history.json").read_text(encoding="utf-8"))
+    assert any(
+        to_del["source_relative_path"] in dec["excluded_keys"]
+        for dec in rev_manifest["decisions"]
+    )
+
+    # Incremental New Scan must NOT re-import the manually deleted item
+    s2 = mgr.start_scan(col["id"], background=False)
+    assert s2["unique_auto_imported"] == 0
+    assert len(mgr.list_collection_items(col["id"])) == 2
