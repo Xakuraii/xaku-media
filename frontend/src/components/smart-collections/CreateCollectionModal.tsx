@@ -14,9 +14,11 @@ export { extractSelectableFolders, type SelectableLibraryFolder } from "./Librar
 
 interface CreateCollectionModalProps {
   open: boolean;
+  categories?: string[];
   onClose: () => void;
   onCreate: (payload: {
     name: string;
+    category?: string | null;
     storage_mode: "hardlink" | "copy" | "move";
     source_folders: Array<{
       platform: string;
@@ -28,10 +30,12 @@ interface CreateCollectionModalProps {
 
 export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
   open,
+  categories: existingCategories = [],
   onClose,
   onCreate,
 }) => {
   const [name, setName] = useState("");
+  const [categoryInput, setCategoryInput] = useState("");
   const [storageMode, setStorageMode] = useState<"hardlink" | "copy" | "move">("hardlink");
   const [folders, setFolders] = useState<SelectableLibraryFolder[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -68,6 +72,7 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setName("");
+    setCategoryInput("");
     setStorageMode("hardlink");
     setSelectedPaths(new Set());
     setPlatformFilter("all");
@@ -128,6 +133,7 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
     try {
       await onCreate({
         name: trimmed,
+        category: categoryInput.trim() || null,
         storage_mode: storageMode,
         source_folders: chosen,
       });
@@ -174,6 +180,42 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
               className="w-full px-3.5 py-2 bg-page border border-hairline rounded-xl text-sm text-ink focus:outline-none focus:border-[#e53945]"
               autoFocus
             />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-mono uppercase text-muted mb-1">
+              Category (Optional)
+            </label>
+            <div className="space-y-1.5">
+              <input
+                type="text"
+                value={categoryInput}
+                onChange={(e) => setCategoryInput(e.target.value)}
+                placeholder="Pick below or type a new category (e.g., Models, Cosplay, VIP)"
+                className="w-full px-3.5 py-2 bg-page border border-hairline rounded-xl text-xs text-ink focus:outline-none focus:border-[#e53945]"
+              />
+              {existingCategories.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {existingCategories.map((cat) => {
+                    const active = categoryInput.trim().toLowerCase() === cat.toLowerCase();
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCategoryInput(active ? "" : cat)}
+                        className={`px-2.5 py-1 rounded-full border text-[11px] font-mono cursor-pointer transition-colors ${
+                          active
+                            ? "bg-[#e53945] border-[#e53945] text-white"
+                            : "bg-raised border-hairline text-ink hover:bg-hairline/40"
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           <div>

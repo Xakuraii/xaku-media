@@ -17,6 +17,7 @@ from ..utils.stable_ids import stable_id
 from .models import (
     SC_ALGO_VERSION,
     SC_MANIFEST_SCHEMA_VERSION,
+    SmartCollectionCategory,
     SmartCollectionItem,
     SmartCollectionSource,
     SmartCollectionSummary,
@@ -60,6 +61,7 @@ class SmartCollectionsRepository:
         self,
         name: str,
         *,
+        category: str | None = None,
         source_folders: list[dict[str, str]] | None = None,
         storage_mode: StorageMode = "hardlink",
         download_dir: Path | None = None,
@@ -70,6 +72,7 @@ class SmartCollectionsRepository:
         cleaned = " ".join((name or "").strip().split())
         if not cleaned:
             raise ValueError("Collection name is required.")
+        cleaned_cat = " ".join((category or "").strip().split()) or None
         norm = self._normalize_name(cleaned)
         if storage_mode not in ("hardlink", "copy", "move"):
             raise ValueError(f"Unsupported storage mode: {storage_mode}")
@@ -115,13 +118,23 @@ class SmartCollectionsRepository:
             conn.execute(
                 """
                 INSERT INTO smart_collections (
-                    id, name, normalized_name, folder_name, storage_mode,
+                    id, name, normalized_name, folder_name, category, storage_mode,
                     image_counter, video_counter, manifest_revision,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
                 """,
-                (col_id, cleaned, norm, folder_name, storage_mode, now, now),
+                (col_id, cleaned, norm, folder_name, cleaned_cat, storage_mode, now, now),
             )
+            if cleaned_cat:
+                cat_norm = self._normalize_name(cleaned_cat)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO smart_collection_categories (
+                        id, name, normalized_name, created_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (stable_id("sc_cat", cat_norm), cleaned_cat, cat_norm, now),
+                )
 
             if normalized_sources:
                 self._upsert_sources_conn(conn, col_id, normalized_sources, now)
@@ -325,6 +338,9 @@ class SmartCollectionsRepository:
         collection_id: str,
         *,
         storage_mode: StorageMode | None = None,
+        category: str | None = None,
+        clear_category: bool = False,
+        download_dir: Path | None = None,
     ) -> SmartCollectionSummary | None:
         now = datetime.now(UTC).isoformat()
         with get_db_session(self.db_path) as conn:
@@ -340,7 +356,168 @@ class SmartCollectionsRepository:
                     "UPDATE smart_collections SET storage_mode = ?, updated_at = ? WHERE id = ?",
                     (storage_mode, now, collection_id),
                 )
-        return self.get_collection(collection_id)
+            if clear_category:
+                conn.execute(
+                    "UPDATE smart_collections SET category = NULL, updated_at = ? WHERE id = ?",
+                    (now, collection_id),
+                )
+            elif category is not None:
+                cleaned_cat = " ".join(category.strip().split()) or None
+                conn.execute(
+                    "UPDATE smart_collections SET category = ?, updated_at = ? WHERE id = ?",
+                    (cleaned_cat, now, collection_id),
+                )
+                if cleaned_cat:
+                    cat_norm = self._normalize_name(cleaned_cat)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO smart_collection_categories (
+                            id, name, normalized_name, created_at
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (stable_id("sc_cat", cat_norm), cleaned_cat, cat_norm, now),
+                    )
+        return self.get_collection(collection_id, download_dir=download_dir)
+
+    # ------------------------------------------------------------------
+    # User-Defined Smart Collection Categories
+    # ------------------------------------------------------------------
+
+    def list_categories(self) -> list[SmartCollectionCategory]:
+        with get_db_read_session(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM smart_collection_categories ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+            cats = [
+                SmartCollectionCategory(
+                    id=str(r["id"]),
+                    name=str(r["name"]),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            ]
+            seen_norm = {self._normalize_name(c.name) for c in cats}
+            # Include any category names restored from disk/collection manifests
+            extra_rows = conn.execute(
+                "SELECT DISTINCT category FROM smart_collections "
+                "WHERE category IS NOT NULL AND TRIM(category) != ''"
+            ).fetchall()
+            for er in extra_rows:
+                cname = " ".join(str(er["category"]).strip().split())
+                if not cname:
+                    continue
+                cnorm = self._normalize_name(cname)
+                if cnorm not in seen_norm:
+                    seen_norm.add(cnorm)
+                    cats.append(
+                        SmartCollectionCategory(
+                            id=stable_id("sc_cat", cnorm),
+                            name=cname,
+                        )
+                    )
+            cats.sort(key=lambda c: c.name.lower())
+            return cats
+
+    def create_category(self, name: str) -> SmartCollectionCategory:
+        cleaned = " ".join((name or "").strip().split())
+        if not cleaned:
+            raise ValueError("Category name cannot be empty.")
+        norm = self._normalize_name(cleaned)
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT * FROM smart_collection_categories WHERE normalized_name = ?",
+                (norm,),
+            ).fetchone()
+            if existing is not None:
+                return SmartCollectionCategory(
+                    id=str(existing["id"]),
+                    name=str(existing["name"]),
+                    created_at=str(existing["created_at"]),
+                )
+            cat_id = stable_id("sc_cat", norm)
+            conn.execute(
+                """
+                INSERT INTO smart_collection_categories (id, name, normalized_name, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (cat_id, cleaned, norm, now),
+            )
+            return SmartCollectionCategory(id=cat_id, name=cleaned, created_at=now)
+
+    def rename_category(self, old_name: str, new_name: str) -> SmartCollectionCategory:
+        old_clean = " ".join((old_name or "").strip().split())
+        new_clean = " ".join((new_name or "").strip().split())
+        if not old_clean or not new_clean:
+            raise ValueError("Both existing and new category names are required.")
+        old_norm = self._normalize_name(old_clean)
+        new_norm = self._normalize_name(new_clean)
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM smart_collection_categories WHERE normalized_name = ?",
+                (old_norm,),
+            ).fetchone()
+            conflict = conn.execute(
+                "SELECT * FROM smart_collection_categories WHERE normalized_name = ?",
+                (new_norm,),
+            ).fetchone()
+            if conflict and (row is None or conflict["id"] != row["id"]):
+                raise ValueError(f"Category '{conflict['name']}' already exists.")
+            conn.execute(
+                "UPDATE smart_collections SET category = ?, updated_at = ? "
+                "WHERE LOWER(TRIM(COALESCE(category, ''))) = ?",
+                (new_clean, now, old_norm),
+            )
+            if row is not None:
+                conn.execute(
+                    "UPDATE smart_collection_categories "
+                    "SET name = ?, normalized_name = ? WHERE id = ?",
+                    (new_clean, new_norm, str(row["id"])),
+                )
+                return SmartCollectionCategory(
+                    id=str(row["id"]), name=new_clean, created_at=str(row["created_at"])
+                )
+            cat_id = stable_id("sc_cat", new_norm)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO smart_collection_categories (
+                    id, name, normalized_name, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (cat_id, new_clean, new_norm, now),
+            )
+            return SmartCollectionCategory(id=cat_id, name=new_clean, created_at=now)
+
+    def delete_category(self, name: str) -> dict[str, Any]:
+        cleaned = " ".join((name or "").strip().split())
+        if not cleaned:
+            return {"deleted": False, "affected_collections": []}
+        norm = self._normalize_name(cleaned)
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            affected = [
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM smart_collections "
+                    "WHERE LOWER(TRIM(COALESCE(category, ''))) = ?",
+                    (norm,),
+                ).fetchall()
+            ]
+            if affected:
+                conn.execute(
+                    "UPDATE smart_collections SET category = NULL, updated_at = ? "
+                    "WHERE LOWER(TRIM(COALESCE(category, ''))) = ?",
+                    (now, norm),
+                )
+            cur = conn.execute(
+                "DELETE FROM smart_collection_categories WHERE normalized_name = ?",
+                (norm,),
+            )
+            return {
+                "deleted": cur.rowcount > 0 or bool(affected),
+                "affected_collections": affected,
+            }
 
     def delete_collection(
         self,
@@ -509,6 +686,7 @@ class SmartCollectionsRepository:
             name=str(row["name"]),
             folder_name=folder_name,
             folder_path=str(col_dir),
+            category=(row["category"] if "category" in row.keys() else None),
             thumbnail_path=thumb_path,
             storage_mode=str(row["storage_mode"] or "hardlink"),  # type: ignore[arg-type]
             image_counter=int(row["image_counter"] or 0),
@@ -981,6 +1159,171 @@ class SmartCollectionsRepository:
                     [collection_id, *col_rels],
                 )
             return deleted_items
+
+    def resequence_collection_items_batch(
+        self,
+        collection_id: str,
+        renames: list[tuple[str, str, str, str]],
+        *,
+        image_counter: int | None = None,
+        video_counter: int | None = None,
+    ) -> None:
+        """Atomically apply sequential path/filename renames & reset naming counters in SQLite.
+
+        Each tuple in ``renames`` is ``(item_id, old_rel, new_rel, new_filename)``.
+        """
+        now = datetime.now(UTC).isoformat()
+        with get_db_session(self.db_path) as conn:
+            if renames:
+                tmp_tag = f"__reseq_{uuid.uuid4().hex[:8]}__"
+
+                def _remap_collection_asset(
+                    old_aid: str, target_aid: str, target_rel: str, target_fn: str
+                ) -> None:
+                    row = conn.execute(
+                        "SELECT * FROM smart_media_assets WHERE id = ? AND collection_id = ?",
+                        (old_aid, collection_id),
+                    ).fetchone()
+                    if row is None:
+                        return
+                    if old_aid == target_aid:
+                        conn.execute(
+                            "UPDATE smart_media_assets "
+                            "SET relative_path = ?, filename = ? WHERE id = ?",
+                            (target_rel, target_fn, old_aid),
+                        )
+                        return
+                    cols = [k for k in row.keys()]
+                    vals = []
+                    for k in cols:
+                        if k == "id":
+                            vals.append(target_aid)
+                        elif k == "relative_path":
+                            vals.append(target_rel)
+                        elif k == "filename":
+                            vals.append(target_fn)
+                        else:
+                            vals.append(row[k])
+                    ph = ",".join("?" for _ in cols)
+                    conn.execute(
+                        f"INSERT INTO smart_media_assets ({','.join(cols)}) VALUES ({ph})",
+                        vals,
+                    )
+                    conn.execute(
+                        "UPDATE smart_media_fingerprints SET asset_id = ? WHERE asset_id = ?",
+                        (target_aid, old_aid),
+                    )
+                    conn.execute(
+                        "UPDATE smart_duplicate_group_members SET asset_id = ? WHERE asset_id = ?",
+                        (target_aid, old_aid),
+                    )
+                    conn.execute(
+                        "UPDATE smart_duplicate_groups SET recommended_asset_id = ? "
+                        "WHERE collection_id = ? AND recommended_asset_id = ?",
+                        (target_aid, collection_id, old_aid),
+                    )
+                    conn.execute(
+                        "UPDATE smart_collection_items SET asset_id = ? "
+                        "WHERE collection_id = ? AND asset_id = ?",
+                        (target_aid, collection_id, old_aid),
+                    )
+                    conn.execute("DELETE FROM smart_media_assets WHERE id = ?", (old_aid,))
+
+                # Pass 1: move collection items and collection-origin assets to unique temp keys
+                staged_assets: list[tuple[str, str, str, str]] = []
+                for idx, (item_id, old_rel, new_rel, new_fn) in enumerate(renames):
+                    tmp_item_id = f"{tmp_tag}it_{idx}"
+                    tmp_rel = f"{tmp_tag}rel_{idx}"
+                    conn.execute(
+                        "UPDATE smart_collection_items "
+                        "SET id = ?, collection_relative_path = ? "
+                        "WHERE id = ? AND collection_id = ?",
+                        (tmp_item_id, tmp_rel, item_id, collection_id),
+                    )
+                    arow = conn.execute(
+                        "SELECT id FROM smart_media_assets "
+                        "WHERE collection_id = ? AND origin = 'collection' AND relative_path = ?",
+                        (collection_id, old_rel),
+                    ).fetchone()
+                    if arow is not None:
+                        old_aid = str(arow["id"])
+                        tmp_aid = f"{tmp_tag}as_{idx}"
+                        _remap_collection_asset(old_aid, tmp_aid, tmp_rel, new_fn)
+                        final_aid = stable_id("sc_asset", collection_id, new_rel)
+                        staged_assets.append((tmp_aid, final_aid, new_rel, new_fn))
+
+                # Pass 2: assign final sequential paths & deterministic IDs
+                rel_map: dict[str, str] = {}
+                for idx, (_item_id, old_rel, new_rel, new_fn) in enumerate(renames):
+                    tmp_item_id = f"{tmp_tag}it_{idx}"
+                    new_item_id = stable_id("sc_item", collection_id, new_rel)
+                    rel_map[old_rel] = new_rel
+                    conn.execute(
+                        "UPDATE smart_collection_items "
+                        "SET id = ?, collection_relative_path = ?, filename = ?, updated_at = ? "
+                        "WHERE id = ? AND collection_id = ?",
+                        (new_item_id, new_rel, new_fn, now, tmp_item_id, collection_id),
+                    )
+                for tmp_aid, final_aid, new_rel, new_fn in staged_assets:
+                    _remap_collection_asset(tmp_aid, final_aid, new_rel, new_fn)
+
+                # Keep review decision provenance aligned with renamed collection paths
+                dec_rows = conn.execute(
+                    "SELECT * FROM smart_review_decisions WHERE collection_id = ?",
+                    (collection_id,),
+                ).fetchall()
+                for dr in dec_rows:
+                    ak = str(dr["asset_a_key"])
+                    bk = str(dr["asset_b_key"])
+                    kept = json.loads(dr["kept_keys_json"] or "[]")
+                    excl = json.loads(dr["excluded_keys_json"] or "[]")
+                    new_ak = rel_map.get(ak, ak)
+                    new_bk = rel_map.get(bk, bk)
+                    new_kept = [rel_map.get(k, k) for k in kept]
+                    new_excl = [rel_map.get(k, k) for k in excl]
+                    if (new_ak, new_bk, new_kept, new_excl) != (ak, bk, kept, excl):
+                        pair_key = str(dr["pair_key"])
+                        if not pair_key.startswith("manual_exclude|"):
+                            a_norm, b_norm = (
+                                (new_ak, new_bk) if new_ak <= new_bk else (new_bk, new_ak)
+                            )
+                            pair_key = f"{a_norm}||{b_norm}"
+                        try:
+                            conn.execute(
+                                """
+                                UPDATE smart_review_decisions
+                                SET pair_key = ?, asset_a_key = ?, asset_b_key = ?,
+                                    kept_keys_json = ?, excluded_keys_json = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    pair_key,
+                                    new_ak,
+                                    new_bk,
+                                    json.dumps(new_kept),
+                                    json.dumps(new_excl),
+                                    str(dr["id"]),
+                                ),
+                            )
+                        except sqlite3.IntegrityError:
+                            pass
+
+            if image_counter is not None and video_counter is not None:
+                conn.execute(
+                    "UPDATE smart_collections "
+                    "SET image_counter = ?, video_counter = ?, updated_at = ? WHERE id = ?",
+                    (image_counter, video_counter, now, collection_id),
+                )
+            elif image_counter is not None:
+                conn.execute(
+                    "UPDATE smart_collections SET image_counter = ?, updated_at = ? WHERE id = ?",
+                    (image_counter, now, collection_id),
+                )
+            elif video_counter is not None:
+                conn.execute(
+                    "UPDATE smart_collections SET video_counter = ?, updated_at = ? WHERE id = ?",
+                    (video_counter, now, collection_id),
+                )
 
     def save_duplicate_groups_batch(
         self,

@@ -52,15 +52,20 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
         name = str(params.get("name") or "").strip()
         sources = params.get("source_folders") or []
         storage_mode = str(params.get("storage_mode") or "hardlink")
+        category = params.get("category")
         if not name:
             raise TypeError("Parameter 'name' is required.")
         if not isinstance(sources, list):
             raise TypeError("Parameter 'source_folders' must be a list.")
         mgr = _manager_for_dispatcher(dispatcher)
+        cat_clean = (
+            str(category).strip() if isinstance(category, str) and category.strip() else None
+        )
         col = mgr.create_collection(
             name=name,
             source_folders=sources,
             storage_mode=storage_mode,  # type: ignore[arg-type]
+            category=cat_clean,
         )
         return {"collection": col}
 
@@ -98,11 +103,39 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
         col = mgr.update_settings(
             col_id,
             storage_mode=params.get("storage_mode"),
+            category=params.get("category"),
+            clear_category=bool(params.get("clear_category", False)),
             thumbnail_path=params.get("thumbnail_path"),
         )
         if col is None:
             raise ValueError(f"Smart Collection '{col_id}' not found.")
         return {"collection": col}
+
+    def sc_list_categories_handler(_params: dict[str, Any]) -> dict[str, Any]:
+        mgr = _manager_for_dispatcher(dispatcher)
+        return {"categories": mgr.list_categories()}
+
+    def sc_create_category_handler(params: dict[str, Any]) -> dict[str, Any]:
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise TypeError("Parameter 'name' is required.")
+        mgr = _manager_for_dispatcher(dispatcher)
+        return {"category": mgr.create_category(name)}
+
+    def sc_rename_category_handler(params: dict[str, Any]) -> dict[str, Any]:
+        old_name = str(params.get("old_name") or "").strip()
+        new_name = str(params.get("new_name") or "").strip()
+        if not old_name or not new_name:
+            raise TypeError("Parameters 'old_name' and 'new_name' are required.")
+        mgr = _manager_for_dispatcher(dispatcher)
+        return {"category": mgr.rename_category(old_name, new_name)}
+
+    def sc_delete_category_handler(params: dict[str, Any]) -> dict[str, Any]:
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise TypeError("Parameter 'name' is required.")
+        mgr = _manager_for_dispatcher(dispatcher)
+        return mgr.delete_category(name)
 
     def sc_delete_collection_handler(params: dict[str, Any]) -> dict[str, Any]:
         col_id = str(params.get("collection_id") or "").strip()
@@ -259,6 +292,10 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
     dispatcher.register("sc_update_sources", sc_update_sources_handler)
     dispatcher.register("sc_rename_collection", sc_rename_collection_handler)
     dispatcher.register("sc_update_settings", sc_update_settings_handler)
+    dispatcher.register("sc_list_categories", sc_list_categories_handler)
+    dispatcher.register("sc_create_category", sc_create_category_handler)
+    dispatcher.register("sc_rename_category", sc_rename_category_handler)
+    dispatcher.register("sc_delete_category", sc_delete_category_handler)
     dispatcher.register("sc_delete_collection", sc_delete_collection_handler)
     dispatcher.register("sc_discover_collections", sc_discover_collections_handler)
     dispatcher.register("sc_sync_manifests", sc_sync_manifests_handler)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import time
 import uuid
@@ -47,7 +49,7 @@ from .recovery import (
     safe_replace_collection_item,
 )
 from .repository import SmartCollectionsRepository
-from .storage import resolve_safe_relative
+from .storage import resolve_safe_relative, sanitize_collection_file_prefix
 from .video_analyzer import VideoProcessRegistry, analyze_videos_batch
 
 logger = get_logger("smart_collections.manager")
@@ -220,9 +222,11 @@ class SmartCollectionsManager:
         name: str,
         source_folders: list[dict[str, str]],
         storage_mode: StorageMode = "hardlink",
+        category: str | None = None,
     ) -> dict[str, Any]:
         col = self.repo.create_collection(
             name=name,
+            category=category,
             source_folders=source_folders,
             storage_mode=storage_mode,
             download_dir=self.download_dir,
@@ -266,18 +270,44 @@ class SmartCollectionsManager:
         collection_id: str,
         *,
         storage_mode: StorageMode | None = None,
+        category: str | None = None,
+        clear_category: bool = False,
         thumbnail_path: str | None = None,
     ) -> dict[str, Any] | None:
+        _ = thumbnail_path
         col = self.repo.update_collection_settings(
             collection_id,
             storage_mode=storage_mode,
-            thumbnail_path=thumbnail_path,
+            category=category,
+            clear_category=clear_category,
             download_dir=self.download_dir,
         )
         if col is None:
             return None
         sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
         return col.model_dump()
+
+    def list_categories(self) -> list[dict[str, Any]]:
+        return [c.model_dump() for c in self.repo.list_categories()]
+
+    def create_category(self, name: str) -> dict[str, Any]:
+        return self.repo.create_category(name).model_dump()
+
+    def rename_category(self, old_name: str, new_name: str) -> dict[str, Any]:
+        cat = self.repo.rename_category(old_name, new_name)
+        for col in self.repo.list_collections(download_dir=self.download_dir):
+            if col.category and col.category.strip().lower() == cat.name.strip().lower():
+                sync_collection_manifests(col.id, self.repo, download_dir=self.download_dir)
+        return cat.model_dump()
+
+    def delete_category(self, name: str) -> dict[str, Any]:
+        res = self.repo.delete_category(name)
+        for cid in res.get("affected_collections", []):
+            try:
+                sync_collection_manifests(cid, self.repo, download_dir=self.download_dir)
+            except Exception:
+                pass
+        return res
 
     def delete_collection(
         self, collection_id: str, *, delete_files: bool = False
@@ -1410,12 +1440,111 @@ class SmartCollectionsManager:
                 excluded_bytes_delta=deleted_bytes,
             )
 
+        renamed_count = self._resequence_remaining_items_after_delete(
+            collection_id=collection_id,
+            col=col,
+            affected_types={it.media_type for it in deleted_items},
+        )
+
         sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
         return {
             "deleted_count": len(deleted_items),
             "deleted_bytes": deleted_bytes,
             "deleted_item_ids": [it.id for it in deleted_items],
+            "renamed_count": renamed_count,
         }
+
+    def _resequence_remaining_items_after_delete(
+        self,
+        *,
+        collection_id: str,
+        col: SmartCollectionSummary,
+        affected_types: set[str],
+    ) -> int:
+        """Renumber remaining approved files sequentially cleanly on disk, DB, and manifests."""
+        seq_pat = re.compile(r"_(?:img|vdo)_(\d+)\.[^.]+$", re.IGNORECASE)
+
+        def _seq_key(it: SmartCollectionItem) -> tuple[int, str, str, str]:
+            m = seq_pat.search(it.filename)
+            num = int(m.group(1)) if m else 10**9
+            return (num, it.imported_at, it.filename.lower(), it.id)
+
+        prefix = sanitize_collection_file_prefix(col.name)
+        all_approved = self.repo.list_collection_items(collection_id, status="approved")
+        db_renames: list[tuple[str, str, str, str]] = []
+        disk_moves: list[tuple[Path, Path]] = []
+        new_img_counter: int | None = None
+        new_vdo_counter: int | None = None
+
+        for mtype in sorted(affected_types):
+            if mtype not in ("image", "video"):
+                continue
+            is_video = mtype == "video"
+            subdir = "videos" if is_video else "images"
+            tag = "vdo" if is_video else "img"
+            typed_items = sorted(
+                [it for it in all_approved if it.media_type == mtype],
+                key=_seq_key,
+            )
+
+            owned_paths: set[Path] = set()
+            abs_by_id: dict[str, Path] = {}
+            for it in typed_items:
+                try:
+                    ap = resolve_safe_relative(it.collection_relative_path, self.download_dir)
+                    abs_by_id[it.id] = ap
+                    if ap.exists():
+                        owned_paths.add(ap)
+                except Exception:
+                    continue
+
+            seq = 1
+            max_seq = 0
+            for it in typed_items:
+                ext = Path(it.filename).suffix.lstrip(".").lower() or (
+                    "mp4" if is_video else "jpg"
+                )
+                while True:
+                    cand_name = f"{prefix}_{tag}_{seq:04d}.{ext}"
+                    cand_rel = f"Collections/{col.folder_name}/{subdir}/{cand_name}"
+                    cand_abs = resolve_safe_relative(cand_rel, self.download_dir)
+                    if cand_abs.exists() and cand_abs not in owned_paths:
+                        seq += 1
+                        continue
+                    break
+                max_seq = seq
+                seq += 1
+
+                if it.collection_relative_path != cand_rel:
+                    old_abs = abs_by_id.get(it.id)
+                    db_renames.append((it.id, it.collection_relative_path, cand_rel, cand_name))
+                    if old_abs is not None and old_abs.is_file():
+                        disk_moves.append((old_abs, cand_abs))
+
+            if is_video:
+                new_vdo_counter = max_seq
+            else:
+                new_img_counter = max_seq
+
+        if disk_moves:
+            staged: list[tuple[Path, Path]] = []
+            for old_abs, dest_abs in disk_moves:
+                if old_abs == dest_abs:
+                    continue
+                tmp_abs = old_abs.with_name(f".reseq_{uuid.uuid4().hex[:8]}.tmp")
+                os.replace(old_abs, tmp_abs)
+                staged.append((tmp_abs, dest_abs))
+            for tmp_abs, dest_abs in staged:
+                dest_abs.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_abs, dest_abs)
+
+        self.repo.resequence_collection_items_batch(
+            collection_id,
+            db_renames,
+            image_counter=new_img_counter,
+            video_counter=new_vdo_counter,
+        )
+        return len(db_renames)
 
     def list_collection_items(self, collection_id: str) -> list[dict[str, Any]]:
         items = self.repo.list_collection_items(collection_id, status="approved")

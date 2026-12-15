@@ -57,7 +57,17 @@ def export_smart_collections_payload(conn: sqlite3.Connection) -> dict[str, Any]
     except sqlite3.OperationalError:
         return {}
 
+    try:
+        categories = _rows_to_dicts(
+            conn.execute(
+                "SELECT * FROM smart_collection_categories ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+        )
+    except sqlite3.OperationalError:
+        categories = []
+
     return {
+        "categories": categories,
         "collections": collections,
         "sources": _rows_to_dicts(
             conn.execute("SELECT * FROM smart_collection_sources").fetchall()
@@ -144,6 +154,7 @@ def import_smart_collections_payload(
             "smart_media_assets",
             "smart_collection_sources",
             "smart_collections",
+            "smart_collection_categories",
         ):
             try:
                 conn.execute(f"DELETE FROM {tbl}")
@@ -153,6 +164,9 @@ def import_smart_collections_payload(
     if not isinstance(payload, dict) or not payload:
         return summary
 
+    _safe_insert_rows(
+        conn, "smart_collection_categories", payload.get("categories"), mode=mode
+    )
     summary["smart_collections"] = _safe_insert_rows(
         conn, "smart_collections", payload.get("collections"), mode=mode
     )

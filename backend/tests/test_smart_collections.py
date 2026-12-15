@@ -581,30 +581,117 @@ def test_batch_resolve_and_archive_item_deletion_sync_db_and_manifests(tmp_path:
 
     del_res = mgr.delete_collection_items(collection_id=col["id"], item_ids=[to_del["id"]])
     assert del_res["deleted_count"] == 1
-    assert not col_file.exists()
+    assert del_res["renamed_count"] >= 1
     # Original source file remains safe in Facebook folder
     assert (fb_img / "u1.png").is_file()
 
     remaining_archive = mgr.list_collection_items(col["id"])
     assert len(remaining_archive) == 2
-    assert all(it["id"] != to_del["id"] for it in remaining_archive)
-
-    # collection.json & fingerprints.json & review_history.json must reflect deletion
-    col_dir = Path(col["folder_path"])
-    col_manifest = json.loads((col_dir / "collection.json").read_text(encoding="utf-8"))
-    assert all(it["id"] != to_del["id"] for it in col_manifest["items"])
-    fp_manifest = json.loads((col_dir / "fingerprints.json").read_text(encoding="utf-8"))
     assert all(
-        a["relative_path"] != to_del["collection_relative_path"]
-        for a in fp_manifest["assets"]
+        it["source_relative_path"] != to_del["source_relative_path"]
+        for it in remaining_archive
     )
+
+    # Remaining files on disk must be renumbered sequentially from _0001.._0002
+    col_dir = Path(col["folder_path"])
+    disk_images = sorted(p.name for p in (col_dir / "images").iterdir() if p.is_file())
+    assert [n.rsplit(".", 1)[0] for n in disk_images] == [
+        "Batch_Archive_img_0001",
+        "Batch_Archive_img_0002",
+    ]
+    refreshed_col = mgr.get_collection(col["id"])
+    assert refreshed_col is not None
+    assert refreshed_col["image_counter"] == 2
+
+    # collection.json & fingerprints.json & review_history.json must reflect deletion & renumbering
+    col_manifest = json.loads((col_dir / "collection.json").read_text(encoding="utf-8"))
+    assert all(
+        it["source_relative_path"] != to_del["source_relative_path"]
+        for it in col_manifest["items"]
+    )
+    assert col_manifest["collection"]["image_counter"] == 2
+    assert sorted(it["filename"] for it in col_manifest["items"]) == disk_images
+
+    fp_manifest = json.loads((col_dir / "fingerprints.json").read_text(encoding="utf-8"))
+    col_assets = [a for a in fp_manifest["assets"] if a["origin"] == "collection"]
+    assert sorted(a["filename"] for a in col_assets) == disk_images
+
     rev_manifest = json.loads((col_dir / "review_history.json").read_text(encoding="utf-8"))
     assert any(
         to_del["source_relative_path"] in dec["excluded_keys"]
         for dec in rev_manifest["decisions"]
     )
 
-    # Incremental New Scan must NOT re-import the manually deleted item
+    # Incremental New Scan must NOT re-import deleted item & reuses resequenced fingerprints
     s2 = mgr.start_scan(col["id"], background=False)
     assert s2["unique_auto_imported"] == 0
+    assert s2["reused_fingerprints"] >= 2
     assert len(mgr.list_collection_items(col["id"])) == 2
+
+    # Adding a brand-new unique file now takes slot _0003 right after _0002
+    _make_patterned_image(fb_img / "u2.png", seed=77, width=480, height=360)
+    s3 = mgr.start_scan(col["id"], background=False)
+    assert s3["unique_auto_imported"] == 1
+    names_after = sorted(it["filename"] for it in mgr.list_collection_items(col["id"]))
+    assert names_after[-1].startswith("Batch_Archive_img_0003.")
+
+
+def test_smart_collection_categories_crud_manifest_and_backup(tmp_path: Path) -> None:
+    """User-defined Smart Collection categories persist across DB, manifests, and backups."""
+    dl_dir, _, media_repo, mgr = _init_env(tmp_path)
+    fb_img = dl_dir / "Facebook" / "cat_creator" / "images"
+    _make_patterned_image(fb_img / "c1.png", seed=5)
+
+    extra_cat = mgr.create_category("Cosplay")
+    assert extra_cat["name"] == "Cosplay"
+
+    col = mgr.create_collection(
+        name="Yuna",
+        category="Models",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "cat_creator",
+                "relative_path": "Facebook/cat_creator",
+            }
+        ],
+    )
+    assert col["category"] == "Models"
+    cat_names = [c["name"] for c in mgr.list_categories()]
+    assert "Cosplay" in cat_names
+    assert "Models" in cat_names
+
+    # Rename category updates both category registry and assigned collection
+    mgr.rename_category("Models", "Top Models")
+    col_after_rename = mgr.get_collection(col["id"])
+    assert col_after_rename is not None
+    assert col_after_rename["category"] == "Top Models"
+    col_manifest = json.loads(
+        (Path(col["folder_path"]) / "collection.json").read_text(encoding="utf-8")
+    )
+    assert col_manifest["collection"]["category"] == "Top Models"
+
+    # Backup preserves category + custom empty category list
+    backup_payload = build_portable_backup(media_repo)
+    backup_file = tmp_path / "cat_backup.json"
+    backup_file.write_text(json.dumps(backup_payload), encoding="utf-8")
+
+    db_b = tmp_path / "restored.db"
+    repo_b = MediaRepository(db_path=db_b)
+    import_portable_backup(backup_file, repo_b, mode="merge")
+    mgr_b = SmartCollectionsManager(
+        repository=SmartCollectionsRepository(db_path=db_b),
+        download_dir=dl_dir,
+    )
+    assert {c["name"] for c in mgr_b.list_categories()} >= {"Cosplay", "Top Models"}
+    assert mgr_b.get_collection(col["id"])["category"] == "Top Models"
+
+    # Delete category unassigns collections without deleting the collection
+    mgr.delete_category("Top Models")
+    assert mgr.get_collection(col["id"])["category"] is None
+
+    # Update category via update_settings
+    updated = mgr.update_settings(col["id"], category="Cosplay")
+    assert updated is not None
+    assert updated["category"] == "Cosplay"

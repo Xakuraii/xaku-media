@@ -681,6 +681,11 @@ const api: DesktopApi = {
   scRenameCollection: async (collectionId: string, newName: string) =>
     ipcRenderer.invoke("python:scRenameCollection", collectionId, newName),
   scUpdateSettings: async (params) => ipcRenderer.invoke("python:scUpdateSettings", params),
+  scListCategories: async () => ipcRenderer.invoke("python:scListCategories"),
+  scCreateCategory: async (name: string) => ipcRenderer.invoke("python:scCreateCategory", name),
+  scRenameCategory: async (oldName: string, newName: string) =>
+    ipcRenderer.invoke("python:scRenameCategory", oldName, newName),
+  scDeleteCategory: async (name: string) => ipcRenderer.invoke("python:scDeleteCategory", name),
   scDeleteCollection: async (collectionId: string, deleteFiles = false) =>
     ipcRenderer.invoke("python:scDeleteCollection", collectionId, deleteFiles),
   scDiscoverCollections: async () => ipcRenderer.invoke("python:scDiscoverCollections"),

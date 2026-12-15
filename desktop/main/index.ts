@@ -1147,7 +1147,7 @@ function safeHttpsUrl(raw: unknown): string | null {
       }
 
       const token = crypto.randomUUID();
-      if (previewStreamRegistry.size >= 40) {
+      if (previewStreamRegistry.size >= 500) {
         const oldestKey = previewStreamRegistry.keys().next().value;
         if (oldestKey) previewStreamRegistry.delete(oldestKey);
       }
@@ -1556,6 +1556,25 @@ function safeHttpsUrl(raw: unknown): string | null {
   );
   ipcMain.handle("python:scUpdateSettings", async (_event, params: any) => {
     return pythonBridge.sendRequest("sc_update_settings", params, 60000);
+  });
+  ipcMain.handle("python:scListCategories", async () => {
+    return pythonBridge.sendRequest("sc_list_categories", {}, 30000);
+  });
+  ipcMain.handle("python:scCreateCategory", async (_event, name: string) => {
+    return pythonBridge.sendRequest("sc_create_category", { name }, 30000);
+  });
+  ipcMain.handle(
+    "python:scRenameCategory",
+    async (_event, oldName: string, newName: string) => {
+      return pythonBridge.sendRequest(
+        "sc_rename_category",
+        { old_name: oldName, new_name: newName },
+        30000
+      );
+    }
+  );
+  ipcMain.handle("python:scDeleteCategory", async (_event, name: string) => {
+    return pythonBridge.sendRequest("sc_delete_category", { name }, 30000);
   });
   ipcMain.handle(
     "python:scDeleteCollection",
