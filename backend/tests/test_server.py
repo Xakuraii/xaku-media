@@ -116,15 +116,12 @@ def test_stdio_server_loop() -> None:
     output_lines = [line.strip() for line in output_stream.getvalue().splitlines() if line.strip()]
     assert len(output_lines) == 3
 
-    # Response 1: Valid ping
-    resp1 = json.loads(output_lines[0])
-    assert resp1["id"] == 1
+    parsed = [json.loads(line) for line in output_lines]
+    # Response 1: Valid ping (worker thread may finish before or after inline parse errors)
+    resp1 = next(r for r in parsed if r.get("id") == 1)
     assert resp1["result"]["status"] == "ok"
 
-    # Response 2: Parse error
-    resp2 = json.loads(output_lines[1])
-    assert resp2["error"]["code"] == PARSE_ERROR
-
-    # Response 3: Invalid request error
-    resp3 = json.loads(output_lines[2])
-    assert resp3["error"]["code"] == INVALID_REQUEST
+    # Response 2 & 3: Parse error and invalid request error
+    error_codes = {r["error"]["code"] for r in parsed if isinstance(r.get("error"), dict)}
+    assert PARSE_ERROR in error_codes
+    assert INVALID_REQUEST in error_codes

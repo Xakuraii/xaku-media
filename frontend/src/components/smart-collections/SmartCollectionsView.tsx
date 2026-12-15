@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type {
   DiscoveredMediaItem,
+  SmartCollectionCategoryRecord,
   SmartCollectionItemRecord,
   SmartCollectionSummary,
   SmartDuplicateGroupRecord,
@@ -34,6 +35,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
   onOpenPreview,
 }) => {
   const [collections, setCollections] = useState<SmartCollectionSummary[]>([]);
+  const [categories, setCategories] = useState<SmartCollectionCategoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
@@ -61,8 +63,14 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
       return;
     }
     try {
-      const res = await window.api.scListCollections();
-      setCollections(res.collections || []);
+      const [colRes, catRes] = await Promise.all([
+        window.api.scListCollections(),
+        window.api.scListCategories?.().catch(() => null),
+      ]);
+      setCollections(colRes.collections || []);
+      if (catRes?.categories) {
+        setCategories(catRes.categories);
+      }
     } finally {
       setLoading(false);
     }
@@ -245,8 +253,12 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
       await refreshCollectionDetail(selectedCollectionId);
       await refreshCollections();
       if (res) {
+        const reseqNote =
+          res.renamed_count && res.renamed_count > 0
+            ? ` and renumbered ${res.renamed_count} remaining file(s) sequentially`
+            : "";
         setBanner(
-          `Removed ${res.deleted_count} item(s) (${formatBytes(res.deleted_bytes)}) from Collection archive and manifests.`
+          `Removed ${res.deleted_count} item(s) (${formatBytes(res.deleted_bytes)})${reseqNote} in Collection archive, database, and JSON manifests.`
         );
       }
     } catch (err: any) {
@@ -274,6 +286,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
       {!activeCollection ? (
         <CollectionDashboard
           collections={collections}
+          categories={categories}
           activeScansByCollection={activeScans}
           loading={loading}
           onCreateClick={() => setCreateOpen(true)}
@@ -290,6 +303,26 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
           onRecoverStorage={(cid) => setRecoveryTargetId(cid)}
           onRenameCollection={async (cid, newName) => {
             await window.api?.scRenameCollection?.(cid, newName);
+            await refreshCollections();
+          }}
+          onSetCollectionCategory={async (cid, category) => {
+            await window.api?.scUpdateSettings?.({
+              collection_id: cid,
+              category: category ?? null,
+              clear_category: !category,
+            });
+            await refreshCollections();
+          }}
+          onCreateCategory={async (name) => {
+            await window.api?.scCreateCategory?.(name);
+            await refreshCollections();
+          }}
+          onRenameCategory={async (oldName, newName) => {
+            await window.api?.scRenameCategory?.(oldName, newName);
+            await refreshCollections();
+          }}
+          onDeleteCategory={async (name) => {
+            await window.api?.scDeleteCategory?.(name);
             await refreshCollections();
           }}
           onDeleteCollection={async (cid, deleteFiles) => {
@@ -333,7 +366,14 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
                 <ArrowLeft className="h-4 w-4" />
               </button>
               <div>
-                <h1 className="text-lg font-bold text-ink">{activeCollection.name}</h1>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-lg font-bold text-ink">{activeCollection.name}</h1>
+                  {activeCollection.category && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#e53945]/10 border border-[#e53945]/30 text-[10px] font-mono text-[#e53945]">
+                      {activeCollection.category}
+                    </span>
+                  )}
+                </div>
                 <p className="text-[11px] font-mono text-muted">
                   Collections/{activeCollection.folder_name} · {activeCollection.photos_count} photos ·{" "}
                   {activeCollection.videos_count} videos ·{" "}
@@ -552,6 +592,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
 
       <CreateCollectionModal
         open={createOpen}
+        categories={categories.map((c) => c.name)}
         onClose={() => setCreateOpen(false)}
         onCreate={async (payload) => {
           const res = await window.api?.scCreateCollection?.(payload);

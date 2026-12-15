@@ -33,14 +33,14 @@ export const RELEASE_CONFIG: ReleaseAssetInfo = {
   installer: {
     filename: "XakuMedia-Setup-2.3.0.exe",
     sizeFormatted: "177 MB",
-    sizeBytes: 185736213,
+    sizeBytes: 185746270,
     downloadUrl:
       "https://github.com/Xakuraii/xaku-media/releases/download/v2.3.0/XakuMedia-Setup-2.3.0.exe",
   },
   portable: {
     filename: "XakuMedia-Portable-2.3.0.exe",
     sizeFormatted: "156 MB",
-    sizeBytes: 164015287,
+    sizeBytes: 164026205,
     downloadUrl:
       "https://github.com/Xakuraii/xaku-media/releases/download/v2.3.0/XakuMedia-Portable-2.3.0.exe",
   },

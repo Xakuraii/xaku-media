@@ -10,6 +10,7 @@ import {
   Layers,
   Loader2,
   Play,
+  RefreshCw,
   Search,
   Square,
   Sparkles,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import type { DiscoveredMediaItem } from "../../../../desktop/shared/types";
 import { itemMatchesReviewFilter } from "./filterUtils";
+import { ScanThumbnailImage } from "./ScanThumbnailImage";
 import {
   isItemDownloaded,
   isItemHandled,
@@ -307,7 +309,20 @@ export function PostBrowser({
 
   const [renderLimit, setRenderLimit] = useState(POST_PAGE_SIZE);
   const [expandedPostIds, setExpandedPostIds] = useState<Set<string>>(() => new Set());
+  const [thumbRefreshEpoch, setThumbRefreshEpoch] = useState(0);
+  const [brokenThumbIds, setBrokenThumbIds] = useState<Set<string>>(() => new Set());
   const loadMorePostsRef = useRef<HTMLDivElement>(null);
+
+  const handleThumbStatusChange = useCallback((itemId: string, isBroken: boolean) => {
+    setBrokenThumbIds((prev) => {
+      const currentlyHas = prev.has(itemId);
+      if (currentlyHas === isBroken) return prev;
+      const next = new Set(prev);
+      if (isBroken) next.add(itemId);
+      else next.delete(itemId);
+      return next;
+    });
+  }, []);
   useEffect(() => {
     setRenderLimit(POST_PAGE_SIZE);
   }, [
@@ -616,6 +631,23 @@ export function PostBrowser({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setThumbRefreshEpoch((e) => e + 1)}
+            title="Retry and reload broken/unloaded thumbnails only without changing selections, skips, or filters"
+            className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${
+              brokenThumbIds.size > 0
+                ? "border-sky-500/40 bg-sky-500/10 text-sky-600 hover:bg-sky-500/20 dark:text-sky-400"
+                : "border-hairline bg-surface text-ink hover:bg-raised"
+            }`}
+          >
+            <RefreshCw className="h-4 w-4" />
+            <span>
+              {brokenThumbIds.size > 0
+                ? `Reload Thumbnails (${brokenThumbIds.size})`
+                : "Reload Thumbnails"}
+            </span>
+          </button>
           {selectedSkippedCount > 0 && (
             <button
               type="button"
@@ -700,6 +732,8 @@ export function PostBrowser({
               onSaveLink={onSaveLink}
               onSelectVideos={() => onSelectByType("video")}
               onPreviewItem={onPreviewItem}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={handleThumbStatusChange}
             />
           )}
 
@@ -723,6 +757,8 @@ export function PostBrowser({
               }
               onDownloadAll={() => onDownloadItems(standalonePhotos.map((entry) => entry.item))}
               onPreviewItem={onPreviewItem}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={handleThumbStatusChange}
             />
           )}
 
@@ -746,6 +782,8 @@ export function PostBrowser({
               onSaveLink={onSaveLink}
               onDownloadItems={onDownloadItems}
               onPreviewItem={onPreviewItem}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={handleThumbStatusChange}
             />
           ))}
         </div>
@@ -781,6 +819,8 @@ const VideoShelf = memo(function VideoShelf({
   onSaveLink,
   onSelectVideos,
   onPreviewItem,
+  thumbRefreshEpoch,
+  onThumbStatusChange,
 }: {
   entries: VideoEntry[];
   totalCount: number;
@@ -799,6 +839,8 @@ const VideoShelf = memo(function VideoShelf({
   ) => void;
   onSelectVideos: () => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
+  thumbRefreshEpoch: number;
+  onThumbStatusChange?: (itemId: string, broken: boolean) => void;
 }) {
   const [videoLimit, setVideoLimit] = useState(VIDEO_PAGE_SIZE);
 
@@ -865,6 +907,8 @@ const VideoShelf = memo(function VideoShelf({
               onToggleItem={onToggleMedia}
               onPreviewItem={onPreviewItem}
               onSaveLink={onSaveLink}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={onThumbStatusChange}
             />
           );
         })}
@@ -913,6 +957,8 @@ const PhotoShelf = memo(function PhotoShelf({
   onSelectPhotos,
   onDownloadAll,
   onPreviewItem,
+  thumbRefreshEpoch,
+  onThumbStatusChange,
 }: {
   entries: ImageEntry[];
   totalCount: number;
@@ -932,6 +978,8 @@ const PhotoShelf = memo(function PhotoShelf({
   onSelectPhotos: () => void;
   onDownloadAll: () => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
+  thumbRefreshEpoch: number;
+  onThumbStatusChange?: (itemId: string, broken: boolean) => void;
 }) {
   const [photoLimit, setPhotoLimit] = useState(PHOTO_PAGE_SIZE);
   const shownPhotos = useMemo(
@@ -999,6 +1047,8 @@ const PhotoShelf = memo(function PhotoShelf({
               onToggleItem={onToggleMedia}
               onPreviewItem={onPreviewItem}
               onSaveLink={onSaveLink}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={onThumbStatusChange}
             />
           );
         })}
@@ -1048,6 +1098,8 @@ const PostGroup = memo(function PostGroup({
   onSaveLink,
   onDownloadItems,
   onPreviewItem,
+  thumbRefreshEpoch,
+  onThumbStatusChange,
 }: {
   post: PostWithScan;
   visibleItems?: DiscoveredMediaItem[];
@@ -1070,6 +1122,8 @@ const PostGroup = memo(function PostGroup({
   ) => void;
   onDownloadItems: (items: DiscoveredMediaItem[]) => void;
   onPreviewItem?: (item: DiscoveredMediaItem) => void;
+  thumbRefreshEpoch: number;
+  onThumbStatusChange?: (itemId: string, broken: boolean) => void;
 }) {
   const items = useMemo(
     () => visibleItems ?? visibleMedia(post, filter),
@@ -1197,6 +1251,8 @@ const PostGroup = memo(function PostGroup({
               onToggleItem={onToggleMedia}
               onPreviewItem={onPreviewItem}
               onSaveLink={itemSource.url && itemThumb ? onSaveLink : undefined}
+              thumbRefreshEpoch={thumbRefreshEpoch}
+              onThumbStatusChange={onThumbStatusChange}
             />
           );
         })}
@@ -1253,6 +1309,8 @@ const MediaCard = memo(function MediaCard({
   onToggleItem,
   onPreviewItem,
   onSaveLink,
+  thumbRefreshEpoch = 0,
+  onThumbStatusChange,
 }: {
   item: DiscoveredMediaItem;
   index: number;
@@ -1274,6 +1332,8 @@ const MediaCard = memo(function MediaCard({
     title: string,
     extra?: { author?: string | null; thumbnail_url?: string | null }
   ) => void;
+  thumbRefreshEpoch?: number;
+  onThumbStatusChange?: (itemId: string, broken: boolean) => void;
 }) {
   const displaySize = chosenFormat?.filesize_bytes ?? item.filesize_bytes;
   const displayRes = chosenFormat?.resolution || null;
@@ -1302,26 +1362,11 @@ const MediaCard = memo(function MediaCard({
           onPreviewItem ? "cursor-pointer" : ""
         }`}
       >
-        {item.thumbnail_url ? (
-          <img
-            src={item.thumbnail_url}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            referrerPolicy="no-referrer"
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center text-muted">
-            {item.media_type === "video" ? (
-              <Film className="h-8 w-8 stroke-1" />
-            ) : item.media_type === "image" ? (
-              <ImageIcon className="h-8 w-8 stroke-1" />
-            ) : (
-              <Layers className="h-8 w-8 stroke-1" />
-            )}
-          </div>
-        )}
+        <ScanThumbnailImage
+          item={item}
+          refreshEpoch={thumbRefreshEpoch}
+          onStatusChange={onThumbStatusChange}
+        />
         {onPreviewItem && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover:opacity-100">
             <span className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-on-accent shadow-lg">

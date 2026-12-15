@@ -553,3 +553,46 @@ export function computeScanProgress(snapshot: ScanJobSnapshot, now: number) {
             : null;
   return { running, elapsed, percent, target, totalPages, stageLabel };
 }
+
+export interface ScanThumbnailCandidate {
+  url: string;
+  headers?: Record<string, string>;
+}
+
+/**
+ * Build ordered thumbnail URL candidates for Scan Media cards.
+ * Images fall back from `thumbnail_url` to `original_url` and direct formats so
+ * cards stay visible even if a low-res CDN thumb 403s or expires while Preview works.
+ */
+export function buildScanThumbnailCandidates(
+  item: DiscoveredMediaItem
+): ScanThumbnailCandidate[] {
+  const formats = item.available_formats || [];
+  const defaultHeaders = formats.find((f) => f.http_headers)?.http_headers;
+  const rawList: ScanThumbnailCandidate[] = [];
+  if (item.thumbnail_url) {
+    rawList.push({ url: item.thumbnail_url, headers: defaultHeaders });
+  }
+  if (item.media_type === "image") {
+    if (item.original_url) {
+      rawList.push({ url: item.original_url, headers: defaultHeaders });
+    }
+    for (const fmt of formats) {
+      if (
+        fmt.url &&
+        !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(fmt.url)
+      ) {
+        rawList.push({ url: fmt.url, headers: fmt.http_headers || defaultHeaders });
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const out: ScanThumbnailCandidate[] = [];
+  for (const entry of rawList) {
+    const clean = (entry.url || "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push({ url: clean, headers: entry.headers });
+  }
+  return out;
+}

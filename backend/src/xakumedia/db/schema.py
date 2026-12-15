@@ -7,7 +7,7 @@ from ..exceptions.base import DatabaseError
 
 logger = get_logger("db.schema")
 
-CURRENT_SCHEMA_VERSION = 11
+CURRENT_SCHEMA_VERSION = 12
 
 MIGRATION_V1 = """
 -- Schema version tracking
@@ -222,6 +222,7 @@ CREATE TABLE IF NOT EXISTS smart_collections (
     name TEXT NOT NULL,
     normalized_name TEXT UNIQUE NOT NULL,
     folder_name TEXT UNIQUE NOT NULL,
+    category TEXT,
     storage_mode TEXT NOT NULL DEFAULT 'hardlink',
     image_counter INTEGER NOT NULL DEFAULT 0,
     video_counter INTEGER NOT NULL DEFAULT 0,
@@ -232,6 +233,13 @@ CREATE TABLE IF NOT EXISTS smart_collections (
     excluded_duplicate_bytes INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS smart_collection_categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    normalized_name TEXT UNIQUE NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS smart_collection_sources (
@@ -615,7 +623,30 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.commit()
             logger.info("Database migration V11 applied successfully.")
 
+        if current_v < 12:
+            logger.info("Applying database migration V12 (Smart Collections Categories)...")
+            _add_column_if_missing(conn, "smart_collections", "category", "TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS smart_collection_categories (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    normalized_name TEXT UNIQUE NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            conn.execute("INSERT INTO schema_version (version) VALUES (12)")
+            conn.commit()
+            logger.info("Database migration V12 applied successfully.")
+
         # Self-healing column checks for pre-existing local databases
+        _add_column_if_missing(
+            conn,
+            "smart_collections",
+            "category",
+            "TEXT",
+        )
         _add_column_if_missing(
             conn,
             "saved_sources",

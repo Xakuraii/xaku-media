@@ -667,11 +667,18 @@ export interface SmartCollectionSourceRecord {
   added_at: string;
 }
 
+export interface SmartCollectionCategoryRecord {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
 export interface SmartCollectionSummary {
   id: string;
   name: string;
   folder_name: string;
   folder_path: string;
+  category?: string | null;
   thumbnail_path?: string | null;
   storage_mode: "hardlink" | "copy" | "move";
   image_counter: number;
@@ -1562,6 +1569,7 @@ export interface DesktopApi {
   scGetCollection?: (collectionId: string) => Promise<{ collection: SmartCollectionSummary }>;
   scCreateCollection?: (params: {
     name: string;
+    category?: string | null;
     source_folders: Array<{ platform: string; source_name: string; relative_path: string }>;
     storage_mode?: "hardlink" | "copy" | "move";
   }) => Promise<{ collection: SmartCollectionSummary }>;
@@ -1578,8 +1586,21 @@ export interface DesktopApi {
   scUpdateSettings?: (params: {
     collection_id: string;
     storage_mode?: "hardlink" | "copy" | "move";
+    category?: string | null;
+    clear_category?: boolean;
     thumbnail_path?: string | null;
   }) => Promise<{ collection: SmartCollectionSummary }>;
+  scListCategories?: () => Promise<{ categories: SmartCollectionCategoryRecord[] }>;
+  scCreateCategory?: (
+    name: string
+  ) => Promise<{ category: SmartCollectionCategoryRecord }>;
+  scRenameCategory?: (
+    oldName: string,
+    newName: string
+  ) => Promise<{ category: SmartCollectionCategoryRecord }>;
+  scDeleteCategory?: (
+    name: string
+  ) => Promise<{ deleted: boolean; affected_collections: string[] }>;
   scDeleteCollection?: (
     collectionId: string,
     deleteFiles?: boolean
@@ -1644,6 +1665,7 @@ export interface DesktopApi {
     deleted_count: number;
     deleted_bytes: number;
     deleted_item_ids: string[];
+    renamed_count?: number;
   }>;
   scListFailedAssets?: (
     collectionId: string

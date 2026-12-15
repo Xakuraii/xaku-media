@@ -13,6 +13,7 @@ from ..core.config import default_config
 from ..core.logging import get_logger
 from ..db.connection import get_db_session
 from ..utils.paths import validate_destination_path
+from ..utils.stable_ids import stable_id
 from .models import (
     SC_ALGO_VERSION,
     SC_MANIFEST_SCHEMA_VERSION,
@@ -109,6 +110,7 @@ def sync_collection_manifests(
                 "id": summary.id,
                 "name": summary.name,
                 "folder_name": summary.folder_name,
+                "category": summary.category,
                 "storage_mode": summary.storage_mode,
                 "image_counter": summary.image_counter,
                 "video_counter": summary.video_counter,
@@ -238,6 +240,7 @@ def restore_collection_from_dir(
         raise ValueError("collection.json is missing required id or name fields.")
 
     norm_name = name.lower()
+    cat_raw = " ".join(str(meta.get("category") or "").strip().split()) or None
     now = datetime.now(UTC).isoformat()
     storage_mode = str(meta.get("storage_mode") or "hardlink")
     if storage_mode not in ("hardlink", "copy", "move"):
@@ -249,15 +252,16 @@ def restore_collection_from_dir(
         conn.execute(
             """
             INSERT INTO smart_collections (
-                id, name, normalized_name, folder_name, storage_mode,
+                id, name, normalized_name, folder_name, category, storage_mode,
                 image_counter, video_counter, manifest_revision,
                 last_scan_at, last_scan_status, recovered_bytes_actual,
                 excluded_duplicate_bytes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 normalized_name = excluded.normalized_name,
                 folder_name = excluded.folder_name,
+                category = COALESCE(excluded.category, smart_collections.category),
                 storage_mode = excluded.storage_mode,
                 image_counter = MAX(smart_collections.image_counter, excluded.image_counter),
                 video_counter = MAX(smart_collections.video_counter, excluded.video_counter),
@@ -281,6 +285,7 @@ def restore_collection_from_dir(
                 name,
                 norm_name,
                 folder_name,
+                cat_raw,
                 storage_mode,
                 int(meta.get("image_counter") or 0),
                 int(meta.get("video_counter") or 0),
@@ -293,6 +298,16 @@ def restore_collection_from_dir(
                 now,
             ),
         )
+        if cat_raw:
+            cat_norm = repo._normalize_name(cat_raw)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO smart_collection_categories (
+                    id, name, normalized_name, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (stable_id("sc_cat", cat_norm), cat_raw, cat_norm, now),
+            )
 
         # Linked sources validated cleanly against relocated root
         linked_sources = col_json.get("linked_sources") or []

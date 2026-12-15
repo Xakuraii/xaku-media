@@ -203,6 +203,14 @@ class SmartStorageOperation(BaseModel):
     completed_at: str | None = None
 
 
+class SmartCollectionCategory(BaseModel):
+    """User-defined category for organizing Smart Collections."""
+
+    id: str
+    name: str
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
 class SmartCollectionSummary(BaseModel):
     """Dashboard summary for a Smart Collection."""
 
@@ -210,6 +218,7 @@ class SmartCollectionSummary(BaseModel):
     name: str
     folder_name: str
     folder_path: str
+    category: str | None = None
     thumbnail_path: str | None = None
     storage_mode: StorageMode = "hardlink"
     image_counter: int = 0
