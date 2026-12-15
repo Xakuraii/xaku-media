@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
-**Last Updated:** December 9, 2026
-**Active Milestone:** XakuMedia v2.2.0 — Accelerated Rust Transfers, Universal Scan Cache & Cross-Device Portable Backup
-**Overall Status:** Updated to **v2.2.0** adding **Cross-Device Portable Database & Scan Cache Backup / Restore** (`db/backup.py`, deterministic source IDs, Settings UI), **Accelerated Rust Multi-Part Range & Parallel Dual-Stream Downloads** (`engine-rs`), **Universal Scan Cache** across all scans so `Only New` scans skip known settled posts fast while keeping normal scans complete and social sessions safe, **Real-Time Saved Source Avatar Refresh** (`Cache-Control: no-cache`, `?v=` cache-busting, live `source:updated` events), **X / YouTube / Unicode handle fixes**, and cleaned developer automation in `scripts/` on top of `v2.1.0`.
+**Last Updated:** December 15, 2026
+**Active Milestone:** XakuMedia v2.3.0 — Smart Collections Deduplication, Nested Collections & Versioned Releases
+**Overall Status:** Updated to **v2.3.0** shipping **Smart Collections** (Rust BLAKE3 + calibrated v2 perceptual PDQ/`64×64` windowed SSIM photo & FFmpeg temporal patch-SSIM video deduplication, `xakumedia-library.json` skipped-item exclusion, full-collection comparison across incremental `New Scan`s, NTFS hard links, `Recover Storage` Recycle Bin cleanup, and local HEVC H.264/thumbnail preview fallback), **Nested Collection Folders** across Saved Sources and Favorites, **Download Library** date/name sorting and Saved Source avatar previews, enhanced **Google Search SEO** on the public landing page, and **per-version `dist-package/v<version>/` organization**.
 
 ---
 
@@ -380,6 +380,14 @@ The system relies on a secure 3-tier desktop architecture:
     - Fixed Saved Source avatar refresh latency via `Cache-Control: no-cache` on `media-loader://`, query cache-busting, stale disk-cache invalidation, non-blocking background avatar caching with bounded 350ms explicit-thumbnail join, optimistic UI updates, and live `source:updated` push events.
     - Implemented cross-device **Portable Database Backup & Restore** (`db/backup.py`, Settings UI, deterministic `stable_id("source", ...)` IDs, `merge`/`replace` restore modes, `xakumedia-library.json` settled cache folding, secret-header sanitization, zero local path/cookie leakage) and cleaned up dead scripts (`scripts/benchmark_engine.py`, `generate_icons.py`) while keeping and updating `scripts/run.ps1` and `scripts/README.md`.
     - **Verification & Packaging:** `cargo test --manifest-path engine-rs/Cargo.toml` (**5 passed**), `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**365 passed**), `npm run typecheck` clean, `npm run test:frontend` (**22 passed**), `npm run test:desktop` smoke test passed (`2.2.0`), and `npm run build` + `npm run package:win` built `XakuMedia-Setup-2.2.0.exe` (`184,622,955` bytes), `XakuMedia-Portable-2.2.0.exe` (`163,013,241` bytes), and `win-unpacked/XakuMedia.exe` (`188,875,776` bytes).
+  - **Smart Collections — Local Rust + FFmpeg Media Deduplication & Unified Archive Management (`engine-rs/src/media_analysis/`, `backend/src/xakumedia/smart_collections/`, `db/schema.py` V11, `db/backup.py`, `frontend/src/components/smart-collections/`):**
+    - Added the top-level **Smart Collections** tab allowing creators' already-downloaded folders across Facebook, Instagram, TikTok, YouTube, X, and other platforms to be combined into `Collections/<Creator Name>/{images/,videos/,collection.json,fingerprints.json,review_history.json}` (defaulting to NTFS Hard Links, plus Copy and explicit Move, without modifying Scan Media, Downloads, or Download Library manifests).
+    - Extended Rust (`_xaku_native.pyd` + `blake3` + `image`) with `SC_ALGO_VERSION = 2`: streaming BLAKE3 exact hashing, decoded pixel hashing, 256-bit PDQ DCT + 64-bit pHash + dHash + 5-region crop + dihedral rotation hashes, 256×256 Laplacian sharpness, 24-bin color histogram, 16-band MIH candidate indexing (`20,000+100` in `0.345s`, `100,000+100` in `1.457s`), aligned 64×64 16-block windowed luminance SSIM image verification, calibrated FFmpeg `12×12` patch-SSIM + color histogram temporal video sequence alignment (`exact`, `visual`, `partial_overlap` >= 2.5s), consistency-checked grouping, and upscale-aware advisory quality ranking.
+    - Excluded `xakumedia-library.json` `status == "skipped"` items from Smart Collections scans, indexed imported `origin="collection"` items immediately so incremental `New Scan`s compare incoming media against the full collection, and added local HEVC/unsupported-codec thumbnail + H.264 `preparePlayablePreview` transcoding across Smart Collections and `App.tsx`.
+    - Integrated SQLite Migration V11 (10 tables), unified incremental `New Scan`, Scan-Media-aligned horizontal album review + side-by-side comparison modal + `Review Later` persistence, `Recover Storage` (`st_nlink` accounting, Windows Recycle Bin + `.xakumedia-quarantine/` undo), cross-device manifest recovery, and `db/backup.py` metadata/fingerprint export (`includes_media_files: false`).
+  - **Version 2.3.0 Release — Smart Collections Hardening, Nested Folders, Library Sorting, SEO Landing & Versioned Dist (`desktop/`, `frontend/`, `scripts/package-build.mjs`, `dist-package/v2.3.0/`):**
+    - Added multi-folder **Nested Collection Folders** across Saved Sources and Favorites, **Download Library** ascending/descending date & character sorting + Saved Source profile avatar previews, Google Search SEO enhancements (`robots.txt`, `site.webmanifest`, Schema.org JSON-LD, `<noscript>`, canonical meta, `Smart Collections` showcase tab), and versioned packaging in `dist-package/v<version>/`.
+    - **Verification & Packaging:** `cargo test --manifest-path engine-rs/Cargo.toml` (**8 passed; 0 failed**), `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**377 passed** including `1.000` synthetic photo precision/recall, same-room burst-selfie hard negatives, skipped-manifest exclusion + `prepare_playable_preview` RPC, and FFmpeg video partial-overlap tests), `npm run typecheck` clean, `npm run test:frontend` (**29 passed**), `npm run test:desktop` smoke test passed (`2.3.0`), and `npm run package:win` built `dist-package/v2.3.0/XakuMedia-Setup-2.3.0.exe` (`185,718,561` bytes), `dist-package/v2.3.0/XakuMedia-Portable-2.3.0.exe` (`164,009,298` bytes), and `dist-package/v2.3.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with verified `_xaku_native.pyd` `sc_*` exports.
 
 ---
 
@@ -395,10 +403,10 @@ The system relies on a secure 3-tier desktop architecture:
 
 ## 5. Project Completion & Release Sign-Off
 
-**Status:** **v2.2.0 Production Release Ready**
+**Status:** **v2.3.0 Production Release Ready**
 
 ### Release Verification Summary:
-1. **End-to-End Functionality:** Complete 5-platform & web URL discovery, `yt-dlp`/`gallery-dl` + Rust accelerated transfers, lossless FFmpeg muxing, Universal Scan Cache (`Only New` acceleration), and Cross-Device Portable Backup & Restore.
+1. **End-to-End Functionality:** Complete 5-platform & web URL discovery, `yt-dlp`/`gallery-dl` + Rust accelerated transfers, lossless FFmpeg muxing, Universal Scan Cache (`Only New` acceleration), Cross-Device Portable Backup & Restore, and **Smart Collections** local media deduplication & unified archive management.
 2. **Reliability & Recovery:** SQLite task persistence in WAL mode, startup recovery audit of partial `.part` files, bounded worker slot concurrency, and token-bucket bandwidth throttling.
 3. **Security Hardening:** Multi-format IP literal SSRF protection, Windows NTFS Alternate Data Streams mitigation, path traversal prevention, and strict Content Security Policy.
 4. **Performance:** Sub-20ms batch persistence for 1,000 items, $O(1)$ memoized status lookups, 48-item DOM windowing, and 64 KB constant RAM streaming.

@@ -241,7 +241,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await Promise.all([loadBackupInfo(), loadAuthData()]);
       setBackupFeedback({
         type: "success",
-        message: `Restored (${res.mode}): ${res.restored.saved_sources} sources (${res.restored.favorites} favorites, ${res.restored.source_collections ?? 0} collections), ${res.restored.scan_cache_entries} scan cache keys, ${res.restored.preferences} preferences, and ${res.restored.scan_history} history entries.`,
+        message: `Restored (${res.mode}): ${res.restored.saved_sources} sources (${res.restored.favorites} favorites, ${res.restored.cached_avatars ?? 0} avatars, ${res.restored.source_collections ?? 0} folders), ${res.restored.scan_cache_entries} scan cache keys, ${res.restored.smart_collections ?? 0} Smart Collections (${res.restored.smart_fingerprints ?? 0} fingerprints), ${res.restored.preferences} preferences, and ${res.restored.scan_history} history entries.`,
       });
     } catch (err: any) {
       setBackupFeedback({
@@ -1403,9 +1403,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span className="text-[11px] text-muted uppercase">Saved Sources</span>
             <div className="text-base font-bold text-ink mt-0.5">
               {backupInfo ? backupInfo.saved_sources : "—"}
+              {backupInfo && (backupInfo.cached_avatars ?? 0) > 0 && (
+                <span className="ml-1.5 text-[11px] font-normal text-muted">
+                  ({backupInfo.cached_avatars} avatars)
+                </span>
+              )}
               {backupInfo && (backupInfo.source_collections ?? 0) > 0 && (
                 <span className="ml-1.5 text-[11px] font-normal text-muted">
-                  ({backupInfo.source_collections} folders)
+                  · {backupInfo.source_collections} folders
                 </span>
               )}
             </div>
@@ -1428,16 +1433,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {backupInfo ? backupInfo.scan_history : "—"}
             </div>
           </div>
+          <div className="bg-raised border border-hairline rounded-xl p-3 col-span-2 sm:col-span-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="text-[11px] text-muted uppercase">Smart Collections</span>
+              <div className="text-sm font-bold text-ink mt-0.5">
+                {backupInfo ? backupInfo.smart_collections ?? 0 : "—"} collections ·{" "}
+                {backupInfo ? backupInfo.smart_fingerprints ?? 0 : "—"} fingerprints ·{" "}
+                {backupInfo ? backupInfo.smart_review_decisions ?? 0 : "—"} decisions
+              </div>
+            </div>
+            <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+              Metadata &amp; fingerprints only (no media blobs)
+            </span>
+          </div>
         </div>
 
         <div className="bg-raised border border-hairline rounded-xl p-3.5 text-[11px] font-mono text-muted flex items-start space-x-2.5">
           <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <p className="text-ink/85 font-semibold">
-              Lightweight &amp; cross-device safe (compatible with xakumedia-library.json)
+              Lightweight &amp; cross-device safe (compatible with xakumedia-library.json &amp; Collections manifests)
             </p>
             <p>
-              Includes Saved Sources, Favorites, Collections (folders), Scan Cache of already-downloaded/skipped IDs (so New Only stays fast on a new PC), portable preferences, and scan history. Media files, local machine folders, browser cookies, and auth tokens are never exported or overwritten.
+              Includes Saved Sources, Favorites, Collections, Smart Collections (linked folders, counters, fingerprints, and review decisions), Scan Cache, portable preferences, and scan history. Actual photos and videos, local folders, browser cookies, and auth tokens are never included in this JSON backup.
             </p>
           </div>
         </div>
@@ -1651,7 +1669,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <span className="px-2.5 py-0.5 rounded text-xs font-mono bg-page border border-hairline text-ink/80">
-            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.2.0"}
+            Installed v{updateInfo?.currentVersion || systemInfo?.version || "2.3.0"}
           </span>
         </div>
 

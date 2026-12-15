@@ -14,8 +14,12 @@ export const FaqSection: React.FC = () => {
       a: "Yes — 100% free, local-first, and MIT-licensed open source on GitHub with no subscriptions, telemetry, or ads.",
     },
     {
+      q: "How does Smart Collections find duplicate photos and videos?",
+      a: "Smart Collections combines native Rust BLAKE3 exact hashing, perceptual PDQ + windowed SSIM image verification, and calibrated FFmpeg video frame/temporal sequence analysis to group exact and visually modified duplicates across platforms — while excluding skipped files and using NTFS hard links so approved archives consume zero extra disk space.",
+    },
+    {
       q: "How do Portable Backup, Skip, and Download Library work across PCs?",
-      a: "Export a lightweight JSON backup in Settings → Portable Database Backup & Restore to transfer Saved Sources, Favorites, Scan Cache, and portable settings without media blobs or session cookies. Pair it with each folder's xakumedia-library.json so New Only scans keep working seamlessly on any device.",
+      a: "Export a lightweight JSON backup in Settings → Portable Database Backup & Restore to transfer Saved Sources, Collection folders, Favorites, Scan Cache, Smart Collections fingerprints, and portable settings without media blobs or session cookies. Pair it with each folder's xakumedia-library.json so New Only scans keep working seamlessly on any device.",
     },
     {
       q: "Why do some sites need cookies — and can I add multiple accounts?",

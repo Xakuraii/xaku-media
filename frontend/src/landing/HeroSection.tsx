@@ -35,13 +35,14 @@ export const HeroSection: React.FC = () => {
 
           {/* Headline */}
           <h1 className="mt-6 font-display text-4xl sm:text-5xl lg:text-6xl font-semibold tracking-tight leading-[1.06] text-ink text-balance">
-            Bulk media downloading, made effortless.
+            Bulk media downloading &amp; smart deduplication, made effortless.
           </h1>
 
           {/* Subtitle */}
           <p className="mt-5 text-base sm:text-lg text-muted leading-relaxed max-w-xl">
-            A local-first Windows app to scan profiles, albums, and links — skip what you
-            don&apos;t want, download in full quality, and keep everything organized locally.
+            A local-first Windows desktop app to scan TikTok, Instagram, Facebook, X, and YouTube
+            profiles — skip what you don&apos;t want, download in full quality, and deduplicate
+            creator libraries with Rust speed.
           </p>
 
           {/* Download actions */}
@@ -96,7 +97,7 @@ export const HeroSection: React.FC = () => {
           </ul>
         </div>
 
-        {/* Real v2.2.0 Desktop App Showcase (Left/Right tab carousel) */}
+        {/* Real v2.3.0 Desktop App Showcase (Left/Right tab carousel) */}
         <AppShowcaseWindow />
       </div>
     </section>

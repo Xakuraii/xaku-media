@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
@@ -19,7 +20,13 @@ from ..db.repository import MediaRepository
 from ..db.schema import get_current_version
 from ..downloader.library import LibraryLookupContext, collect_manifest_settled_for_source
 from ..scanning.favorite_cache import canonical_source_cache_key
-from ..sources.avatars import prefetch_missing_avatars_async
+from ..sources.avatars import (
+    _ALLOWED_AVATAR_EXTS,
+    _avatar_dir,
+    avatar_cache_key,
+    get_cached_avatar_path,
+    prefetch_missing_avatars_async,
+)
 from ..utils.stable_ids import stable_id
 
 logger = get_logger("db.backup")
@@ -62,6 +69,66 @@ _SENSITIVE_HEADER_TOKENS = (
 )
 
 _MAX_SCAN_HISTORY_EXPORT = 500
+_MAX_BACKUP_AVATAR_BYTES = 512 * 1024
+
+
+def _read_avatar_backup_blob(source_url: str) -> tuple[str | None, str | None]:
+    cached = get_cached_avatar_path(source_url)
+    if not cached:
+        return None, None
+    p = Path(cached)
+    ext = p.suffix.lower()
+    if ext not in _ALLOWED_AVATAR_EXTS:
+        return None, None
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None, None
+    if not raw or len(raw) > _MAX_BACKUP_AVATAR_BYTES:
+        return None, None
+    return ext, base64.b64encode(raw).decode("ascii")
+
+
+def _restore_avatar_backup_blob(
+    target_url: str,
+    ext_val: Any,
+    b64_val: Any,
+    remote_url: str | None = None,
+) -> bool:
+    if not isinstance(ext_val, str) or not isinstance(b64_val, str) or not b64_val.strip():
+        return False
+    ext = ext_val.strip().lower()
+    if ext not in _ALLOWED_AVATAR_EXTS:
+        return False
+    try:
+        raw = base64.b64decode(b64_val.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    if not raw or len(raw) > _MAX_BACKUP_AVATAR_BYTES:
+        return False
+
+    folder = _avatar_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    key = avatar_cache_key(target_url)
+    target = folder / f"{key}{ext}"
+    temp = folder / f"{key}.{threading.get_ident()}.bak.tmp"
+    try:
+        temp.write_bytes(raw)
+        os.replace(temp, target)
+        for other_ext in _ALLOWED_AVATAR_EXTS:
+            if other_ext != ext:
+                (folder / f"{key}{other_ext}").unlink(missing_ok=True)
+        if remote_url:
+            meta_temp = folder / f"{key}.json.{threading.get_ident()}.tmp"
+            meta_temp.write_text(json.dumps({"remote_url": remote_url}), encoding="utf-8")
+            os.replace(meta_temp, folder / f"{key}.json")
+        return True
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def canonical_source_id(url: str) -> str:
@@ -124,6 +191,7 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
             "SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS favs "
             "FROM saved_sources"
         ).fetchone()
+        source_url_rows = conn.execute("SELECT url FROM saved_sources").fetchall()
         collections_row = conn.execute(
             "SELECT COUNT(*) AS total FROM source_collections"
         ).fetchone()
@@ -137,6 +205,10 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         pref_rows = conn.execute("SELECT key FROM app_preferences").fetchall()
         header_rows = conn.execute("SELECT domain, headers_json FROM domain_headers").fetchall()
 
+        from ..smart_collections.backup_sync import collect_smart_collections_backup_counts
+
+        sc_counts = collect_smart_collections_backup_counts(conn)
+
     portable_prefs = sum(1 for r in pref_rows if _is_portable_pref_key(str(r["key"])))
     portable_headers = 0
     for row in header_rows:
@@ -147,12 +219,16 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         if sanitize_domain_headers(parsed):
             portable_headers += 1
 
+    cached_avatars = sum(
+        1 for r in source_url_rows if r["url"] and get_cached_avatar_path(str(r["url"]))
+    )
     return {
         "backup_version": BACKUP_VERSION,
         "schema_version": int(schema_version),
         "db_size_bytes": db_size_bytes,
         "saved_sources": int(sources_row["total"] or 0),
         "favorites": int(sources_row["favs"] or 0),
+        "cached_avatars": cached_avatars,
         "source_collections": int(collections_row["total"] or 0),
         "scan_cache_entries": int(cache_row["total"] or 0),
         "settled_entries": int(cache_row["settled"] or 0),
@@ -160,6 +236,8 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         "scan_history": int(history_row["total"] or 0),
         "portable_preferences": portable_prefs,
         "domain_headers": portable_headers,
+        "includes_media_files": False,
+        **sc_counts,
     }
 
 
@@ -195,34 +273,41 @@ def build_portable_backup(
                 tags = []
             if not isinstance(tags, list):
                 tags = []
-            saved_sources.append(
-                {
-                    "id": canonical_source_id(url),
-                    "url": url,
-                    "title": str(row["title"] or url),
-                    "platform": row["platform"],
-                    "category": row["category"],
-                    "author": row["author"],
-                    "thumbnail_url": row["thumbnail_url"],
-                    "tags": [str(t) for t in tags if str(t).strip()],
-                    "is_favorite": bool(row["is_favorite"]) if "is_favorite" in ss_cols else False,
-                    "last_scanned_at": row["last_scanned_at"],
-                    "last_favorite_scan_at": (
-                        row["last_favorite_scan_at"]
-                        if "last_favorite_scan_at" in ss_cols
-                        else None
-                    ),
-                    "last_item_count": int(row["last_item_count"] or 0),
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                }
-            )
+            avatar_ext, avatar_b64 = _read_avatar_backup_blob(url)
+            src_record: dict[str, Any] = {
+                "id": canonical_source_id(url),
+                "url": url,
+                "title": str(row["title"] or url),
+                "platform": row["platform"],
+                "category": row["category"],
+                "author": row["author"],
+                "thumbnail_url": row["thumbnail_url"],
+                "tags": [str(t) for t in tags if str(t).strip()],
+                "is_favorite": bool(row["is_favorite"]) if "is_favorite" in ss_cols else False,
+                "last_scanned_at": row["last_scanned_at"],
+                "last_favorite_scan_at": (
+                    row["last_favorite_scan_at"]
+                    if "last_favorite_scan_at" in ss_cols
+                    else None
+                ),
+                "last_item_count": int(row["last_item_count"] or 0),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            if avatar_ext and avatar_b64:
+                src_record["avatar_ext"] = avatar_ext
+                src_record["avatar_data_b64"] = avatar_b64
+            saved_sources.append(src_record)
 
         col_rows = conn.execute(
-            "SELECT id, name, normalized_name, color, created_at, updated_at "
+            "SELECT id, name, normalized_name, color, parent_id, created_at, updated_at "
             "FROM source_collections "
             "ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
         ).fetchall()
+        col_name_by_id = {
+            str(crow["id"]): " ".join(str(crow["name"] or "").strip().split())
+            for crow in col_rows
+        }
         col_member_rows = conn.execute(
             "SELECT sci.collection_id, ss.url "
             "FROM source_collection_items sci "
@@ -242,11 +327,17 @@ def build_portable_backup(
             if not cname:
                 continue
             raw_cid = str(crow["id"])
+            raw_pid = str(crow["parent_id"]) if crow["parent_id"] else None
+            parent_name = col_name_by_id.get(raw_pid) if raw_pid else None
             source_collections.append(
                 {
                     "id": stable_id("collection", cname.lower()),
                     "name": cname,
                     "color": crow["color"],
+                    "parent_id": stable_id("collection", parent_name.lower())
+                    if parent_name
+                    else None,
+                    "parent_name": parent_name,
                     "member_urls": list(dict.fromkeys(member_urls_by_col.get(raw_cid, []))),
                     "created_at": crow["created_at"],
                     "updated_at": crow["updated_at"],
@@ -285,6 +376,9 @@ def build_portable_backup(
             )
 
         pref_rows = conn.execute("SELECT key, value FROM app_preferences").fetchall()
+        from ..smart_collections.backup_sync import export_smart_collections_payload
+
+        sc_payload = export_smart_collections_payload(conn)
         portable_prefs: dict[str, Any] = {}
         for row in pref_rows:
             k = str(row["key"] or "")
@@ -384,20 +478,31 @@ def build_portable_backup(
         except Exception as exc:
             logger.debug(f"Manifest cache folding skipped during backup export: {exc}")
 
+    sc_col_cnt = len(sc_payload.get("collections") or []) if sc_payload else 0
+    sc_item_cnt = len(sc_payload.get("items") or []) if sc_payload else 0
+    sc_fp_cnt = len(sc_payload.get("fingerprints") or []) if sc_payload else 0
+    sc_dec_cnt = len(sc_payload.get("review_decisions") or []) if sc_payload else 0
+    cached_avatar_cnt = sum(1 for s in saved_sources if s.get("avatar_data_b64"))
     counts = {
         "saved_sources": len(saved_sources),
         "favorites": sum(1 for s in saved_sources if s.get("is_favorite")),
+        "cached_avatars": cached_avatar_cnt,
         "source_collections": len(source_collections),
         "scan_cache_entries": len(cache_entries),
         "preferences": len(portable_prefs),
         "domain_headers": len(sanitized_headers),
         "scan_history": len(scan_history),
+        "smart_collections": sc_col_cnt,
+        "smart_collection_items": sc_item_cnt,
+        "smart_fingerprints": sc_fp_cnt,
+        "smart_review_decisions": sc_dec_cnt,
     }
     return {
         "format": BACKUP_FORMAT,
         "version": BACKUP_VERSION,
         "app_version": __version__,
         "exported_at": now_iso,
+        "includes_media_files": False,
         "counts": counts,
         "data": {
             "saved_sources": saved_sources,
@@ -406,6 +511,7 @@ def build_portable_backup(
             "preferences": portable_prefs,
             "domain_headers": sanitized_headers,
             "scan_history": scan_history,
+            "smart_collections": sc_payload,
         },
     }
 
@@ -497,6 +603,7 @@ def import_portable_backup(
     incoming_prefs = data.get("preferences") or {}
     incoming_headers = data.get("domain_headers") or {}
     incoming_history = data.get("scan_history") or []
+    incoming_sc = data.get("smart_collections") or {}
 
     if (
         not isinstance(incoming_sources, list)
@@ -507,6 +614,7 @@ def import_portable_backup(
 
     restored_sources = 0
     restored_favorites = 0
+    restored_avatars = 0
     restored_collections = 0
     restored_cache = 0
     restored_prefs = 0
@@ -684,9 +792,20 @@ def import_portable_backup(
                     existing_by_canonical[ckey] = refreshed_row
                 if fav_int:
                     restored_favorites += 1
+            if _restore_avatar_backup_blob(
+                target_url,
+                entry.get("avatar_ext"),
+                entry.get("avatar_data_b64"),
+                entry.get("thumbnail_url"),
+            ):
+                restored_avatars += 1
             restored_sources += 1
 
         # Restore saved source collection folders and attach resolved local member sources
+        restored_col_ids_by_norm: dict[str, str] = {}
+        restored_col_ids_by_legacy: dict[str, str] = {}
+        pending_parent_links: list[tuple[str, str | None, str | None]] = []
+
         for col_entry in incoming_collections:
             if not isinstance(col_entry, dict):
                 continue
@@ -735,6 +854,20 @@ def import_portable_backup(
                     ),
                 )
 
+            restored_col_ids_by_norm[cnorm] = col_id
+            if col_entry.get("id"):
+                restored_col_ids_by_legacy[str(col_entry["id"])] = col_id
+            raw_pname = col_entry.get("parent_name")
+            raw_pid = col_entry.get("parent_id")
+            if raw_pname or raw_pid:
+                pending_parent_links.append(
+                    (
+                        col_id,
+                        " ".join(str(raw_pname).strip().split()).lower() if raw_pname else None,
+                        str(raw_pid).strip() if raw_pid else None,
+                    )
+                )
+
             member_urls = col_entry.get("member_urls") or []
             if isinstance(member_urls, list):
                 max_pos_row = conn.execute(
@@ -758,6 +891,25 @@ def import_portable_backup(
                     )
                     next_pos += 1
             restored_collections += 1
+
+        # Second pass: link nested parent folders once all collections exist
+        for child_col_id, pnorm, legacy_pid in pending_parent_links:
+            resolved_pid = None
+            if pnorm:
+                resolved_pid = restored_col_ids_by_norm.get(pnorm)
+            if not resolved_pid and legacy_pid:
+                resolved_pid = restored_col_ids_by_legacy.get(legacy_pid)
+            if not resolved_pid or resolved_pid == child_col_id:
+                continue
+            try:
+                repo._resolve_valid_parent_id(conn, resolved_pid, child_id=child_col_id)
+                conn.execute(
+                    "UPDATE source_collections SET parent_id = ? WHERE id = ? "
+                    "AND (parent_id IS NULL OR ? = 'replace')",
+                    (resolved_pid, child_col_id, normalized_mode),
+                )
+            except ValueError:
+                continue
 
         # Restore favorite_scan_cache entries (prefer 'settled' over 'pending')
         for item in incoming_cache:
@@ -909,10 +1061,18 @@ def import_portable_backup(
                 )
                 restored_history += 1
 
+        from ..smart_collections.backup_sync import import_smart_collections_payload
+
+        sc_restored = import_smart_collections_payload(conn, incoming_sc, mode=normalized_mode)
+
     # Reload runtime configuration & clear cached domain headers after commit
     with repo._auth_cache_lock:
         repo._domain_headers_cache = None
     repo.load_saved_preferences()
+
+    from ..smart_collections.backup_sync import reconcile_smart_collections_after_restore
+
+    reconcile_smart_collections_after_restore(repo.db_path)
 
     try:
         prefetch_missing_avatars_async(repo.list_saved_sources(), max_count=80, repository=repo)
@@ -926,10 +1086,12 @@ def import_portable_backup(
         "restored": {
             "saved_sources": restored_sources,
             "favorites": restored_favorites,
+            "cached_avatars": restored_avatars,
             "source_collections": restored_collections,
             "scan_cache_entries": restored_cache,
             "preferences": restored_prefs,
             "domain_headers": restored_headers,
             "scan_history": restored_history,
+            **sc_restored,
         },
     }

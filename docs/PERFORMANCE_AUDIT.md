@@ -319,3 +319,18 @@ Measured on Windows 11 (Python 3.12.10, `tracemalloc` + 25 ms RSS sampling):
 | **10,000-item composable review filters (`Long Videos >= 120s` + `Large Files >= 25MB`)** | N/A | **`5.992 ms`** (`500` matches) |
 | **9,981-item Shift+Click visual range selection** | N/A | **`5.663 ms`** (`m10..m9990`) |
 | **Download Library video cards (`DownloadLibraryView.tsx`)** | Eager `<video preload="metadata">` hardware decoder per card | Lightweight static poster cards + `VirtualGrid` windowing + `decoding="async"` |
+
+---
+
+## 10. Smart Collections Rust Media Analysis & Deduplication Benchmarks
+
+Added in `engine-rs/src/media_analysis/` and orchestrated via `backend/src/xakumedia/smart_collections/`:
+
+- **Rust Modules (`_xaku_native.pyd`, `SC_ALGO_VERSION = 2`):** `scanner.rs` (iterative symlink-safe walker excluding `Collections/` root & temp files), `exact_hash.rs` (128 KB streaming BLAKE3), `image_hash.rs` (256-bit PDQ DCT + 64-bit pHash + dHash + 5-region crop hashes + dihedral `rot90`/`rot180`/`rot270` hashes + 256×256 Laplacian sharpness + 24-bin color histogram + raw RGB24 FFmpeg video frame hashing with `pdq_256`/`luma_12x12`/`color_16`), `candidate_index.rs` (16-band × 16-bit MIH index with 1-bit flip neighbor probing guaranteeing deterministic lookup up to PDQ distance ≤ 31, plus 4×16-bit pHash/dHash/crop/video-frame MIH tables), `image_match.rs` (on-disk aligned 64×64 16-block windowed luminance SSIM verification + crop/rot calibration), `video_match.rs` (temporal offset diagonal matching with 4 corner + center 8×8 patch SSIM + color histogram gates classifying `exact`, `visual`, and `partial_overlap`), `grouping.rs` (consistency-checked clustering), and `quality.rs` (advisory upscale-aware sharpness + completeness scorer).
+- **FFmpeg Video Pipeline (`video_analyzer.py`):** Single `ffprobe` inspection followed by bounded-concurrency (`min(2, max(1, cpu_count // 4))`) single-process `ffmpeg -threads 2` raw `64×64` RGB24 frame piping directly into Rust without intermediate disk frames; concurrent pipe draining avoids Windows pipe deadlocks and tracks child handles for instant cancellation.
+- **Measured Accuracy & Performance (Windows 11, 12 logical cores):**
+  - **Synthetic Photo Suite (105 true pairs across exact/recompress/resize/WebP/caption/watermark/rot90/brightness + hard negatives + corrupt):** `TP=105, FP=0, FN=0`, `Precision=1.000`, `Recall=1.000`, `ExactRecall=5/5` (143 MIH candidate pairs).
+  - **Same-Room Hard Negatives:** Coincidentally same-duration (`15s`) TikTok selfie clips and same-background burst photos cleanly excluded (`0` false duplicate groups).
+  - **FFmpeg Video Suite (exact + downscaled muted watermarked 30fps repost + 6s partial overlap + distinct scene):** `2` duplicate albums (`visual`, `partial_overlap`), distinct scene cleanly excluded.
+  - **100-Photo Scan Lifecycle:** Initial `6.47s` (RSS `83.8 → 87.2 MB`), Incremental unchanged reuse `0.443s`, Incremental `+10` photos `1.500s`, Incremental `+100` photos `18.56s`.
+  - **Large-Scale MIH Indexing:** `20,000` indexed + `100` incoming in `0.345s` (`41,668` candidate pairs); `100,000` indexed + `100` incoming in `1.457s` (`211,024` candidate pairs, RSS `93.1 → 239.2 MB`).

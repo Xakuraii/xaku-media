@@ -4,10 +4,10 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Portable Cross-Device Backup & Restore: export Saved Sources, Favorites, Scan Cache (plus xakumedia-library.json settled keys), and settings to a lightweight JSON file to move seamlessly between PCs without rescanning from scratch",
-    "Accelerated Rust Transfer Engine: 4-part parallel Range downloads (>= 8 MB), parallel video+audio dual-stream fetching, fast stall/zombie recovery, and speed-limit support while keeping full throughput",
-    "Universal Scan Cache & Instant Avatar Refresh: every scan warms SQLite cache so Only New scans finish in seconds without weakening session safety, and Saved Source avatars refresh in real time",
-    "Platform Discovery Upgrades: restored X (Twitter) scanning, real full-motion YouTube video & Shorts stream selection, and clean Unicode/CJK creator handles",
+    "Smart Collections Local Deduplication: merge a creator's downloaded folders across TikTok, Instagram, Facebook, X & YouTube using Rust BLAKE3 exact hashing, perceptual PDQ + 64×64 windowed SSIM image verification, and calibrated FFmpeg video fingerprinting with zero-waste NTFS hard links",
+    "High-Precision Duplicate Review & Safe Exclusions: excludes xakumedia-library.json skipped items automatically, eliminates coincidental selfie/duration false positives, preserves full-collection comparisons across incremental New Scans, and previews HEVC/MKV clips via automatic H.264/thumbnail fallback",
+    "Nested Collection Folders & Library Sorting: organize Saved Sources and Favorites into multi-folder hierarchies, sort Download Library by date or character ascending/descending, and display Saved Source profile avatars across folders",
+    "Portable Cross-Device Backup & Accelerated Rust Core: export Saved Sources, Collections, Scan Cache, Smart Collections fingerprints, and preferences to one JSON, backed by 4-part Range Rust transfers and Universal Scan Cache",
     "Built on Chrome BoringSSL HTTP/2 TLS impersonation, multi-account cookie failover, checkpoint/429 circuit breakers, standalone Photo grid, and lossless FFmpeg muxing",
   ];
 
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Latest v2.2.0 Speed, Universal Scan Cache &amp; Portable Backup release plus Favorites &amp; session-safety highlights.
+            Latest v2.3.0 Smart Collections Deduplication, HEVC Previews &amp; Nested Collections release plus Rust speed highlights.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Fast Rust &amp; Portable Backup
+                    Smart Collections &amp; Rust Core
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">

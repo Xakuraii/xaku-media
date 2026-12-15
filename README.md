@@ -8,8 +8,8 @@
 *Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
 
 <p>
-  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.2.0">
-    <img src="https://img.shields.io/badge/release-v2.2.0-e11d48?style=flat-square" alt="Release v2.2.0" />
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0">
+    <img src="https://img.shields.io/badge/release-v2.3.0-e11d48?style=flat-square" alt="Release v2.3.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
 <p>
   <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
-  <a href="#whats-new-in-v220">What&apos;s New in v2.2.0</a> •
+  <a href="#whats-new-in-v230">What&apos;s New in v2.3.0</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#development--build-from-source">Build from Source</a> •
@@ -48,9 +48,12 @@ Downloading videos or photos from a specific creator or channel **one by one** w
 
 ---
 
-## What's New in v2.2.0
+## What's New in v2.3.0
 
-Version **2.2.0** introduces **Cross-Device Portable Backup & Restore**, **Accelerated Rust Multi-Part & Dual-Stream Transfers**, **Universal Scan Cache**, **Instant Real-Time Source Avatars**, and **X / YouTube / Unicode Discovery Upgrades** on top of the **v2.1.0** Favorites & session-safe core:
+Version **2.3.0** introduces **Smart Collections** (local Rust + FFmpeg photo & video deduplication with NTFS hard links and safe storage recovery), **Nested Collection Folders**, **Download Library Sorting & Profile Avatar Previews**, **Local HEVC Video Preview Transcoding**, and **Versioned `dist-package/v2.3.0/` Builds** on top of the **v2.2.0** Rust acceleration & Portable Backup core:
+
+- **✨ Smart Collections (`Collections/<Creator>/`):** Merge a creator's already-downloaded folders across platforms into one unified deduplicated archive using Rust BLAKE3 exact hashes, perceptual PDQ + `64×64` windowed SSIM photo verification, and calibrated FFmpeg video patch-SSIM alignment — automatically excluding `xakumedia-library.json` skipped items, comparing against the entire existing collection on every `New Scan`, and saving disk space via NTFS hard links + `Recover Storage`.
+- **🎬 Local HEVC Previews & Library Improvements:** Automatic H.264 fallback preview transcoding & thumbnail generation for HEVC/ByteVC1 clips, date/name sorting across Download Library, Saved Source avatar previews inside creator folders, and nested multi-folder grouping across Saved Sources & Favorites.
 
 - **💾 Portable Cross-Device Backup & Restore (`Settings → Portable Database Backup & Restore`):** Export **Saved Sources, Favorites, Scan Cache (`settled`/`pending` + `xakumedia-library.json` keys), portable preferences, sanitized headers, and recent scan history** into one lightweight JSON file (`xakumedia-backup-*.json`). Restore via **Merge** or **Replace** on a new PC without rescanning from scratch—never exporting or overwriting media binaries, local folder paths, or browser cookies, with deterministic cross-device source IDs.
 - **🚀 Accelerated Rust Transfer Core (`engine-rs`):** Enables 4-part parallel Range downloads (`>= 8 MB`), parallel video+audio dual-stream downloading, keeps Rust active even when speed limits are set, enlarges chunks to `1 MB`, tunes HTTP keepalive/nodelay pooling, and aborts/recovers stalled or `< 2 KB/s` zombie transfers faster without compromising social session pacing.
@@ -84,10 +87,10 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.2.0.exe` | ~176 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.2.0.exe` | ~155 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.3.0.exe` | ~177 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.3.0.exe` | ~156 MB | Single-file zero-install binary |
 
-Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.2.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 
 ### Windows SmartScreen Notice
 Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
@@ -206,9 +209,9 @@ npm run build
 npm run package:win
 ```
 
-Output installers are written to `dist-package/`:
-- `XakuMedia-Setup-2.2.0.exe` (NSIS Installer)
-- `XakuMedia-Portable-2.2.0.exe` (Portable Executable)
+Output installers are written to versioned directory `dist-package/v2.3.0/`:
+- `XakuMedia-Setup-2.3.0.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.3.0.exe` (Portable Executable)
 - `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
@@ -218,11 +221,11 @@ Output installers are written to `dist-package/`:
 | Document | Description |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.2.0 changes, and verified test benchmarks |
-| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite WAL schema, migrations, portable JSON backup, and maintenance CLI |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.3.0 changes, and verified test benchmarks |
+| **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite database schema, migrations, portable JSON backup, and maintenance CLI |
 | **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.2.0 changelog, architecture highlights, and installer artifacts |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.3.0 changelog, architecture highlights, and installer artifacts |
 | **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
 | **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 

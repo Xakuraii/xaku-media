@@ -42,7 +42,7 @@ XakuMedia enforces strict security boundaries between the three runtime layers:
 
 | Method | Parameters | Return Type | Description |
 | :--- | :--- | :--- | :--- |
-| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "2.2.0"}` | Verifies stdio round-trip communication and engine health. |
+| `ping` | `{}` | `{"status": "ok", "message": "pong", "version": "2.3.0"}` | Verifies stdio round-trip communication and engine health. |
 | `system_info` | `{}` | `{"version": str, "python": str, "os": str, "paths": dict}` | Returns engine version, Python runtime path, and OS environment. |
 | `get_ffmpeg_info` | `{}` | `{"installed": bool, "version": str, "ffmpeg_path": str, "ffprobe_path": str}` | Detects local FFmpeg and FFprobe binaries. |
 
@@ -255,7 +255,33 @@ export interface DesktopApi {
   exportDatabaseBackup(params: { file_path: string; include_manifest_cache?: boolean; include_scan_history?: boolean }): Promise<DatabaseBackupExportResult>;
   importDatabaseBackup(params: { file_path: string; mode?: "merge" | "replace" }): Promise<DatabaseBackupImportResult>;
 
+  // Smart Collections
+  scListCollections(): Promise<{ collections: SmartCollectionSummary[] }>;
+  scGetCollection(collectionId: string): Promise<{ collection: SmartCollectionSummary }>;
+  scCreateCollection(params: { name: string; source_folders: Array<{ platform: string; source_name: string; relative_path: string }>; storage_mode?: "hardlink" | "copy" | "move" }): Promise<{ collection: SmartCollectionSummary }>;
+  scUpdateSources(params: { collection_id: string; add_sources?: any[]; remove_source_ids?: string[]; relink_map?: Record<string, any> }): Promise<{ collection: SmartCollectionSummary }>;
+  scRenameCollection(collectionId: string, newName: string): Promise<{ collection: SmartCollectionSummary }>;
+  scUpdateSettings(params: { collection_id: string; storage_mode?: "hardlink" | "copy" | "move"; thumbnail_path?: string | null }): Promise<{ collection: SmartCollectionSummary }>;
+  scDeleteCollection(collectionId: string, deleteFiles?: boolean): Promise<{ deleted: boolean; collection_id: string }>;
+  scDiscoverCollections(): Promise<{ restored: SmartCollectionSummary[]; collections: SmartCollectionSummary[] }>;
+  scSyncManifests(collectionId: string): Promise<Record<string, unknown>>;
+  scRebuildFromManifest(folderPath: string): Promise<{ collection: SmartCollectionSummary | null }>;
+  scStartScan(params: { collection_id: string; retry_failed_only?: boolean; force_reanalyze?: boolean }): Promise<{ session: SmartScanSessionRecord }>;
+  scPauseScan(collectionId: string): Promise<{ session: SmartScanSessionRecord | null }>;
+  scResumeScan(collectionId: string): Promise<{ session: SmartScanSessionRecord | null }>;
+  scCancelScan(collectionId: string): Promise<{ session: SmartScanSessionRecord | null }>;
+  scGetScanStatus(collectionId: string): Promise<{ session: SmartScanSessionRecord | null }>;
+  scListDuplicateGroups(collectionId: string, status?: string): Promise<{ groups: SmartDuplicateGroupRecord[] }>;
+  scUpdateGroupSelection(groupId: string, selectedKeeperIds: string[]): Promise<{ updated: boolean }>;
+  scResolveReviewGroup(params: { collection_id: string; group_id: string; action: string; keeper_asset_ids?: string[] }): Promise<{ status: string; group_id: string; imported_count?: number; kept_ids?: string[] }>;
+  scListCollectionItems(collectionId: string): Promise<{ items: SmartCollectionItemRecord[] }>;
+  scListFailedAssets(collectionId: string): Promise<{ assets: SmartMediaAssetRecord[] }>;
+  scPlanStorageRecovery(collectionId: string): Promise<{ plan: SmartStorageRecoveryPlan }>;
+  scExecuteStorageRecovery(params: { collection_id: string; asset_ids?: string[]; method?: "recycle_bin" | "quarantine" }): Promise<{ result: SmartStorageRecoveryResult }>;
+  scUndoStorageRecovery(operationId: string): Promise<{ restored: number; errors: string[] }>;
+
   // Event Listeners
+  onSmartCollectionsProgress(callback: (session: SmartScanSessionRecord) => void): () => void;
   onSourceUpdated(callback: (payload: { source: SavedSourceRecord }) => void): () => void;
   onDownloadProgress(callback: (update: ProgressUpdate) => void): () => void;
   onDownloadStatusChanged(callback: (event: StatusEvent) => void): () => void;

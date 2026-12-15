@@ -53,12 +53,18 @@ def _graceful_shutdown_managers() -> None:
         default_download_manager.shutdown(wait=True, timeout=5.0)
     except Exception as exc:
         logger.warning(f"Error shutting down download manager: {exc}")
+    try:
+        from ..smart_collections import default_smart_collections_manager
+
+        default_smart_collections_manager.shutdown()
+    except Exception as exc:
+        logger.warning(f"Error shutting down Smart Collections manager: {exc}")
 
 
 def run_stdio_server(
     dispatcher: RpcDispatcher | None = None,
     *,
-    max_workers: int = 8,
+    max_workers: int = 16,
     shutdown_on_exit: bool = False,
 ) -> int:
     """Run the stdio JSON-RPC request-response loop until stdin closes.
@@ -75,6 +81,15 @@ def run_stdio_server(
 
     setup_logging(default_config.log_level)
     logger.info("XakuMedia Python stdio JSON-RPC server started.")
+
+    try:
+        from ..smart_collections import default_smart_collections_manager
+
+        default_smart_collections_manager.set_notify_callback(
+            lambda m, p: send_notification(JsonRpcNotification(method=m, params=p))
+        )
+    except Exception as exc:
+        logger.warning(f"Failed wiring Smart Collections notification bridge: {exc}")
 
     active_dispatcher = dispatcher or RpcDispatcher()
     worker_count = max(1, int(max_workers))

@@ -400,12 +400,18 @@ def test_cross_device_backup_preserves_source_collections(
     )
     col = device_a_repo.create_source_collection(
         "Cosplay Creators",
-        source_ids=[s1.id, s2.id],
+        source_ids=[s1.id],
         color="rose",
+    )
+    sub_col = device_a_repo.create_source_collection(
+        "Cosplay Instagram",
+        source_ids=[s2.id],
+        color="violet",
+        parent_id=col.id,
     )
 
     info = get_backup_info(repository=device_a_repo)
-    assert info["source_collections"] == 1
+    assert info["source_collections"] == 2
 
     backup_file = tmp_path / "collections_backup.json"
     with (
@@ -416,19 +422,78 @@ def test_cross_device_backup_preserves_source_collections(
         patch("xakumedia.db.backup.prefetch_missing_avatars_async"),
     ):
         exp = export_portable_backup(backup_file, repository=device_a_repo)
-        assert exp["counts"]["source_collections"] == 1
+        assert exp["counts"]["source_collections"] == 2
 
         imp = import_portable_backup(backup_file, repository=device_b_repo, mode="merge")
-        assert imp["restored"]["source_collections"] == 1
+        assert imp["restored"]["source_collections"] == 2
 
-    restored_cols = device_b_repo.list_source_collections()
-    assert len(restored_cols) == 1
-    assert restored_cols[0].name == col.name
-    assert restored_cols[0].color == "rose"
-    assert restored_cols[0].member_count == 2
-    assert restored_cols[0].favorite_count == 2
+    restored_by_name = {c.name: c for c in device_b_repo.list_source_collections()}
+    assert set(restored_by_name.keys()) == {col.name, sub_col.name}
+    assert restored_by_name[col.name].parent_id is None
+    assert restored_by_name[sub_col.name].parent_id == restored_by_name[col.name].id
+    assert restored_by_name[col.name].color == "rose"
+    assert restored_by_name[sub_col.name].member_count == 1
+    assert restored_by_name[sub_col.name].favorite_count == 1
 
-    # Replace mode replaces collections cleanly while retaining deterministic links
+    # Replace mode replaces collections cleanly while retaining nested hierarchy
     imp_rep = import_portable_backup(backup_file, repository=device_b_repo, mode="replace")
-    assert imp_rep["restored"]["source_collections"] == 1
-    assert len(device_b_repo.list_source_collections()) == 1
+    assert imp_rep["restored"]["source_collections"] == 2
+    assert len(device_b_repo.list_source_collections()) == 2
+
+
+def test_portable_backup_preserves_and_restores_cached_avatars(
+    device_a_repo: MediaRepository,
+    device_b_repo: MediaRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached source avatars are embedded in backup JSON and restored cleanly on new devices."""
+    from xakumedia.core.config import default_config
+    from xakumedia.sources.avatars import avatar_cache_key, get_cached_avatar_path
+
+    src_url = "https://www.tiktok.com/@avatar_backup_test"
+    cache_a = tmp_path / "cache_a"
+    cache_b = tmp_path / "cache_b"
+    avatars_a = cache_a / "avatars"
+    avatars_a.mkdir(parents=True, exist_ok=True)
+    key = avatar_cache_key(src_url)
+    avatar_bytes = b"\xff\xd8\xff\xe0MOCK_JPEG_AVATAR_BYTES_123456"
+    (avatars_a / f"{key}.jpg").write_bytes(avatar_bytes)
+    (avatars_a / f"{key}.json").write_text(
+        json.dumps({"remote_url": "https://expired-cdn.example.com/pfp.jpg"}),
+        encoding="utf-8",
+    )
+
+    device_a_repo.save_source(
+        SavedSource(
+            id=canonical_source_id(src_url),
+            url=src_url,
+            title="@avatar_backup_test",
+            platform="Tiktok",
+            author="avatar_backup_test",
+            thumbnail_url="https://expired-cdn.example.com/pfp.jpg",
+        )
+    )
+
+    backup_file = tmp_path / "avatar_backup.json"
+    monkeypatch.setattr(default_config, "cache_dir", cache_a)
+    with (
+        patch(
+            "xakumedia.db.backup.collect_manifest_settled_for_source",
+            return_value=(set(), set()),
+        ),
+        patch("xakumedia.db.backup.prefetch_missing_avatars_async"),
+    ):
+        info = get_backup_info(repository=device_a_repo)
+        assert info["cached_avatars"] == 1
+        exp = export_portable_backup(backup_file, repository=device_a_repo)
+        assert exp["counts"]["cached_avatars"] == 1
+
+        # Simulate restoring onto device B whose CDN links expired and cache is empty
+        monkeypatch.setattr(default_config, "cache_dir", cache_b)
+        assert get_cached_avatar_path(src_url) is None
+        imp = import_portable_backup(backup_file, repository=device_b_repo, mode="merge")
+        assert imp["restored"]["cached_avatars"] == 1
+        restored_path = get_cached_avatar_path(src_url)
+        assert restored_path is not None
+        assert Path(restored_path).read_bytes() == avatar_bytes

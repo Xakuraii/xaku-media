@@ -24,8 +24,8 @@ export const WorkflowSection: React.FC = () => {
     {
       num: "04",
       icon: Download,
-      title: "Save to creator folders",
-      desc: "Files download cleanly into Platform / Creator / Videos & Images.",
+      title: "Organize & deduplicate",
+      desc: "Files download into Platform / Creator folders and merge cleanly in Smart Collections via NTFS hard links.",
     },
   ];
 

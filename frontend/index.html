@@ -3,14 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>XakuMedia — Local-First Windows Desktop Bulk Media Downloader</title>
+    <title>XakuMedia v2.3.0 — Windows Bulk Media Downloader &amp; Smart Collections</title>
     <meta
       name="description"
-      content="XakuMedia is an open-source, local-first Windows desktop bulk media downloader powered by a hybrid Rust + Python engine, multi-account cookie failover, lossless FFmpeg merging, and zero telemetry."
+      content="Download photos, videos, albums, Reels &amp; Stories in bulk from TikTok, Instagram, Facebook, X &amp; YouTube on Windows. Hybrid Rust + Python engine, Smart Collections duplicate finder, lossless FFmpeg merging, and zero telemetry."
     />
+    <meta
+      name="keywords"
+      content="XakuMedia, Windows bulk media downloader, bulk video downloader, bulk photo downloader, TikTok profile downloader, Instagram downloader, Facebook album downloader, YouTube channel downloader, X Twitter media downloader, duplicate photo finder, duplicate video finder, Smart Collections, yt-dlp GUI, gallery-dl GUI, local-first media archive"
+    />
+    <meta name="author" content="XAKURAII" />
+    <meta name="application-name" content="XakuMedia" />
+    <meta
+      name="robots"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+    />
+    <meta
+      name="googlebot"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+    />
+
     <link rel="icon" type="image/svg+xml" href="./XakuMedia.svg" />
     <link rel="icon" href="./XakuMedia.ico" sizes="any" />
     <link rel="apple-touch-icon" href="./XakuMedia.png" />
+    <link rel="manifest" href="./site.webmanifest" />
     <meta name="theme-color" content="#0b0c10" />
 
     <!-- Initial theme resolution (runs before first paint to avoid a flash;
@@ -18,25 +34,181 @@
     <script src="./theme-init.js"></script>
 
     <!-- Open Graph / Facebook -->
+    <meta property="og:site_name" content="XakuMedia" />
+    <meta property="og:locale" content="en_US" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="XakuMedia — Windows Bulk Media Downloader" />
+    <meta
+      property="og:title"
+      content="XakuMedia v2.3.0 — Windows Bulk Media Downloader &amp; Smart Collections"
+    />
     <meta
       property="og:description"
-      content="Bulk-scan profiles, channels, and galleries into one selectable grid, then download only what's new — local-first, with lossless FFmpeg merging and zero telemetry."
+      content="Scan profiles, channels, and albums into one selectable grid, download in full quality with Rust speed, and deduplicate cross-platform libraries with Smart Collections — 100% local, zero telemetry."
     />
     <meta property="og:image" content="/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="XakuMedia v2.3.0 desktop interface showing bulk media scanning, Download Library, and Smart Collections deduplication"
+    />
 
-    <!-- Twitter -->
+    <!-- Twitter / X -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="XakuMedia — Windows Bulk Media Downloader" />
+    <meta
+      name="twitter:title"
+      content="XakuMedia v2.3.0 — Windows Bulk Media Downloader &amp; Smart Collections"
+    />
     <meta
       name="twitter:description"
-      content="Bulk-scan profiles, channels, and galleries into one selectable grid, then download only what's new — local-first, with lossless FFmpeg merging and zero telemetry."
+      content="Local-first Windows bulk media downloader for TikTok, Instagram, Facebook, X &amp; YouTube with Rust acceleration, Smart Collections duplicate finder, and portable JSON backup."
     />
     <meta name="twitter:image" content="/og-image.png" />
+    <meta
+      name="twitter:image:alt"
+      content="XakuMedia v2.3.0 Windows desktop bulk media downloader showcase"
+    />
+
+    <!-- Structured Data (Schema.org JSON-LD for Google Rich Results) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "XakuMedia",
+            "alternateName": "XakuMedia Desktop",
+            "softwareVersion": "2.3.0",
+            "operatingSystem": "Windows 10, Windows 11 (64-bit)",
+            "applicationCategory": "UtilitiesApplication",
+            "applicationSubCategory": "MultimediaApplication",
+            "description": "Open-source, local-first Windows desktop bulk media downloader and Smart Collections deduplicator powered by a hybrid Rust + Python engine, lossless FFmpeg merging, multi-account cookie failover, and SQLite WAL storage.",
+            "featureList": [
+              "5-platform bulk media discovery across TikTok, Instagram, Facebook, X (Twitter), and YouTube",
+              "Smart Collections Rust + FFmpeg exact and visual duplicate photo and video finder with NTFS hard links",
+              "Hybrid Rust + Python 4-part Range download acceleration and lossless FFmpeg merging",
+              "Universal Scan Cache with Only New incremental scanning and skipped item filtering",
+              "Nested creator collection folders across Saved Sources and Favorites",
+              "Cross-device Portable JSON Database Backup and Restore",
+              "Multi-account Netscape cookie failover and zero telemetry"
+            ],
+            "softwareRequirements": "Windows 10 or Windows 11 64-bit",
+            "license": "https://opensource.org/licenses/MIT",
+            "isAccessibleForFree": true,
+            "downloadUrl": "https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0",
+            "releaseNotes": "https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0",
+            "screenshot": "/og-image.png",
+            "author": {
+              "@type": "Person",
+              "name": "XAKURAII",
+              "url": "https://github.com/Xakuraii"
+            },
+            "publisher": {
+              "@type": "Organization",
+              "name": "XAKURAII"
+            },
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          },
+          {
+            "@type": "HowTo",
+            "name": "How to bulk download and organize creator media on Windows with XakuMedia",
+            "description": "Scan social profiles and links, skip unwanted media, download full quality files in parallel, and deduplicate cross-platform libraries locally.",
+            "step": [
+              {
+                "@type": "HowToStep",
+                "position": 1,
+                "name": "Paste a profile, channel, album, or video link",
+                "text": "Enter one or multiple URLs from TikTok, Instagram, Facebook, X, or YouTube and start bulk discovery."
+              },
+              {
+                "@type": "HowToStep",
+                "position": 2,
+                "name": "Use Only New and Universal Scan Cache",
+                "text": "Review newly discovered items with downloaded and skipped badges synced from SQLite and xakumedia-library.json."
+              },
+              {
+                "@type": "HowToStep",
+                "position": 3,
+                "name": "Select quality and download with Rust speed",
+                "text": "Download full-resolution photos and FFmpeg-merged videos into organized Platform / Creator folders."
+              },
+              {
+                "@type": "HowToStep",
+                "position": 4,
+                "name": "Combine and deduplicate in Smart Collections",
+                "text": "Merge a creator's folders across platforms into one Smart Collection using NTFS hard links and side-by-side duplicate review."
+              }
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Is XakuMedia free and open source?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes — XakuMedia is 100% free, local-first, and MIT-licensed open source on GitHub with no subscriptions, telemetry, or ads."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How does Smart Collections find duplicate photos and videos?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Smart Collections uses a native Rust BLAKE3 exact hasher, perceptual PDQ and windowed SSIM image verification, plus FFmpeg temporal video fingerprinting to detect re-encoded, cropped, captioned, or watermarked duplicates across platforms while excluding skipped files."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do Portable Backup, Skip, and Download Library work across PCs?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Export a lightweight JSON backup in Settings to transfer Saved Sources, Collection folders, Favorites, Scan Cache, Smart Collections fingerprints, and preferences between Windows PCs alongside xakumedia-library.json."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Do I need to install Python, Rust, or FFmpeg?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No — the native Rust acceleration core, Python 3.12 runtime, and FFmpeg are bundled inside both the Windows Setup installer and Portable executable."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <main style="max-width: 760px; margin: 40px auto; padding: 0 20px; font-family: system-ui, sans-serif; line-height: 1.6;">
+        <h1>XakuMedia v2.3.0 — Local-First Windows Bulk Media Downloader &amp; Smart Collections</h1>
+        <p>
+          XakuMedia is an open-source, MIT-licensed Windows 10 and Windows 11 desktop bulk media
+          downloader powered by a hybrid Rust + Python engine, lossless FFmpeg merging, multi-account
+          cookie failover, and Smart Collections duplicate detection.
+        </p>
+        <h2>Core Capabilities</h2>
+        <ul>
+          <li>Scan profiles, Reels, 24h Stories, Highlights, Shorts, and albums across TikTok, Instagram, Facebook, X (Twitter), and YouTube.</li>
+          <li>Smart Collections: local Rust BLAKE3 + PDQ/SSIM photo and FFmpeg video deduplication with NTFS hard links and Recycle Bin recovery.</li>
+          <li>4-part segmented Range Rust downloader, HEVC local video preview transcoding, and nested Saved Source collection folders.</li>
+          <li>Portable Cross-Device JSON Backup &amp; Restore with zero telemetry or cloud accounts.</li>
+        </ul>
+        <p>
+          Download XakuMedia v2.3.0 for Windows 64-bit on GitHub Releases:
+          <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0">https://github.com/Xakuraii/xaku-media/releases/tag/v2.3.0</a>
+        </p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

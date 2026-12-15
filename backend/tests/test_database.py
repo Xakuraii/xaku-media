@@ -32,7 +32,7 @@ def test_schema_initialization(temp_db: Path) -> None:
     conn = get_db_connection(temp_db)
     try:
         init_schema(conn)
-        assert get_current_version(conn) == CURRENT_SCHEMA_VERSION == 9
+        assert get_current_version(conn) == CURRENT_SCHEMA_VERSION == 11
 
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -50,6 +50,16 @@ def test_schema_initialization(temp_db: Path) -> None:
             "saved_sources",
             "source_collections",
             "source_collection_items",
+            "smart_collections",
+            "smart_collection_sources",
+            "smart_media_assets",
+            "smart_media_fingerprints",
+            "smart_collection_items",
+            "smart_duplicate_groups",
+            "smart_duplicate_group_members",
+            "smart_review_decisions",
+            "smart_scan_sessions",
+            "smart_storage_operations",
             "posts",
             "scan_history_posts",
             "favorite_scan_cache",

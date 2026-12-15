@@ -8,6 +8,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::dash_xml;
 use crate::library_scan::{self, BatchRecordItem};
+use crate::media_analysis;
 use crate::transfer::{
     EventQueue, TransferEngine, TransferEvent, TransferRequest, ENGINE_VERSION,
 };
@@ -257,6 +258,94 @@ fn event_to_pydict<'py>(py: Python<'py>, ev: TransferEvent) -> PyResult<Bound<'p
     Ok(d)
 }
 
+#[pyfunction]
+#[pyo3(signature = (download_root, sources_json, collection_rel_dir=None))]
+fn sc_enumerate_media_json(
+    py: Python<'_>,
+    download_root: &str,
+    sources_json: &str,
+    collection_rel_dir: Option<&str>,
+) -> PyResult<String> {
+    let root_owned = download_root.to_string();
+    let src_owned = sources_json.to_string();
+    let col_owned = collection_rel_dir.map(str::to_string);
+    py.allow_threads(move || {
+        let specs: Vec<media_analysis::SourceDirSpec> = serde_json::from_str(&src_owned)
+            .map_err(|e| PyValueError::new_err(format!("Invalid sources_json: {e}")))?;
+        let entries = media_analysis::scanner::enumerate_media_files(
+            &root_owned,
+            &specs,
+            col_owned.as_deref(),
+        )
+        .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&entries)
+            .map_err(|e| PyValueError::new_err(format!("Failed serializing entries: {e}")))
+    })
+}
+
+#[pyfunction]
+fn sc_hash_files_batch_json(py: Python<'_>, items_json: &str) -> PyResult<String> {
+    let items_owned = items_json.to_string();
+    py.allow_threads(move || {
+        let pairs: Vec<(String, String)> = serde_json::from_str(&items_owned)
+            .map_err(|e| PyValueError::new_err(format!("Invalid items_json: {e}")))?;
+        let res = media_analysis::exact_hash::hash_files_batch(pairs)
+            .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&res)
+            .map_err(|e| PyValueError::new_err(format!("Failed serializing hashes: {e}")))
+    })
+}
+
+#[pyfunction]
+fn sc_analyze_images_batch_json(py: Python<'_>, items_json: &str) -> PyResult<String> {
+    let items_owned = items_json.to_string();
+    py.allow_threads(move || {
+        let inputs: Vec<media_analysis::ImageAnalysisInput> = serde_json::from_str(&items_owned)
+            .map_err(|e| PyValueError::new_err(format!("Invalid image inputs json: {e}")))?;
+        let res = media_analysis::image_hash::analyze_images_batch(inputs)
+            .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&res)
+            .map_err(|e| PyValueError::new_err(format!("Failed serializing image analysis: {e}")))
+    })
+}
+
+#[pyfunction]
+fn sc_hash_video_frames_raw_json(
+    py: Python<'_>,
+    width: u32,
+    height: u32,
+    timestamps_json: &str,
+    raw_rgb: &[u8],
+) -> PyResult<String> {
+    let ts_owned = timestamps_json.to_string();
+    let bytes_owned = raw_rgb.to_vec();
+    py.allow_threads(move || {
+        let timestamps: Vec<f64> = serde_json::from_str(&ts_owned)
+            .map_err(|e| PyValueError::new_err(format!("Invalid timestamps_json: {e}")))?;
+        let fps = media_analysis::image_hash::hash_video_frames_raw_bytes(
+            width,
+            height,
+            &timestamps,
+            &bytes_owned,
+        )
+        .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&fps)
+            .map_err(|e| PyValueError::new_err(format!("Failed serializing frame hashes: {e}")))
+    })
+}
+
+#[pyfunction]
+fn sc_detect_duplicates_json(py: Python<'_>, request_json: &str) -> PyResult<String> {
+    let req_owned = request_json.to_string();
+    py.allow_threads(move || {
+        let req: media_analysis::DuplicateDetectionRequest = serde_json::from_str(&req_owned)
+            .map_err(|e| PyValueError::new_err(format!("Invalid detect request json: {e}")))?;
+        let resp = media_analysis::detect_duplicates(req).map_err(PyValueError::new_err)?;
+        serde_json::to_string(&resp)
+            .map_err(|e| PyValueError::new_err(format!("Failed serializing detect response: {e}")))
+    })
+}
+
 #[pymodule]
 pub fn _xaku_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -265,6 +354,11 @@ pub fn _xaku_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(record_manifest_entries_batch, m)?)?;
     m.add_function(wrap_pyfunction!(quick_manifest_url_lookup, m)?)?;
     m.add_function(wrap_pyfunction!(parse_dash_mpd, m)?)?;
+    m.add_function(wrap_pyfunction!(sc_enumerate_media_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sc_hash_files_batch_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sc_analyze_images_batch_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sc_hash_video_frames_raw_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sc_detect_duplicates_json, m)?)?;
     m.add_class::<PyRustEngine>()?;
     Ok(())
 }

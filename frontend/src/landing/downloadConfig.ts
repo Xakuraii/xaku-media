@@ -24,25 +24,25 @@ export interface ReleaseAssetInfo {
 }
 
 export const RELEASE_CONFIG: ReleaseAssetInfo = {
-  version: "2.2.0",
-  releaseDate: "December 9, 2026",
+  version: "2.3.0",
+  releaseDate: "December 15, 2026",
   githubOwner: "Xakuraii",
   githubRepo: "xaku-media",
   releasesUrl: "https://github.com/Xakuraii/xaku-media/releases",
-  latestTag: "v2.2.0",
+  latestTag: "v2.3.0",
   installer: {
-    filename: "XakuMedia-Setup-2.2.0.exe",
-    sizeFormatted: "176 MB",
-    sizeBytes: 184622955,
+    filename: "XakuMedia-Setup-2.3.0.exe",
+    sizeFormatted: "177 MB",
+    sizeBytes: 185718561,
     downloadUrl:
-      "https://github.com/Xakuraii/xaku-media/releases/download/v2.2.0/XakuMedia-Setup-2.2.0.exe",
+      "https://github.com/Xakuraii/xaku-media/releases/download/v2.3.0/XakuMedia-Setup-2.3.0.exe",
   },
   portable: {
-    filename: "XakuMedia-Portable-2.2.0.exe",
-    sizeFormatted: "155 MB",
-    sizeBytes: 163013241,
+    filename: "XakuMedia-Portable-2.3.0.exe",
+    sizeFormatted: "156 MB",
+    sizeBytes: 164009298,
     downloadUrl:
-      "https://github.com/Xakuraii/xaku-media/releases/download/v2.2.0/XakuMedia-Portable-2.2.0.exe",
+      "https://github.com/Xakuraii/xaku-media/releases/download/v2.3.0/XakuMedia-Portable-2.3.0.exe",
   },
 };
 

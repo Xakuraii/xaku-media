@@ -672,11 +672,21 @@ class RpcDispatcher:
 
             from ..processor.ffmpeg import prepare_playable_preview
 
-            file_path = params.get("file_path")
-            if not file_path:
-                raise TypeError("Parameter 'file_path' is required.")
-            playable = prepare_playable_preview(Path(str(file_path)))
-            return {"playable_path": str(playable)}
+            file_path = params.get("source_path") or params.get("file_path")
+            if not file_path or not isinstance(file_path, str):
+                raise TypeError("Parameter 'source_path' is required.")
+            src = Path(file_path)
+            playable = prepare_playable_preview(src)
+            transcoded = False
+            try:
+                transcoded = playable.resolve() != src.resolve()
+            except Exception:
+                transcoded = str(playable) != str(src)
+            return {
+                "preview_path": str(playable),
+                "playable_path": str(playable),
+                "transcoded": transcoded,
+            }
 
         def query_saved_media_handler(params: dict[str, Any]) -> dict[str, Any]:
             from ..db import default_repository
@@ -1155,11 +1165,17 @@ class RpcDispatcher:
             if not isinstance(source_ids, list):
                 raise TypeError("Parameter 'source_ids' must be a list of strings.")
             color = params.get("color")
+            parent_id = params.get("parent_id")
+            child_ids = params.get("child_ids") or []
+            if not isinstance(child_ids, list):
+                raise TypeError("Parameter 'child_ids' must be a list of strings.")
             merge_if_exists = bool(params.get("merge_if_exists", False))
             created = repo.create_source_collection(
                 name=name,
                 source_ids=[str(sid) for sid in source_ids],
                 color=color if isinstance(color, str) else None,
+                parent_id=str(parent_id) if parent_id else None,
+                child_ids=[str(cid) for cid in child_ids],
                 merge_if_exists=merge_if_exists,
             )
             return {"collection": created.model_dump()}
@@ -1174,16 +1190,25 @@ class RpcDispatcher:
             name = params.get("name")
             has_color = "color" in params
             color = params.get("color")
+            has_parent = "parent_id" in params
+            parent_id = params.get("parent_id")
             source_ids = params.get("source_ids")
             normalized_source_ids = (
                 [str(sid) for sid in source_ids] if isinstance(source_ids, list) else None
+            )
+            child_ids = params.get("child_ids")
+            normalized_child_ids = (
+                [str(cid) for cid in child_ids] if isinstance(child_ids, list) else None
             )
             updated = repo.update_source_collection(
                 str(collection_id),
                 name=str(name) if name is not None else None,
                 color=color if isinstance(color, str) else None,
                 update_color=has_color,
+                parent_id=str(parent_id) if parent_id else None,
+                update_parent=has_parent,
                 source_ids=normalized_source_ids,
+                child_ids=normalized_child_ids,
             )
             return {"collection": updated.model_dump() if updated else None}
 
@@ -1415,4 +1440,8 @@ class RpcDispatcher:
         self.register("unskip_library_entry", unskip_library_entry_handler)
         self.register("delete_library_user_folder", delete_library_user_folder_handler)
         self.register("merge_library_user_folders", merge_library_user_folders_handler)
+
+        from ..smart_collections.rpc import register_smart_collections_handlers
+
+        register_smart_collections_handlers(self)
 

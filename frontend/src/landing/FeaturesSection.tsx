@@ -12,39 +12,39 @@ export const FeaturesSection: React.FC = () => {
   const features = [
     {
       icon: Search,
-      title: "5-platform deep discovery",
+      title: "5-platform bulk media discovery",
       description:
-        "Scans profiles, Reels, Videos, 24h Stories, Highlights, and albums across Facebook, TikTok, Instagram, X, and YouTube with live stage progress.",
+        "Scans profiles, Reels, 24h Stories, Highlights, Shorts, and albums across Facebook, TikTok, Instagram, X, and YouTube with live stage progress and full Unicode support.",
+    },
+    {
+      icon: Sparkles,
+      title: "Smart Collections duplicate finder",
+      description:
+        "Combine creator folders across platforms with Rust BLAKE3 exact hashes, perceptual PDQ/SSIM image matching, FFmpeg video fingerprinting, and NTFS hard-link storage recovery.",
     },
     {
       icon: Cpu,
       title: "Hybrid Rust + Python engine",
       description:
-        "Native PyO3 segmented 4-part Range transfers, parallel video+audio downloads, fast manifest indexing, and fast stall recovery backed by local SQLite WAL.",
-    },
-    {
-      icon: Sparkles,
-      title: "Universal Scan Cache & Only New",
-      description:
-        "Every scan warms SQLite so Only New scans skip already-downloaded/skipped items quickly, while normal scans show everything and respect platform session limits.",
+        "Native PyO3 segmented 4-part Range transfers, parallel video+audio downloads, HEVC local preview fallback, and fast stall recovery backed by local SQLite WAL.",
     },
     {
       icon: Film,
       title: "Quality-aware FFmpeg muxing",
       description:
-        "Matches your target resolution by short edge (1080p/4K) and muxes video + audio losslessly without unnecessary re-encoding.",
+        "Matches your target resolution by short edge (1080p/4K), excludes skipped items automatically, and muxes video + audio losslessly without unnecessary re-encoding.",
     },
     {
       icon: FolderSync,
-      title: "Portable Backup & folder sync",
+      title: "Nested collections & Portable Backup",
       description:
-        "Export Saved Sources, Favorites, Scan Cache, and preferences to one lightweight JSON alongside xakumedia-library.json so moving to a new PC picks up seamlessly.",
+        "Group creators into nested collection folders, sort Download Library by date or name, and export SQLite + Smart Collections manifests to JSON for seamless PC transfers.",
     },
     {
       icon: Cookie,
       title: "Multi-account cookie failover",
       description:
-        "Import multiple Netscape .txt cookie files at once; ranks accessible accounts first and fails over across saved sessions automatically.",
+        "Import multiple Netscape .txt cookie files at once; ranks accessible accounts first and fails over across saved sessions with Chrome BoringSSL impersonation.",
     },
   ];
 

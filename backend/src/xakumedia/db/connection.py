@@ -28,7 +28,7 @@ def _open_configured_connection(target_path: Path, target_str: str) -> sqlite3.C
 
     conn = sqlite3.connect(
         target_str,
-        timeout=5.0,
+        timeout=15.0,
         check_same_thread=False,
         isolation_level=None,  # Autocommit mode; explicit transactions handled via context
     )
@@ -46,7 +46,7 @@ def _open_configured_connection(target_path: Path, target_str: str) -> sqlite3.C
                 _wal_initialized_paths.add(resolved_key)
 
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     return conn
 

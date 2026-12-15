@@ -16,6 +16,27 @@ export const LandingPage: React.FC = () => {
   const [showScrollTop, setShowScrollTop] = useState(false);
 
   useEffect(() => {
+    // Emit a self-referencing canonical and og:url when hosted over http(s)
+    // so Google indexes whichever deployment host (Vercel / GitHub Pages / custom domain) serves the page.
+    if (typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)) {
+      const canonicalHref = `${window.location.origin}${window.location.pathname}`;
+      let canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+      if (!canonical) {
+        canonical = document.createElement("link");
+        canonical.rel = "canonical";
+        document.head.appendChild(canonical);
+      }
+      canonical.href = canonicalHref;
+
+      let ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+      if (!ogUrl) {
+        ogUrl = document.createElement("meta");
+        ogUrl.setAttribute("property", "og:url");
+        document.head.appendChild(ogUrl);
+      }
+      ogUrl.content = canonicalHref;
+    }
+
     const handleScroll = () => {
       setShowScrollTop(window.scrollY > 400);
     };
