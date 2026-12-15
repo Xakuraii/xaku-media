@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import threading
+from pathlib import Path
 from typing import Any
 
 from .manager import SmartCollectionsManager, default_smart_collections_manager
 from .repository import SmartCollectionsRepository
+
+_MANAGERS_BY_DB: dict[str, SmartCollectionsManager] = {}
+_MANAGERS_LOCK = threading.Lock()
 
 
 def _manager_for_dispatcher(dispatcher: Any) -> SmartCollectionsManager:
     repo = getattr(dispatcher, "repository", None)
     db_path = getattr(repo, "db_path", None)
     if db_path is not None:
-        sc_repo = SmartCollectionsRepository(db_path=db_path)
-        return SmartCollectionsManager(
-            repository=sc_repo,
-            notify_callback=default_smart_collections_manager.notify_callback,
-        )
+        key = str(Path(db_path).resolve())
+        with _MANAGERS_LOCK:
+            mgr = _MANAGERS_BY_DB.get(key)
+            if mgr is None:
+                sc_repo = SmartCollectionsRepository(db_path=db_path)
+                mgr = SmartCollectionsManager(
+                    repository=sc_repo,
+                    notify_callback=default_smart_collections_manager.notify_callback,
+                )
+                _MANAGERS_BY_DB[key] = mgr
+            return mgr
     return default_smart_collections_manager
 
 

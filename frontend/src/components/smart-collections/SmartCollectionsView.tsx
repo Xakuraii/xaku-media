@@ -45,6 +45,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
   const [collectionItems, setCollectionItems] = useState<SmartCollectionItemRecord[]>([]);
   const [failedAssets, setFailedAssets] = useState<SmartMediaAssetRecord[]>([]);
   const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
+  const [startingScanId, setStartingScanId] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [manageSourcesTarget, setManageSourcesTarget] =
@@ -127,7 +128,9 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
     collectionId: string,
     opts?: { retryFailed?: boolean; force?: boolean }
   ) => {
+    if (startingScanId === collectionId) return;
     setBanner(null);
+    setStartingScanId(collectionId);
     try {
       const res = await window.api?.scStartScan?.({
         collection_id: collectionId,
@@ -139,6 +142,8 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
       }
     } catch (err: any) {
       setBanner(err?.message || "Failed starting Smart Collection scan.");
+    } finally {
+      setStartingScanId((cur) => (cur === collectionId ? null : cur));
     }
   };
 
@@ -219,6 +224,17 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
           }}
           onDeleteCollection={async (cid, deleteFiles) => {
             await window.api?.scDeleteCollection?.(cid, deleteFiles);
+            setActiveScans((prev) => {
+              const next = { ...prev };
+              delete next[cid];
+              return next;
+            });
+            if (selectedCollectionId === cid) {
+              setSelectedCollectionId(null);
+            }
+            if (manageSourcesTarget?.id === cid) {
+              setManageSourcesTarget(null);
+            }
             await refreshCollections();
           }}
           onDiscoverFromRoot={async () => {
@@ -262,6 +278,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
                 type="button"
                 onClick={() => void handleStartScan(activeCollection.id)}
                 disabled={
+                  startingScanId === activeCollection.id ||
                   activeScans[activeCollection.id]?.status === "running" ||
                   activeScans[activeCollection.id]?.status === "queued"
                 }

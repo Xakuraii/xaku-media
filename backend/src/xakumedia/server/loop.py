@@ -64,7 +64,7 @@ def _graceful_shutdown_managers() -> None:
 def run_stdio_server(
     dispatcher: RpcDispatcher | None = None,
     *,
-    max_workers: int = 8,
+    max_workers: int = 16,
     shutdown_on_exit: bool = False,
 ) -> int:
     """Run the stdio JSON-RPC request-response loop until stdin closes.

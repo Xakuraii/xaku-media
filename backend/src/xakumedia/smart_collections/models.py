@@ -134,7 +134,7 @@ class SmartDuplicateGroup(BaseModel):
     id: str
     collection_id: str
     scan_id: str | None = None
-    media_type: Literal["image", "video"] = "image"
+    media_type: Literal["image", "video", "mixed"] = "image"
     match_kind: MatchKind = "visual"
     status: str = "pending"
     recommended_asset_id: str | None = None

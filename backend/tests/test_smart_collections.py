@@ -377,3 +377,140 @@ def test_skipped_manifest_exclusion_and_prepare_playable_preview_rpc(tmp_path: P
     assert resp.result is not None
     assert resp.result["preview_path"] == str(sample_mp4)
     assert resp.result["transcoded"] is False
+
+
+def test_concurrent_hevc_thumbnails_and_retry_failed_manager_caching(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Concurrent HEVC thumbnail extraction avoids temp collisions and retry_failed recovers."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    from xakumedia.core.config import default_config
+    from xakumedia.processor.ffmpeg import find_ffmpeg
+    from xakumedia.processor.thumbnail import generate_media_thumbnail
+    from xakumedia.server.dispatcher import RpcDispatcher
+    from xakumedia.smart_collections.rpc import _manager_for_dispatcher
+
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+
+    monkeypatch.setattr(default_config, "cache_dir", tmp_path / "cache")
+
+    hevc_mp4 = tmp_path / "hevc_odd.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=green:s=361x641:d=1.5",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p10le", str(hevc_mp4),
+        ],
+        check=True,
+    )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [
+            pool.submit(
+                generate_media_thumbnail,
+                hevc_mp4,
+                "sc_same_asset_race_test",
+                "video",
+                True,
+                0.5,
+            )
+            for _ in range(6)
+        ]
+        results = [f.result() for f in futs]
+
+    assert len(results) == 6
+    assert all(Path(r["thumbnail_path"]).exists() and r["size_bytes"] > 0 for r in results)
+
+    # _manager_for_dispatcher caches per db_path so active scan tracking survives across calls
+    _, _, media_repo, _ = _init_env(tmp_path / "rpc_cache")
+    disp = RpcDispatcher(repository=media_repo)
+    assert _manager_for_dispatcher(disp) is _manager_for_dispatcher(disp)
+
+    # Retry failed clears failed_files once the file becomes readable/valid
+    dl_dir, _, _, mgr = _init_env(tmp_path / "retry_env")
+    tt_vid_dir = dl_dir / "TikTok" / "retry_user" / "videos"
+    tt_vid_dir.mkdir(parents=True, exist_ok=True)
+    bad_file = tt_vid_dir / "recoverable.mp4"
+    bad_file.write_bytes(b"")  # empty/corrupt initially -> marked failed
+
+    col = mgr.create_collection(
+        name="Retry Test",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "TikTok",
+                "source_name": "retry_user",
+                "relative_path": "TikTok/retry_user",
+            }
+        ],
+    )
+    s1 = mgr.start_scan(col["id"], background=False)
+    assert s1["failed_files"] == 1
+    assert len(mgr.list_failed_assets(col["id"])) == 1
+
+    # Repair file with valid HEVC stream and retry_failed_only
+    shutil.copyfile(hevc_mp4, bad_file)
+    s2 = mgr.start_scan(col["id"], retry_failed_only=True, background=False)
+    assert s2["failed_files"] == 0
+    assert s2["unique_auto_imported"] == 1
+    assert len(mgr.list_failed_assets(col["id"])) == 0
+
+
+def test_delete_collection_removes_db_and_smart_collection_manifests(tmp_path: Path) -> None:
+    """Deleting a collection cleans SQLite and manifest JSONs while keeping source media."""
+    dl_dir, _, _, mgr = _init_env(tmp_path)
+    fb_img = dl_dir / "Facebook" / "del_creator" / "images"
+    _make_patterned_image(fb_img / "keep_source.png", seed=71)
+
+    col = mgr.create_collection(
+        name="Delete Me",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "del_creator",
+                "relative_path": "Facebook/del_creator",
+            }
+        ],
+    )
+    mgr.start_scan(col["id"], background=False)
+    col_dir = Path(col["folder_path"])
+    assert (col_dir / "collection.json").is_file()
+    assert (col_dir / "fingerprints.json").is_file()
+    assert (col_dir / "review_history.json").is_file()
+
+    # Case 1: Remove DB records & JSON manifests while keeping imported media files
+    res1 = mgr.delete_collection(col["id"], delete_files=False)
+    assert res1["deleted"] is True
+    assert res1["manifests_removed"] is True
+    assert res1["files_removed"] is False
+    assert not (col_dir / "collection.json").exists()
+    assert not (col_dir / "fingerprints.json").exists()
+    assert not (col_dir / "review_history.json").exists()
+    assert (fb_img / "keep_source.png").is_file()
+    # Discover from root should NOT resurrect the deleted collection
+    assert mgr.discover_collections_from_root() == []
+
+    # Case 2: Re-create & delete with delete_files=True -> removes whole Collections/<Name>/ folder
+    col2 = mgr.create_collection(
+        name="Delete All",
+        storage_mode="hardlink",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "del_creator",
+                "relative_path": "Facebook/del_creator",
+            }
+        ],
+    )
+    mgr.start_scan(col2["id"], background=False)
+    col2_dir = Path(col2["folder_path"])
+    assert col2_dir.is_dir()
+    res2 = mgr.delete_collection(col2["id"], delete_files=True)
+    assert res2["deleted"] is True
+    assert res2["files_removed"] is True
+    assert not col2_dir.exists()
+    assert (fb_img / "keep_source.png").is_file()

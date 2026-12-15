@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type {
+  DownloadLibrarySnapshot,
+  SavedSourceRecord,
+} from "../../desktop/shared/types";
+import {
+  buildPlatformCategories,
+  extractSelectableFolders,
+} from "../src/components/smart-collections/LibraryFolderPickerRow";
 import {
   formatBytes,
   formatDuration,
@@ -94,4 +102,130 @@ test("recovery accounting distinguishes hardlink shared copies from reclaimable 
   assert.equal(summary.independentCount, 1);
   assert.equal(summary.logicalBytes, 5_000_000);
   assert.equal(summary.physicalReclaimableBytes, 2_000_000);
+});
+
+test("extractSelectableFolders resolves Saved Source avatars and builds platform categories", () => {
+  const snapshot: DownloadLibrarySnapshot = {
+    root_dir: "D:/DL",
+    platforms: [
+      {
+        name: "Collections",
+        path: "D:/DL/Collections",
+        user_count: 1,
+        downloaded_count: 10,
+        skipped_count: 0,
+        video_count: 5,
+        image_count: 5,
+        size_bytes: 1000,
+        users: [
+          {
+            name: "AlreadyMerged",
+            path: "D:/DL/Collections/AlreadyMerged",
+            downloaded_count: 10,
+            skipped_count: 0,
+            video_count: 5,
+            image_count: 5,
+            size_bytes: 1000,
+            folders: [],
+          },
+        ],
+      },
+      {
+        name: "Tiktok",
+        path: "D:/DL/Tiktok",
+        user_count: 1,
+        downloaded_count: 12,
+        skipped_count: 0,
+        video_count: 10,
+        image_count: 2,
+        size_bytes: 2048,
+        users: [
+          {
+            name: "chuly99",
+            path: "D:/DL/Tiktok/chuly99",
+            downloaded_count: 12,
+            skipped_count: 0,
+            video_count: 10,
+            image_count: 2,
+            size_bytes: 2048,
+            preview_path: "D:/DL/Tiktok/chuly99/images/fallback.jpg",
+            folders: [],
+          },
+        ],
+      },
+      {
+        name: "Facebook",
+        path: "D:/DL/Facebook",
+        user_count: 1,
+        downloaded_count: 8,
+        skipped_count: 0,
+        video_count: 2,
+        image_count: 6,
+        size_bytes: 4096,
+        users: [
+          {
+            name: "Chuly Official",
+            path: "D:/DL/Facebook/Chuly Official",
+            downloaded_count: 8,
+            skipped_count: 0,
+            video_count: 2,
+            image_count: 6,
+            size_bytes: 4096,
+            preview_path: "D:/DL/Facebook/Chuly Official/images/fb_cover.jpg",
+            folders: [],
+          },
+        ],
+      },
+    ],
+    totals: {
+      platforms: 2,
+      users: 2,
+      downloaded: 20,
+      skipped: 0,
+      videos: 12,
+      images: 8,
+      size_bytes: 6144,
+    },
+  };
+
+  const savedSources: SavedSourceRecord[] = [
+    {
+      id: "src_tt_1",
+      url: "https://www.tiktok.com/@chuly99",
+      title: "chuly99",
+      author: "chuly99",
+      platform: "Tiktok",
+      category: null,
+      thumbnail_url: "https://cdn.example.com/tt_avatar.jpg",
+      cached_avatar_path: "C:/Cache/avatars/tt.jpg",
+      tags: [],
+      collection_ids: [],
+      is_favorite: true,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+  ];
+
+  const folders = extractSelectableFolders(
+    snapshot,
+    savedSources,
+    (p) => `media-loader://local?path=${encodeURIComponent(p)}`
+  );
+  assert.equal(folders.length, 2);
+
+  const tt = folders.find((f) => f.platform === "Tiktok");
+  assert.ok(tt);
+  assert.equal(tt.avatar.isSavedAvatar, true);
+  assert.match(tt.avatar.candidates[0], /tt\.jpg/);
+
+  const fb = folders.find((f) => f.platform === "Facebook");
+  assert.ok(fb);
+  assert.equal(fb.avatar.isSavedAvatar, false);
+  assert.match(fb.avatar.candidates[0], /fb_cover\.jpg/);
+
+  const cats = buildPlatformCategories(folders);
+  assert.deepEqual(
+    cats.map((c) => `${c.label}:${c.count}`),
+    ["All:2", "Facebook:1", "Tiktok:1"]
+  );
 });

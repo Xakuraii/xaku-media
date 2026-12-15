@@ -1,15 +1,16 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Check, FolderPlus, HardDrive, Loader2, Search, X } from "lucide-react";
-import type { DownloadLibrarySnapshot } from "../../../../desktop/shared/types";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, FolderPlus, HardDrive, Loader2, RotateCcw, Search, X } from "lucide-react";
+import {
+  buildPlatformCategories,
+  extractSelectableFolders,
+  FolderAvatarPreviewLightbox,
+  FolderAvatarThumbnail,
+  type AvatarPreviewTarget,
+  type SelectableLibraryFolder,
+} from "./LibraryFolderPickerRow";
 import { formatBytes } from "./smartCollectionsUtils";
 
-export interface SelectableLibraryFolder {
-  platform: string;
-  source_name: string;
-  relative_path: string;
-  item_count: number;
-  total_bytes: number;
-}
+export { extractSelectableFolders, type SelectableLibraryFolder } from "./LibraryFolderPickerRow";
 
 interface CreateCollectionModalProps {
   open: boolean;
@@ -25,37 +26,6 @@ interface CreateCollectionModalProps {
   }) => Promise<void>;
 }
 
-export function extractSelectableFolders(
-  snapshot: DownloadLibrarySnapshot | null
-): SelectableLibraryFolder[] {
-  if (!snapshot) return [];
-  const root = snapshot.root_dir.replace(/[\\/]+$/, "");
-  const out: SelectableLibraryFolder[] = [];
-  for (const plat of snapshot.platforms || []) {
-    if (plat.name.toLowerCase() === "collections") continue;
-    for (const user of plat.users || []) {
-      const cleanUserPath = user.path.replace(/[\\/]+$/, "");
-      let rel = cleanUserPath.startsWith(root)
-        ? cleanUserPath.slice(root.length).replace(/^[\\/]+/, "")
-        : `${plat.name}/${user.name}`;
-      rel = rel.replace(/\\/g, "/");
-      if (!rel || rel.toLowerCase().startsWith("collections/")) continue;
-      out.push({
-        platform: plat.name,
-        source_name: user.name,
-        relative_path: rel,
-        item_count: user.downloaded_count || (user.image_count + user.video_count) || 0,
-        total_bytes: user.size_bytes || 0,
-      });
-    }
-  }
-  return out.sort(
-    (a, b) =>
-      a.platform.localeCompare(b.platform) ||
-      a.source_name.localeCompare(b.source_name)
-  );
-}
-
 export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
   open,
   onClose,
@@ -65,50 +35,64 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
   const [storageMode, setStorageMode] = useState<"hardlink" | "copy" | "move">("hardlink");
   const [folders, setFolders] = useState<SelectableLibraryFolder[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [platformFilter, setPlatformFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [previewAvatar, setPreviewAvatar] = useState<AvatarPreviewTarget | null>(null);
+
+  const loadFolders = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [snap, sourcesRes] = await Promise.all([
+        window.api?.scanDownloadLibrary?.(),
+        window.api?.getSavedSources?.().catch(() => null),
+      ]);
+      const savedSources = sourcesRes?.sources || [];
+      setFolders(
+        extractSelectableFolders(
+          snap || null,
+          savedSources,
+          window.api?.toMediaLoaderUrl
+        )
+      );
+    } catch (err: any) {
+      setError(err?.message || "Failed to load Download Library folders.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     setName("");
     setStorageMode("hardlink");
     setSelectedPaths(new Set());
+    setPlatformFilter("all");
     setSearch("");
     setError(null);
-    let cancelled = false;
-    setLoading(true);
-    window.api
-      ?.scanDownloadLibrary?.()
-      .then((snap) => {
-        if (!cancelled) {
-          setFolders(extractSelectableFolders(snap || null));
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err?.message || "Failed to load Download Library folders.");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
+    setPreviewAvatar(null);
+    void loadFolders();
+  }, [open, loadFolders]);
+
+  const categories = useMemo(() => buildPlatformCategories(folders), [folders]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return folders;
-    return folders.filter(
-      (f) =>
+    return folders.filter((f) => {
+      if (platformFilter !== "all" && f.platform !== platformFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         f.source_name.toLowerCase().includes(q) ||
         f.platform.toLowerCase().includes(q) ||
         f.relative_path.toLowerCase().includes(q)
-    );
-  }, [folders, search]);
+      );
+    });
+  }, [folders, platformFilter, search]);
 
   if (!open) return null;
 
@@ -236,8 +220,8 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
             </div>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-[11px] font-mono uppercase text-muted">
                 Link Existing Download Library Folders ({selectedPaths.size} selected)
               </label>
@@ -253,7 +237,29 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
               </div>
             </div>
 
-            <div className="border border-hairline rounded-xl bg-page max-h-60 overflow-y-auto divide-y divide-hairline">
+            {categories.length > 2 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {categories.map((cat) => {
+                  const active = platformFilter === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setPlatformFilter(cat.id)}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#e53945] border-[#e53945] text-white font-semibold"
+                          : "bg-raised border-hairline text-muted hover:text-ink"
+                      }`}
+                    >
+                      {cat.label} ({cat.count})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="border border-hairline rounded-xl bg-page max-h-64 overflow-y-auto divide-y divide-hairline">
               {loading ? (
                 <div className="p-6 flex items-center justify-center space-x-2 text-xs font-mono text-muted">
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -261,16 +267,25 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
                 </div>
               ) : filtered.length === 0 ? (
                 <div className="p-6 text-center text-xs font-mono text-muted">
-                  No matching Download Library folders found. Download media first, or check your Download Directory.
+                  {folders.length === 0
+                    ? "No matching Download Library folders found. Download media first, or check your Download Directory."
+                    : "No folders match the active platform filter or search query."}
                 </div>
               ) : (
                 filtered.map((f) => {
                   const checked = selectedPaths.has(f.relative_path);
                   return (
-                    <button
+                    <div
                       key={f.relative_path}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => toggleFolder(f.relative_path)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          toggleFolder(f.relative_path);
+                        }
+                      }}
                       className={`w-full px-3.5 py-2.5 flex items-center justify-between text-left transition-colors cursor-pointer ${
                         checked ? "bg-[#e53945]/10" : "hover:bg-raised"
                       }`}
@@ -285,9 +300,19 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
                         >
                           {checked && <Check className="h-3 w-3" />}
                         </div>
+                        <FolderAvatarThumbnail
+                          avatar={f.avatar}
+                          onPreview={() =>
+                            setPreviewAvatar({
+                              sourceName: f.source_name,
+                              platform: f.platform,
+                              avatar: f.avatar,
+                            })
+                          }
+                        />
                         <div className="min-w-0">
                           <div className="flex items-center space-x-2">
-                            <span className="px-1.5 py-0.5 rounded bg-raised border border-hairline text-[10px] font-mono text-ink/80">
+                            <span className="px-1.5 py-0.5 rounded bg-raised border border-hairline text-[10px] font-mono text-ink/80 shrink-0">
                               {f.platform}
                             </span>
                             <span className="text-xs font-semibold text-ink truncate">
@@ -306,7 +331,7 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
                           <span>{formatBytes(f.total_bytes)}</span>
                         </div>
                       </div>
-                    </button>
+                    </div>
                   );
                 })
               )}
@@ -314,8 +339,18 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
           </div>
 
           {error && (
-            <div className="px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-500">
-              {error}
+            <div className="px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-500 flex items-center justify-between gap-2">
+              <span className="min-w-0 break-all">{error}</span>
+              {!loading && folders.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => void loadFolders()}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-400 font-semibold inline-flex items-center space-x-1 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -338,6 +373,11 @@ export const CreateCollectionModal: React.FC<CreateCollectionModalProps> = ({
           </div>
         </form>
       </div>
+
+      <FolderAvatarPreviewLightbox
+        target={previewAvatar}
+        onClose={() => setPreviewAvatar(null)}
+      />
     </div>
   );
 };

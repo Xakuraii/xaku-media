@@ -48,6 +48,7 @@ import {
   type LibrarySortOrder,
   type ResolvedLibraryAvatar,
 } from "./downloadLibraryUtils";
+import { LocalVideoCardThumb } from "./smart-collections/LocalMediaPreview";
 
 const LIBRARY_PAGE_SIZE = 48;
 
@@ -1201,11 +1202,9 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                           />
                         ) : !isSkipped && mediaUrl && item.media_type === "video" ? (
-                          <video
-                            src={`${mediaUrl}#t=0.5`}
-                            preload="metadata"
-                            muted
-                            playsInline
+                          <LocalVideoCardThumb
+                            assetId={item.identity || item.file_path || item.filename || "lib_vid"}
+                            absPath={item.file_path}
                             className="h-full w-full object-cover"
                           />
                         ) : (

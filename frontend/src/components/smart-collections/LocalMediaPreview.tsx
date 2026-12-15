@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ExternalLink, Film, Loader2 } from "lucide-react";
 import { localUrlForPath } from "./smartCollectionsUtils";
 
@@ -29,6 +29,86 @@ function isUnsupportedWebVideo(
   return false;
 }
 
+// Shared bounded queue, in-flight deduplication, and poster cache so visible cards
+// load fast without saturating Electron IPC or Python RPC workers.
+const MAX_CONCURRENT_THUMB_REQUESTS = 3;
+const MAX_POSTER_CACHE_SIZE = 2000;
+const resolvedPosterCache = new Map<string, string>();
+const inFlightPosterJobs = new Map<string, Promise<string | null>>();
+const pendingThumbQueue: Array<() => void> = [];
+let activeThumbCount = 0;
+
+function runQueuedThumbnailJob(task: () => Promise<string | null>): Promise<string | null> {
+  return new Promise((resolve) => {
+    const start = () => {
+      activeThumbCount += 1;
+      task()
+        .then(resolve)
+        .catch(() => resolve(null))
+        .finally(() => {
+          activeThumbCount = Math.max(0, activeThumbCount - 1);
+          const next = pendingThumbQueue.shift();
+          if (next) next();
+        });
+    };
+
+    if (activeThumbCount < MAX_CONCURRENT_THUMB_REQUESTS) {
+      start();
+    } else {
+      pendingThumbQueue.push(start);
+    }
+  });
+}
+
+function getOrExtractPosterUrl(
+  absPath: string,
+  itemId: string,
+  forceRegenerate = false
+): Promise<string | null> {
+  const cacheKey = `${absPath}|${itemId}`;
+  if (!forceRegenerate) {
+    const cached = resolvedPosterCache.get(cacheKey);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+    const existing = inFlightPosterJobs.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+  } else {
+    resolvedPosterCache.delete(cacheKey);
+  }
+
+  const job = runQueuedThumbnailJob(async () => {
+    const res = await window.api?.generateThumbnail?.(
+      absPath,
+      itemId,
+      "video",
+      forceRegenerate,
+      0.5
+    );
+    const thumbPath = res?.thumbnail_path;
+    const baseUrl = thumbPath ? localUrlForPath(thumbPath) : null;
+    const url =
+      baseUrl && forceRegenerate
+        ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}t=${Date.now()}`
+        : baseUrl;
+    if (url) {
+      if (resolvedPosterCache.size >= MAX_POSTER_CACHE_SIZE) {
+        const firstKey = resolvedPosterCache.keys().next().value;
+        if (firstKey !== undefined) resolvedPosterCache.delete(firstKey);
+      }
+      resolvedPosterCache.set(cacheKey, url);
+    }
+    return url;
+  }).finally(() => {
+    inFlightPosterJobs.delete(cacheKey);
+  });
+
+  inFlightPosterJobs.set(cacheKey, job);
+  return job;
+}
+
 interface LocalVideoCardThumbProps {
   assetId: string;
   absPath?: string | null;
@@ -42,84 +122,125 @@ export const LocalVideoCardThumb: React.FC<LocalVideoCardThumbProps> = ({
   videoCodec,
   className = "w-full h-full object-cover",
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const itemId = `sc_${assetId}`;
+  const cacheKey = absPath ? `${absPath}|${itemId}` : "";
+  const initialPoster = cacheKey ? resolvedPosterCache.get(cacheKey) || null : null;
+
   const directSrc = localUrlForPath(absPath);
   const needsPosterFirst = isUnsupportedWebVideo(absPath, videoCodec);
-  const [posterUrl, setPosterUrl] = useState<string | null>(null);
-  const [fallbackToPoster, setFallbackToPoster] = useState<boolean>(needsPosterFirst);
+  const [inView, setInView] = useState<boolean>(
+    () => typeof IntersectionObserver === "undefined" || Boolean(initialPoster)
+  );
+  const [posterUrl, setPosterUrl] = useState<string | null>(initialPoster);
+  const [fallbackToPoster, setFallbackToPoster] = useState<boolean>(
+    needsPosterFirst || Boolean(initialPoster)
+  );
   const [posterFailed, setPosterFailed] = useState<boolean>(false);
+  const [retriedImg, setRetriedImg] = useState<boolean>(false);
 
   useEffect(() => {
-    setFallbackToPoster(isUnsupportedWebVideo(absPath, videoCodec));
-    setPosterUrl(null);
+    const cached = absPath ? resolvedPosterCache.get(`${absPath}|${itemId}`) || null : null;
+    setPosterUrl(cached);
+    setFallbackToPoster(isUnsupportedWebVideo(absPath, videoCodec) || Boolean(cached));
     setPosterFailed(false);
-  }, [absPath, videoCodec]);
+    setRetriedImg(false);
+    if (cached) setInView(true);
+  }, [absPath, videoCodec, itemId]);
 
   useEffect(() => {
-    if (!fallbackToPoster || !absPath || posterUrl || posterFailed) return;
-    let cancelled = false;
-    window.api
-      ?.generateThumbnail?.(absPath, `sc_${assetId}`, "video", false, 0.5)
-      .then((res) => {
-        if (cancelled) return;
-        const p = res?.thumbnail_path;
-        if (p) {
-          setPosterUrl(localUrlForPath(p));
-        } else {
-          setPosterFailed(true);
+    if (inView || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
         }
-      })
-      .catch(() => {
-        if (!cancelled) setPosterFailed(true);
-      });
+      },
+      { rootMargin: "260px" }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [inView]);
+
+  useEffect(() => {
+    if (!inView || !fallbackToPoster || !absPath || posterUrl || posterFailed) return;
+    let cancelled = false;
+    void getOrExtractPosterUrl(absPath, itemId).then((url) => {
+      if (cancelled) return;
+      if (url) {
+        setPosterUrl(url);
+      } else {
+        setPosterFailed(true);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [fallbackToPoster, absPath, assetId, posterUrl, posterFailed]);
-
-  if (!directSrc && !posterUrl) {
-    return (
-      <div className="w-full h-full flex items-center justify-center text-muted">
-        <Film className="h-7 w-7" />
-      </div>
-    );
-  }
-
-  if (fallbackToPoster) {
-    if (posterUrl) {
-      return (
-        <img
-          src={posterUrl}
-          alt="Video thumbnail"
-          loading="lazy"
-          decoding="async"
-          className={className}
-        />
-      );
-    }
-    return (
-      <div className="w-full h-full flex flex-col items-center justify-center text-muted space-y-1">
-        <Film className="h-7 w-7" />
-        <span className="text-[9px] font-mono">
-          {posterFailed ? "Video preview" : "Loading frame..."}
-        </span>
-      </div>
-    );
-  }
+  }, [inView, fallbackToPoster, absPath, itemId, posterUrl, posterFailed]);
 
   return (
-    <video
-      src={`${directSrc}#t=0.5`}
-      muted
-      playsInline
-      preload="metadata"
-      onLoadedMetadata={(e) => {
-        if (e.currentTarget.videoWidth === 0) {
-          setFallbackToPoster(true);
-        }
-      }}
-      onError={() => setFallbackToPoster(true)}
-      className={className}
-    />
+    <div ref={containerRef} className="w-full h-full">
+      {!directSrc && !posterUrl ? (
+        <div className="w-full h-full flex items-center justify-center text-muted">
+          <Film className="h-7 w-7" />
+        </div>
+      ) : fallbackToPoster ? (
+        posterUrl ? (
+          <img
+            src={posterUrl}
+            alt="Video thumbnail"
+            loading="lazy"
+            decoding="async"
+            className={className}
+            onError={() => {
+              if (cacheKey) resolvedPosterCache.delete(cacheKey);
+              if (absPath && !retriedImg) {
+                setRetriedImg(true);
+                setPosterUrl(null);
+                void getOrExtractPosterUrl(absPath, itemId, true).then((url) => {
+                  if (url) setPosterUrl(url);
+                  else setPosterFailed(true);
+                });
+              } else {
+                setPosterUrl(null);
+                setPosterFailed(true);
+              }
+            }}
+          />
+        ) : (
+          <div className="w-full h-full flex flex-col items-center justify-center text-muted space-y-1">
+            <Film className="h-7 w-7" />
+            <span className="text-[9px] font-mono">
+              {posterFailed ? "Video preview" : inView ? "Loading frame..." : "Video"}
+            </span>
+          </div>
+        )
+      ) : !inView ? (
+        <div className="w-full h-full flex items-center justify-center text-muted">
+          <Film className="h-7 w-7" />
+        </div>
+      ) : (
+        <video
+          src={`${directSrc}#t=0.5`}
+          muted
+          playsInline
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            if (e.currentTarget.videoWidth === 0) {
+              setFallbackToPoster(true);
+            }
+          }}
+          onError={() => setFallbackToPoster(true)}
+          className={className}
+        />
+      )}
+    </div>
   );
 };
 

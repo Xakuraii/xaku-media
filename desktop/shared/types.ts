@@ -728,7 +728,7 @@ export interface SmartDuplicateGroupRecord {
   id: string;
   collection_id: string;
   scan_id?: string | null;
-  media_type: "image" | "video";
+  media_type: "image" | "video" | "mixed";
   match_kind: "exact" | "visual" | "partial_overlap" | string;
   status: "pending" | "resolved" | string;
   recommended_asset_id?: string | null;
@@ -840,6 +840,7 @@ export interface DatabaseBackupInfo {
   db_size_bytes: number;
   saved_sources: number;
   favorites: number;
+  cached_avatars?: number;
   source_collections?: number;
   scan_cache_entries: number;
   settled_entries: number;
@@ -862,6 +863,7 @@ export interface DatabaseBackupExportResult {
   counts: {
     saved_sources: number;
     favorites: number;
+    cached_avatars?: number;
     source_collections?: number;
     scan_cache_entries: number;
     preferences: number;
@@ -881,6 +883,7 @@ export interface DatabaseBackupImportResult {
   restored: {
     saved_sources: number;
     favorites: number;
+    cached_avatars?: number;
     source_collections?: number;
     scan_cache_entries: number;
     preferences: number;

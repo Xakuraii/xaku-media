@@ -731,7 +731,11 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("python:scanDownloadLibrary", async (_event, baseDir?: string) => {
-    return pythonBridge.sendRequest("scan_download_library", baseDir ? { base_dir: baseDir } : {});
+    return pythonBridge.sendRequest(
+      "scan_download_library",
+      baseDir ? { base_dir: baseDir } : {},
+      120000
+    );
   });
 
   ipcMain.handle("python:deleteLibraryFile", async (_event, filePath: string) => {
@@ -923,13 +927,17 @@ function registerIpcHandlers(): void {
       forceRegenerate?: boolean,
       timestampSec?: number
     ) => {
-      return pythonBridge.sendRequest("generate_thumbnail", {
-        source_path: sourcePath,
-        item_id: itemId,
-        media_type: mediaType,
-        force_regenerate: forceRegenerate,
-        timestamp_sec: timestampSec,
-      });
+      return pythonBridge.sendRequest(
+        "generate_thumbnail",
+        {
+          source_path: sourcePath,
+          item_id: itemId,
+          media_type: mediaType,
+          force_regenerate: forceRegenerate,
+          timestamp_sec: timestampSec,
+        },
+        60000
+      );
     }
   );
 
@@ -1520,38 +1528,46 @@ function safeHttpsUrl(raw: unknown): string | null {
 
   // Smart Collections IPC handlers
   ipcMain.handle("python:scListCollections", async () => {
-    return pythonBridge.sendRequest("sc_list_collections", {});
+    return pythonBridge.sendRequest("sc_list_collections", {}, 60000);
   });
   ipcMain.handle("python:scGetCollection", async (_event, collectionId: string) => {
-    return pythonBridge.sendRequest("sc_get_collection", { collection_id: collectionId });
+    return pythonBridge.sendRequest("sc_get_collection", { collection_id: collectionId }, 60000);
   });
   ipcMain.handle("python:scCreateCollection", async (_event, params: any) => {
-    return pythonBridge.sendRequest("sc_create_collection", params);
+    return pythonBridge.sendRequest("sc_create_collection", params, 60000);
   });
   ipcMain.handle("python:scUpdateSources", async (_event, params: any) => {
-    return pythonBridge.sendRequest("sc_update_sources", params);
+    return pythonBridge.sendRequest("sc_update_sources", params, 60000);
   });
   ipcMain.handle(
     "python:scRenameCollection",
     async (_event, collectionId: string, newName: string) => {
-      const res = await pythonBridge.sendRequest("sc_rename_collection", {
-        collection_id: collectionId,
-        new_name: newName,
-      });
+      const res = await pythonBridge.sendRequest(
+        "sc_rename_collection",
+        {
+          collection_id: collectionId,
+          new_name: newName,
+        },
+        60000
+      );
       notifyLibraryChanged();
       return res;
     }
   );
   ipcMain.handle("python:scUpdateSettings", async (_event, params: any) => {
-    return pythonBridge.sendRequest("sc_update_settings", params);
+    return pythonBridge.sendRequest("sc_update_settings", params, 60000);
   });
   ipcMain.handle(
     "python:scDeleteCollection",
     async (_event, collectionId: string, deleteFiles = false) => {
-      const res = await pythonBridge.sendRequest("sc_delete_collection", {
-        collection_id: collectionId,
-        delete_files: deleteFiles,
-      });
+      const res = await pythonBridge.sendRequest(
+        "sc_delete_collection",
+        {
+          collection_id: collectionId,
+          delete_files: deleteFiles,
+        },
+        60000
+      );
       notifyLibraryChanged();
       return res;
     }
@@ -1560,13 +1576,13 @@ function safeHttpsUrl(raw: unknown): string | null {
     return pythonBridge.sendRequest("sc_discover_collections", {}, 60000);
   });
   ipcMain.handle("python:scSyncManifests", async (_event, collectionId: string) => {
-    return pythonBridge.sendRequest("sc_sync_manifests", { collection_id: collectionId });
+    return pythonBridge.sendRequest("sc_sync_manifests", { collection_id: collectionId }, 60000);
   });
   ipcMain.handle("python:scRebuildFromManifest", async (_event, folderPath: string) => {
     return pythonBridge.sendRequest("sc_rebuild_from_manifest", { folder_path: folderPath }, 60000);
   });
   ipcMain.handle("python:scStartScan", async (_event, params: any) => {
-    return pythonBridge.sendRequest("sc_start_scan", params);
+    return pythonBridge.sendRequest("sc_start_scan", params, 60000);
   });
   ipcMain.handle("python:scPauseScan", async (_event, collectionId: string) => {
     return pythonBridge.sendRequest("sc_pause_scan", { collection_id: collectionId });
@@ -1583,10 +1599,14 @@ function safeHttpsUrl(raw: unknown): string | null {
   ipcMain.handle(
     "python:scListDuplicateGroups",
     async (_event, collectionId: string, status?: string) => {
-      return pythonBridge.sendRequest("sc_list_duplicate_groups", {
-        collection_id: collectionId,
-        status,
-      });
+      return pythonBridge.sendRequest(
+        "sc_list_duplicate_groups",
+        {
+          collection_id: collectionId,
+          status,
+        },
+        60000
+      );
     }
   );
   ipcMain.handle(
@@ -1604,17 +1624,25 @@ function safeHttpsUrl(raw: unknown): string | null {
     return res;
   });
   ipcMain.handle("python:scListCollectionItems", async (_event, collectionId: string) => {
-    return pythonBridge.sendRequest("sc_list_collection_items", {
-      collection_id: collectionId,
-    });
+    return pythonBridge.sendRequest(
+      "sc_list_collection_items",
+      {
+        collection_id: collectionId,
+      },
+      60000
+    );
   });
   ipcMain.handle("python:scListFailedAssets", async (_event, collectionId: string) => {
-    return pythonBridge.sendRequest("sc_list_failed_assets", { collection_id: collectionId });
+    return pythonBridge.sendRequest("sc_list_failed_assets", { collection_id: collectionId }, 60000);
   });
   ipcMain.handle("python:scPlanStorageRecovery", async (_event, collectionId: string) => {
-    return pythonBridge.sendRequest("sc_plan_storage_recovery", {
-      collection_id: collectionId,
-    });
+    return pythonBridge.sendRequest(
+      "sc_plan_storage_recovery",
+      {
+        collection_id: collectionId,
+      },
+      60000
+    );
   });
   ipcMain.handle("python:scExecuteStorageRecovery", async (_event, params: any) => {
     const res = await pythonBridge.sendRequest("sc_execute_storage_recovery", params, 60000);

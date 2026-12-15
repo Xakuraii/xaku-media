@@ -223,9 +223,12 @@ def extract_video_frame_fingerprints(
         "-v",
         "error",
         "-threads",
-        "2",
+        "1",
         "-i",
         str(video_path),
+        "-an",
+        "-sn",
+        "-dn",
         "-vf",
         f"fps={sample_fps:.6f},scale={FRAME_ANALYSIS_SIZE}:{FRAME_ANALYSIS_SIZE}:flags=bilinear",
         "-frames:v",
@@ -254,6 +257,9 @@ def extract_video_frame_fingerprints(
             "1",
             "-i",
             str(video_path),
+            "-an",
+            "-sn",
+            "-dn",
             "-vf",
             f"scale={FRAME_ANALYSIS_SIZE}:{FRAME_ANALYSIS_SIZE}:flags=bilinear",
             "-frames:v",
@@ -354,7 +360,7 @@ def analyze_videos_batch(
         return []
 
     cpu_cnt = os.cpu_count() or 4
-    workers = min(2, max(1, cpu_cnt // 4))
+    workers = min(4, max(2, cpu_cnt // 3))
     results: list[dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sc-video") as pool:

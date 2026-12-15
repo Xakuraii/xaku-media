@@ -499,9 +499,9 @@ export const CollectionDashboard: React.FC<CollectionDashboardProps> = ({
                   className="mt-0.5 accent-[#e53945]"
                 />
                 <div>
-                  <div className="font-semibold text-ink">Remove app records only (Recommended)</div>
+                  <div className="font-semibold text-ink">Remove app database &amp; JSON manifests</div>
                   <div className="text-[11px] font-mono text-muted">
-                    Removes Smart Collection database index while keeping Collections/{deleteTarget.folder_name}/ intact on disk.
+                    Deletes database records and Smart Collection JSON manifests while keeping imported media files in Collections/{deleteTarget.folder_name}/.
                   </div>
                 </div>
               </label>

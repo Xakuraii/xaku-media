@@ -279,7 +279,9 @@ class SmartCollectionsManager:
         sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
         return col.model_dump()
 
-    def delete_collection(self, collection_id: str, *, delete_files: bool = False) -> bool:
+    def delete_collection(
+        self, collection_id: str, *, delete_files: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             rt = self._active_scans.get(collection_id)
             if rt is not None:
@@ -287,7 +289,7 @@ class SmartCollectionsManager:
                 rt.video_registry.terminate_all()
         return self.repo.delete_collection(
             collection_id,
-            delete_files=delete_files,
+            delete_collection_files=delete_files,
             download_dir=self.download_dir,
         )
 

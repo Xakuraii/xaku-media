@@ -367,19 +367,33 @@ class SmartCollectionsRepository:
             conn.execute("DELETE FROM smart_collections WHERE id = ?", (collection_id,))
 
         files_removed = False
-        if delete_collection_files:
-            try:
-                col_dir = resolve_safe_relative(f"Collections/{folder_name}", base_dl)
-                if col_dir.is_dir():
+        manifests_removed = False
+        try:
+            col_dir = resolve_safe_relative(f"Collections/{folder_name}", base_dl)
+            if col_dir.is_dir():
+                if delete_collection_files:
                     shutil.rmtree(col_dir)
                     files_removed = True
-            except Exception as exc:
-                logger.warning(f"Failed to delete collection directory '{folder_name}': {exc}")
+                    manifests_removed = True
+                else:
+                    # Always clean up Smart Collection JSON manifests on delete so
+                    # deleted collections do not reappear on Restore From Disk.
+                    for mname in ("collection.json", "fingerprints.json", "review_history.json"):
+                        mf = col_dir / mname
+                        if mf.exists():
+                            mf.unlink(missing_ok=True)
+                            manifests_removed = True
+                    for tmpf in col_dir.glob("*.tmp*"):
+                        if tmpf.is_file():
+                            tmpf.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning(f"Failed cleaning collection directory '{folder_name}': {exc}")
 
         return {
             "deleted": True,
             "collection_id": collection_id,
             "files_removed": files_removed,
+            "manifests_removed": manifests_removed,
         }
 
     def list_collections(self, download_dir: Path | None = None) -> list[SmartCollectionSummary]:
