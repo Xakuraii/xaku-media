@@ -439,3 +439,61 @@ def test_cross_device_backup_preserves_source_collections(
     imp_rep = import_portable_backup(backup_file, repository=device_b_repo, mode="replace")
     assert imp_rep["restored"]["source_collections"] == 2
     assert len(device_b_repo.list_source_collections()) == 2
+
+
+def test_portable_backup_preserves_and_restores_cached_avatars(
+    device_a_repo: MediaRepository,
+    device_b_repo: MediaRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached source avatars are embedded in backup JSON and restored cleanly on new devices."""
+    from xakumedia.core.config import default_config
+    from xakumedia.sources.avatars import avatar_cache_key, get_cached_avatar_path
+
+    src_url = "https://www.tiktok.com/@avatar_backup_test"
+    cache_a = tmp_path / "cache_a"
+    cache_b = tmp_path / "cache_b"
+    avatars_a = cache_a / "avatars"
+    avatars_a.mkdir(parents=True, exist_ok=True)
+    key = avatar_cache_key(src_url)
+    avatar_bytes = b"\xff\xd8\xff\xe0MOCK_JPEG_AVATAR_BYTES_123456"
+    (avatars_a / f"{key}.jpg").write_bytes(avatar_bytes)
+    (avatars_a / f"{key}.json").write_text(
+        json.dumps({"remote_url": "https://expired-cdn.example.com/pfp.jpg"}),
+        encoding="utf-8",
+    )
+
+    device_a_repo.save_source(
+        SavedSource(
+            id=canonical_source_id(src_url),
+            url=src_url,
+            title="@avatar_backup_test",
+            platform="Tiktok",
+            author="avatar_backup_test",
+            thumbnail_url="https://expired-cdn.example.com/pfp.jpg",
+        )
+    )
+
+    backup_file = tmp_path / "avatar_backup.json"
+    monkeypatch.setattr(default_config, "cache_dir", cache_a)
+    with (
+        patch(
+            "xakumedia.db.backup.collect_manifest_settled_for_source",
+            return_value=(set(), set()),
+        ),
+        patch("xakumedia.db.backup.prefetch_missing_avatars_async"),
+    ):
+        info = get_backup_info(repository=device_a_repo)
+        assert info["cached_avatars"] == 1
+        exp = export_portable_backup(backup_file, repository=device_a_repo)
+        assert exp["counts"]["cached_avatars"] == 1
+
+        # Simulate restoring onto device B whose CDN links expired and cache is empty
+        monkeypatch.setattr(default_config, "cache_dir", cache_b)
+        assert get_cached_avatar_path(src_url) is None
+        imp = import_portable_backup(backup_file, repository=device_b_repo, mode="merge")
+        assert imp["restored"]["cached_avatars"] == 1
+        restored_path = get_cached_avatar_path(src_url)
+        assert restored_path is not None
+        assert Path(restored_path).read_bytes() == avatar_bytes

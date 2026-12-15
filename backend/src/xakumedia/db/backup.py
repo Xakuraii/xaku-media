@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
@@ -19,7 +20,13 @@ from ..db.repository import MediaRepository
 from ..db.schema import get_current_version
 from ..downloader.library import LibraryLookupContext, collect_manifest_settled_for_source
 from ..scanning.favorite_cache import canonical_source_cache_key
-from ..sources.avatars import prefetch_missing_avatars_async
+from ..sources.avatars import (
+    _ALLOWED_AVATAR_EXTS,
+    _avatar_dir,
+    avatar_cache_key,
+    get_cached_avatar_path,
+    prefetch_missing_avatars_async,
+)
 from ..utils.stable_ids import stable_id
 
 logger = get_logger("db.backup")
@@ -62,6 +69,66 @@ _SENSITIVE_HEADER_TOKENS = (
 )
 
 _MAX_SCAN_HISTORY_EXPORT = 500
+_MAX_BACKUP_AVATAR_BYTES = 512 * 1024
+
+
+def _read_avatar_backup_blob(source_url: str) -> tuple[str | None, str | None]:
+    cached = get_cached_avatar_path(source_url)
+    if not cached:
+        return None, None
+    p = Path(cached)
+    ext = p.suffix.lower()
+    if ext not in _ALLOWED_AVATAR_EXTS:
+        return None, None
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None, None
+    if not raw or len(raw) > _MAX_BACKUP_AVATAR_BYTES:
+        return None, None
+    return ext, base64.b64encode(raw).decode("ascii")
+
+
+def _restore_avatar_backup_blob(
+    target_url: str,
+    ext_val: Any,
+    b64_val: Any,
+    remote_url: str | None = None,
+) -> bool:
+    if not isinstance(ext_val, str) or not isinstance(b64_val, str) or not b64_val.strip():
+        return False
+    ext = ext_val.strip().lower()
+    if ext not in _ALLOWED_AVATAR_EXTS:
+        return False
+    try:
+        raw = base64.b64decode(b64_val.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    if not raw or len(raw) > _MAX_BACKUP_AVATAR_BYTES:
+        return False
+
+    folder = _avatar_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    key = avatar_cache_key(target_url)
+    target = folder / f"{key}{ext}"
+    temp = folder / f"{key}.{threading.get_ident()}.bak.tmp"
+    try:
+        temp.write_bytes(raw)
+        os.replace(temp, target)
+        for other_ext in _ALLOWED_AVATAR_EXTS:
+            if other_ext != ext:
+                (folder / f"{key}{other_ext}").unlink(missing_ok=True)
+        if remote_url:
+            meta_temp = folder / f"{key}.json.{threading.get_ident()}.tmp"
+            meta_temp.write_text(json.dumps({"remote_url": remote_url}), encoding="utf-8")
+            os.replace(meta_temp, folder / f"{key}.json")
+        return True
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def canonical_source_id(url: str) -> str:
@@ -124,6 +191,7 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
             "SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS favs "
             "FROM saved_sources"
         ).fetchone()
+        source_url_rows = conn.execute("SELECT url FROM saved_sources").fetchall()
         collections_row = conn.execute(
             "SELECT COUNT(*) AS total FROM source_collections"
         ).fetchone()
@@ -151,12 +219,16 @@ def get_backup_info(repository: MediaRepository | None = None) -> dict[str, Any]
         if sanitize_domain_headers(parsed):
             portable_headers += 1
 
+    cached_avatars = sum(
+        1 for r in source_url_rows if r["url"] and get_cached_avatar_path(str(r["url"]))
+    )
     return {
         "backup_version": BACKUP_VERSION,
         "schema_version": int(schema_version),
         "db_size_bytes": db_size_bytes,
         "saved_sources": int(sources_row["total"] or 0),
         "favorites": int(sources_row["favs"] or 0),
+        "cached_avatars": cached_avatars,
         "source_collections": int(collections_row["total"] or 0),
         "scan_cache_entries": int(cache_row["total"] or 0),
         "settled_entries": int(cache_row["settled"] or 0),
@@ -201,28 +273,31 @@ def build_portable_backup(
                 tags = []
             if not isinstance(tags, list):
                 tags = []
-            saved_sources.append(
-                {
-                    "id": canonical_source_id(url),
-                    "url": url,
-                    "title": str(row["title"] or url),
-                    "platform": row["platform"],
-                    "category": row["category"],
-                    "author": row["author"],
-                    "thumbnail_url": row["thumbnail_url"],
-                    "tags": [str(t) for t in tags if str(t).strip()],
-                    "is_favorite": bool(row["is_favorite"]) if "is_favorite" in ss_cols else False,
-                    "last_scanned_at": row["last_scanned_at"],
-                    "last_favorite_scan_at": (
-                        row["last_favorite_scan_at"]
-                        if "last_favorite_scan_at" in ss_cols
-                        else None
-                    ),
-                    "last_item_count": int(row["last_item_count"] or 0),
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                }
-            )
+            avatar_ext, avatar_b64 = _read_avatar_backup_blob(url)
+            src_record: dict[str, Any] = {
+                "id": canonical_source_id(url),
+                "url": url,
+                "title": str(row["title"] or url),
+                "platform": row["platform"],
+                "category": row["category"],
+                "author": row["author"],
+                "thumbnail_url": row["thumbnail_url"],
+                "tags": [str(t) for t in tags if str(t).strip()],
+                "is_favorite": bool(row["is_favorite"]) if "is_favorite" in ss_cols else False,
+                "last_scanned_at": row["last_scanned_at"],
+                "last_favorite_scan_at": (
+                    row["last_favorite_scan_at"]
+                    if "last_favorite_scan_at" in ss_cols
+                    else None
+                ),
+                "last_item_count": int(row["last_item_count"] or 0),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            if avatar_ext and avatar_b64:
+                src_record["avatar_ext"] = avatar_ext
+                src_record["avatar_data_b64"] = avatar_b64
+            saved_sources.append(src_record)
 
         col_rows = conn.execute(
             "SELECT id, name, normalized_name, color, parent_id, created_at, updated_at "
@@ -407,9 +482,11 @@ def build_portable_backup(
     sc_item_cnt = len(sc_payload.get("items") or []) if sc_payload else 0
     sc_fp_cnt = len(sc_payload.get("fingerprints") or []) if sc_payload else 0
     sc_dec_cnt = len(sc_payload.get("review_decisions") or []) if sc_payload else 0
+    cached_avatar_cnt = sum(1 for s in saved_sources if s.get("avatar_data_b64"))
     counts = {
         "saved_sources": len(saved_sources),
         "favorites": sum(1 for s in saved_sources if s.get("is_favorite")),
+        "cached_avatars": cached_avatar_cnt,
         "source_collections": len(source_collections),
         "scan_cache_entries": len(cache_entries),
         "preferences": len(portable_prefs),
@@ -537,6 +614,7 @@ def import_portable_backup(
 
     restored_sources = 0
     restored_favorites = 0
+    restored_avatars = 0
     restored_collections = 0
     restored_cache = 0
     restored_prefs = 0
@@ -714,6 +792,13 @@ def import_portable_backup(
                     existing_by_canonical[ckey] = refreshed_row
                 if fav_int:
                     restored_favorites += 1
+            if _restore_avatar_backup_blob(
+                target_url,
+                entry.get("avatar_ext"),
+                entry.get("avatar_data_b64"),
+                entry.get("thumbnail_url"),
+            ):
+                restored_avatars += 1
             restored_sources += 1
 
         # Restore saved source collection folders and attach resolved local member sources
@@ -1001,6 +1086,7 @@ def import_portable_backup(
         "restored": {
             "saved_sources": restored_sources,
             "favorites": restored_favorites,
+            "cached_avatars": restored_avatars,
             "source_collections": restored_collections,
             "scan_cache_entries": restored_cache,
             "preferences": restored_prefs,
