@@ -1,6 +1,7 @@
 import type {
   DiscoveredMediaItem,
   SmartCollectionItemRecord,
+  SmartDuplicateGroupRecord,
   SmartDuplicateMemberRecord,
   SmartStorageRecoveryPlan,
 } from "../../../../desktop/shared/types";
@@ -163,4 +164,62 @@ export function collectionItemToDiscoveredItem(
     created_at: it.imported_at || new Date().toISOString(),
     provider: it.source_platform,
   };
+}
+
+export interface BulkResolutionItem {
+  group_id: string;
+  action:
+    | "keep_selected"
+    | "keep_recommended"
+    | "keep_all"
+    | "not_duplicate"
+    | "replace_existing"
+    | "review_later";
+  keeper_asset_ids?: string[];
+}
+
+export function buildSelectedGroupResolutions(
+  groups: SmartDuplicateGroupRecord[]
+): BulkResolutionItem[] {
+  const items: BulkResolutionItem[] = [];
+  for (const grp of groups) {
+    const selectedIds = grp.selected_keeper_ids || [];
+    if (selectedIds.length === 0) continue;
+    const selectedSet = new Set(selectedIds);
+    const hasExistingMember = grp.members.some((m) => m.is_existing_collection);
+    const selectedIncludesOnlyNew =
+      hasExistingMember &&
+      grp.members
+        .filter((m) => selectedSet.has(m.asset_id))
+        .every((m) => !m.is_existing_collection);
+    items.push({
+      group_id: grp.id,
+      action: selectedIncludesOnlyNew ? "replace_existing" : "keep_selected",
+      keeper_asset_ids: selectedIds,
+    });
+  }
+  return items;
+}
+
+export function buildBulkActionResolutions(
+  groups: SmartDuplicateGroupRecord[],
+  action: "keep_recommended" | "keep_all" | "not_duplicate"
+): BulkResolutionItem[] {
+  const items: BulkResolutionItem[] = [];
+  for (const grp of groups) {
+    if (action === "keep_recommended") {
+      if (!grp.recommended_asset_id) continue;
+      items.push({
+        group_id: grp.id,
+        action: "keep_recommended",
+        keeper_asset_ids: [grp.recommended_asset_id],
+      });
+    } else {
+      items.push({
+        group_id: grp.id,
+        action,
+      });
+    }
+  }
+  return items;
 }

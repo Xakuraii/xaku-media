@@ -199,10 +199,29 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
             keeper_asset_ids=keeper_ids,
         )
 
+    def sc_batch_resolve_review_groups_handler(params: dict[str, Any]) -> dict[str, Any]:
+        col_id = str(params.get("collection_id") or "").strip()
+        resolutions = params.get("resolutions")
+        if not col_id or not isinstance(resolutions, list):
+            raise TypeError("Parameters 'collection_id' and list 'resolutions' are required.")
+        mgr = _manager_for_dispatcher(dispatcher)
+        return mgr.batch_resolve_review_groups(
+            collection_id=col_id,
+            resolutions=resolutions,
+        )
+
     def sc_list_collection_items_handler(params: dict[str, Any]) -> dict[str, Any]:
         col_id = str(params.get("collection_id") or "").strip()
         mgr = _manager_for_dispatcher(dispatcher)
         return {"items": mgr.list_collection_items(col_id)}
+
+    def sc_delete_collection_items_handler(params: dict[str, Any]) -> dict[str, Any]:
+        col_id = str(params.get("collection_id") or "").strip()
+        item_ids = params.get("item_ids")
+        if not col_id or not isinstance(item_ids, list):
+            raise TypeError("Parameters 'collection_id' and list 'item_ids' are required.")
+        mgr = _manager_for_dispatcher(dispatcher)
+        return mgr.delete_collection_items(collection_id=col_id, item_ids=item_ids)
 
     def sc_list_failed_assets_handler(params: dict[str, Any]) -> dict[str, Any]:
         col_id = str(params.get("collection_id") or "").strip()
@@ -252,7 +271,13 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
     dispatcher.register("sc_list_duplicate_groups", sc_list_duplicate_groups_handler)
     dispatcher.register("sc_update_group_selection", sc_update_group_selection_handler)
     dispatcher.register("sc_resolve_review_group", sc_resolve_review_group_handler)
+    dispatcher.register(
+        "sc_batch_resolve_review_groups", sc_batch_resolve_review_groups_handler
+    )
     dispatcher.register("sc_list_collection_items", sc_list_collection_items_handler)
+    dispatcher.register(
+        "sc_delete_collection_items", sc_delete_collection_items_handler
+    )
     dispatcher.register("sc_list_failed_assets", sc_list_failed_assets_handler)
     dispatcher.register("sc_plan_storage_recovery", sc_plan_storage_recovery_handler)
     dispatcher.register("sc_execute_storage_recovery", sc_execute_storage_recovery_handler)

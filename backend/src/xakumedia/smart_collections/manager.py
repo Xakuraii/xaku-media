@@ -1132,6 +1132,71 @@ class SmartCollectionsManager:
         action: str,
         keeper_asset_ids: list[str] | None = None,
     ) -> dict[str, Any]:
+        return self._resolve_review_group_internal(
+            collection_id=collection_id,
+            group_id=group_id,
+            action=action,
+            keeper_asset_ids=keeper_asset_ids,
+            sync_manifests=True,
+        )
+
+    def batch_resolve_review_groups(
+        self,
+        *,
+        collection_id: str,
+        resolutions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Resolve multiple duplicate review albums in one pass and sync manifests once."""
+        if not resolutions:
+            return {
+                "status": "resolved",
+                "resolved_count": 0,
+                "imported_count": 0,
+                "resolved_group_ids": [],
+                "errors": [],
+            }
+        resolved_ids: list[str] = []
+        errors: list[str] = []
+        total_imported = 0
+        for item in resolutions:
+            gid = str(item.get("group_id") or "").strip()
+            act = str(item.get("action") or "").strip()
+            keepers = item.get("keeper_asset_ids")
+            if not gid or not act:
+                continue
+            try:
+                res = self._resolve_review_group_internal(
+                    collection_id=collection_id,
+                    group_id=gid,
+                    action=act,
+                    keeper_asset_ids=keepers if isinstance(keepers, list) else None,
+                    sync_manifests=False,
+                )
+                resolved_ids.append(gid)
+                total_imported += int(res.get("imported_count") or 0)
+            except Exception as exc:
+                errors.append(f"{gid}: {exc}")
+
+        if resolved_ids:
+            sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
+
+        return {
+            "status": "resolved" if not errors else "partial",
+            "resolved_count": len(resolved_ids),
+            "imported_count": total_imported,
+            "resolved_group_ids": resolved_ids,
+            "errors": errors,
+        }
+
+    def _resolve_review_group_internal(
+        self,
+        *,
+        collection_id: str,
+        group_id: str,
+        action: str,
+        keeper_asset_ids: list[str] | None = None,
+        sync_manifests: bool = True,
+    ) -> dict[str, Any]:
         col = self.repo.get_collection(collection_id, download_dir=self.download_dir)
         if col is None:
             raise ValueError(f"Smart Collection '{collection_id}' not found.")
@@ -1142,7 +1207,8 @@ class SmartCollectionsManager:
 
         if action == "review_later":
             self.repo.update_group_selection(group_id, keeper_asset_ids or [])
-            sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
+            if sync_manifests:
+                sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
             return {"status": "pending", "group_id": group_id}
 
         fps = self.repo.get_fingerprints_map(collection_id)
@@ -1172,7 +1238,7 @@ class SmartCollectionsManager:
         }
 
         if (
-            action in ("replace_existing", "keep_selected")
+            action in ("replace_existing", "keep_selected", "keep_recommended")
             and existing_members
             and all(em.asset_id not in selected_set for em in existing_members)
         ):
@@ -1283,12 +1349,72 @@ class SmartCollectionsManager:
                 excluded_bytes_delta=excluded_bytes_delta,
             )
 
-        sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
+        if sync_manifests:
+            sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
         return {
             "status": "resolved",
             "group_id": group_id,
             "imported_count": len(imported_items),
             "kept_ids": sorted(selected_set),
+        }
+
+    def delete_collection_items(
+        self,
+        *,
+        collection_id: str,
+        item_ids: list[str],
+    ) -> dict[str, Any]:
+        """Delete selected files from Collections/<Name>/, SQLite, and portable JSON manifests."""
+        col = self.repo.get_collection(collection_id, download_dir=self.download_dir)
+        if col is None:
+            raise ValueError(f"Smart Collection '{collection_id}' not found.")
+
+        deleted_items = self.repo.delete_collection_items_batch(collection_id, item_ids)
+        if not deleted_items:
+            return {"deleted_count": 0, "deleted_bytes": 0, "deleted_item_ids": []}
+
+        allowed_prefix = f"Collections/{col.folder_name}/".lower()
+        deleted_bytes = 0
+        decisions: list[SmartReviewDecision] = []
+        for it in deleted_items:
+            rel_norm = it.collection_relative_path.replace("\\", "/")
+            if rel_norm.lower().startswith(allowed_prefix):
+                try:
+                    target = resolve_safe_relative(rel_norm, self.download_dir)
+                    if target.is_file():
+                        target.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            deleted_bytes += int(it.file_size or 0)
+            src_rel = str(it.source_relative_path or "").strip()
+            if src_rel:
+                pk = f"manual_exclude|{src_rel}"
+                decisions.append(
+                    SmartReviewDecision(
+                        id=stable_id("sc_dec", collection_id, pk),
+                        collection_id=collection_id,
+                        pair_key=pk,
+                        asset_a_key=src_rel,
+                        asset_b_key=src_rel,
+                        decision_type="keep_selected",
+                        kept_keys=[],
+                        excluded_keys=[src_rel],
+                    )
+                )
+
+        if decisions:
+            self.repo.upsert_review_decisions_batch(decisions)
+        if deleted_bytes > 0:
+            self.repo.update_collection_scan_meta(
+                collection_id,
+                excluded_bytes_delta=deleted_bytes,
+            )
+
+        sync_collection_manifests(collection_id, self.repo, download_dir=self.download_dir)
+        return {
+            "deleted_count": len(deleted_items),
+            "deleted_bytes": deleted_bytes,
+            "deleted_item_ids": [it.id for it in deleted_items],
         }
 
     def list_collection_items(self, collection_id: str) -> list[dict[str, Any]]:

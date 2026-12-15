@@ -1,11 +1,15 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
+  Check,
+  CheckSquare,
   Eye,
   Film,
   Image as ImageIcon,
   RotateCcw,
   Search,
+  Square,
+  Trash2,
 } from "lucide-react";
 import type {
   DiscoveredMediaItem,
@@ -18,12 +22,15 @@ import {
   formatBytes,
   formatDuration,
   localUrlForPath,
+  toggleShiftRangeSelection,
 } from "./smartCollectionsUtils";
 
 interface CollectionArchiveGridProps {
   items: SmartCollectionItemRecord[];
   failedAssets: SmartMediaAssetRecord[];
   mode: "archive" | "failed";
+  deletingItems?: boolean;
+  onDeleteItems?: (itemIds: string[]) => Promise<void>;
   onRetryFailed: () => void;
   onOpenPreview: (item: DiscoveredMediaItem, localPath?: string | null) => void;
 }
@@ -34,6 +41,8 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
   items,
   failedAssets,
   mode,
+  deletingItems = false,
+  onDeleteItems,
   onRetryFailed,
   onOpenPreview,
 }) => {
@@ -41,6 +50,17 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
   const [platformFilter, setPlatformFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [visibleLimit, setVisibleLimit] = useState(ARCHIVE_PAGE_SIZE);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [anchorId, setAnchorId] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  useEffect(() => {
+    const valid = new Set(items.map((it) => it.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [items]);
 
   const platforms = useMemo(
     () =>
@@ -122,67 +142,168 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
   }
 
   const pageItems = filteredItems.slice(0, visibleLimit);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allFilteredSelected =
+    filteredItems.length > 0 && filteredItems.every((it) => selectedSet.has(it.id));
+
+  const toggleSelectItem = (itemId: string, shiftKey: boolean) => {
+    const orderedIds = filteredItems.map((it) => it.id);
+    const { selectedIds: nextIds, nextAnchorId } = toggleShiftRangeSelection({
+      orderedIds,
+      selectedIds,
+      targetId: itemId,
+      anchorId,
+      shiftKey,
+    });
+    setSelectedIds(nextIds);
+    setAnchorId(nextAnchorId);
+  };
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-surface border border-hairline rounded-2xl p-3 shadow-card">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { id: "all", label: `All (${items.length})` },
-              {
-                id: "image",
-                label: `Photos (${items.filter((i) => i.media_type === "image").length})`,
-              },
-              {
-                id: "video",
-                label: `Videos (${items.filter((i) => i.media_type === "video").length})`,
-              },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => {
-                setMediaFilter(f.id);
-                setVisibleLimit(ARCHIVE_PAGE_SIZE);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                mediaFilter === f.id
-                  ? "bg-[#e53945] text-white"
-                  : "bg-raised text-ink hover:bg-hairline/40"
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
+      <div className="bg-surface border border-hairline rounded-2xl p-3 shadow-card space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: `All (${items.length})` },
+                {
+                  id: "image",
+                  label: `Photos (${items.filter((i) => i.media_type === "image").length})`,
+                },
+                {
+                  id: "video",
+                  label: `Videos (${items.filter((i) => i.media_type === "video").length})`,
+                },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  setMediaFilter(f.id);
+                  setVisibleLimit(ARCHIVE_PAGE_SIZE);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  mediaFilter === f.id
+                    ? "bg-[#e53945] text-white"
+                    : "bg-raised text-ink hover:bg-hairline/40"
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
 
-          {platforms.length > 1 && (
-            <select
-              value={platformFilter}
-              onChange={(e) => setPlatformFilter(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-xs font-mono text-ink"
-            >
-              <option value="all">All Platforms</option>
-              {platforms.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
-          )}
+            {platforms.length > 1 && (
+              <select
+                value={platformFilter}
+                onChange={(e) => setPlatformFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-xs font-mono text-ink"
+              >
+                <option value="all">All Platforms</option>
+                {platforms.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onDeleteItems && filteredItems.length > 0 && (
+              <button
+                type="button"
+                disabled={deletingItems}
+                onClick={() => {
+                  if (allFilteredSelected) {
+                    const filteredSet = new Set(filteredItems.map((it) => it.id));
+                    setSelectedIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+                  } else {
+                    const merged = new Set(selectedIds);
+                    filteredItems.forEach((it) => merged.add(it.id));
+                    setSelectedIds(Array.from(merged));
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-xs font-medium text-ink hover:bg-hairline/40 flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {allFilteredSelected ? (
+                  <CheckSquare className="h-3.5 w-3.5 text-[#e53945]" />
+                ) : (
+                  <Square className="h-3.5 w-3.5 text-muted" />
+                )}
+                <span>{allFilteredSelected ? "Deselect All" : `Select All (${filteredItems.length})`}</span>
+              </button>
+            )}
+
+            {onDeleteItems && selectedIds.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  disabled={deletingItems}
+                  onClick={() => setConfirmDeleteOpen(true)}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete Selected ({selectedIds.length})</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingItems}
+                  onClick={() => {
+                    setSelectedIds([]);
+                    setConfirmDeleteOpen(false);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-raised border border-hairline text-xs text-muted hover:text-ink cursor-pointer"
+                >
+                  Clear
+                </button>
+              </>
+            )}
+
+            <div className="relative w-56">
+              <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search collection files..."
+                className="w-full pl-8 pr-3 py-1.5 bg-page border border-hairline rounded-lg text-xs text-ink focus:outline-none focus:border-[#e53945]"
+              />
+            </div>
+          </div>
         </div>
 
-        <div className="relative w-60">
-          <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search collection files..."
-            className="w-full pl-8 pr-3 py-1.5 bg-page border border-hairline rounded-lg text-xs text-ink focus:outline-none focus:border-[#e53945]"
-          />
-        </div>
+        {confirmDeleteOpen && selectedIds.length > 0 && onDeleteItems && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-hairline text-xs font-mono">
+            <span className="text-rose-500">
+              Delete {selectedIds.length} selected file(s) from this Collection folder, database, and JSON manifests? (Original files in Download Library folders stay safe unless moved.)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={deletingItems}
+                onClick={async () => {
+                  const targets = [...selectedIds];
+                  setConfirmDeleteOpen(false);
+                  await onDeleteItems(targets);
+                  setSelectedIds([]);
+                }}
+                className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {deletingItems ? "Deleting..." : "Confirm Delete"}
+              </button>
+              <button
+                type="button"
+                disabled={deletingItems}
+                onClick={() => setConfirmDeleteOpen(false)}
+                className="px-2.5 py-1 rounded-lg bg-raised border border-hairline text-[11px] text-ink hover:bg-hairline/40 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {pageItems.length === 0 ? (
@@ -194,13 +315,18 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
             {pageItems.map((it) => {
               const src = localUrlForPath(it.absolute_path);
+              const isSelected = selectedSet.has(it.id);
               return (
                 <div
                   key={it.id}
                   onClick={() =>
                     onOpenPreview(collectionItemToDiscoveredItem(it), it.absolute_path)
                   }
-                  className="bg-surface border border-hairline rounded-xl overflow-hidden hover:border-[#e53945]/60 transition-all cursor-pointer group flex flex-col"
+                  className={`bg-surface border rounded-xl overflow-hidden transition-all cursor-pointer group flex flex-col ${
+                    isSelected
+                      ? "border-[#e53945] ring-2 ring-[#e53945]/40"
+                      : "border-hairline hover:border-[#e53945]/60"
+                  }`}
                 >
                   <div className="relative h-36 bg-page overflow-hidden">
                     {src ? (
@@ -232,7 +358,24 @@ export const CollectionArchiveGrid: React.FC<CollectionArchiveGridProps> = ({
                     <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[9px] font-mono">
                       {it.source_platform}
                     </span>
-                    <span className="absolute top-1.5 right-1.5 p-1 rounded bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                    {onDeleteItems && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelectItem(it.id, e.shiftKey);
+                        }}
+                        title={isSelected ? "Deselect item" : "Select item (Shift-click range)"}
+                        className={`absolute top-1.5 right-1.5 h-5 w-5 rounded flex items-center justify-center border transition-all cursor-pointer ${
+                          isSelected
+                            ? "bg-[#e53945] border-[#e53945] text-white"
+                            : "bg-black/60 border-white/40 text-transparent opacity-80 group-hover:opacity-100 hover:border-white"
+                        }`}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <span className="absolute bottom-1.5 right-1.5 p-1 rounded bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity">
                       <Eye className="h-3 w-3" />
                     </span>
                     {it.media_type === "video" && it.duration_seconds && (

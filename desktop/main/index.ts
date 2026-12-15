@@ -1623,6 +1623,11 @@ function safeHttpsUrl(raw: unknown): string | null {
     notifyLibraryChanged();
     return res;
   });
+  ipcMain.handle("python:scBatchResolveReviewGroups", async (_event, params: any) => {
+    const res = await pythonBridge.sendRequest("sc_batch_resolve_review_groups", params, 180000);
+    notifyLibraryChanged();
+    return res;
+  });
   ipcMain.handle("python:scListCollectionItems", async (_event, collectionId: string) => {
     return pythonBridge.sendRequest(
       "sc_list_collection_items",
@@ -1631,6 +1636,11 @@ function safeHttpsUrl(raw: unknown): string | null {
       },
       60000
     );
+  });
+  ipcMain.handle("python:scDeleteCollectionItems", async (_event, params: any) => {
+    const res = await pythonBridge.sendRequest("sc_delete_collection_items", params, 60000);
+    notifyLibraryChanged();
+    return res;
   });
   ipcMain.handle("python:scListFailedAssets", async (_event, collectionId: string) => {
     return pythonBridge.sendRequest("sc_list_failed_assets", { collection_id: collectionId }, 60000);

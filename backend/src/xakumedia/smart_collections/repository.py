@@ -926,6 +926,62 @@ class SmartCollectionsRepository:
                 ],
             )
 
+    def delete_collection_items_batch(
+        self, collection_id: str, item_ids: list[str]
+    ) -> list[SmartCollectionItem]:
+        """Remove approved collection items and their collection-origin assets from SQLite."""
+        cleaned = [str(iid).strip() for iid in item_ids if str(iid).strip()]
+        if not cleaned:
+            return []
+        with get_db_session(self.db_path) as conn:
+            placeholders = ",".join("?" for _ in cleaned)
+            rows = conn.execute(
+                f"SELECT * FROM smart_collection_items "
+                f"WHERE collection_id = ? AND id IN ({placeholders})",
+                [collection_id, *cleaned],
+            ).fetchall()
+            if not rows:
+                return []
+            deleted_items = [
+                SmartCollectionItem(
+                    id=str(r["id"]),
+                    collection_id=str(r["collection_id"]),
+                    asset_id=str(r["asset_id"]),
+                    source_relative_path=str(r["source_relative_path"]),
+                    source_platform=str(r["source_platform"] or "Others"),
+                    collection_relative_path=str(r["collection_relative_path"]),
+                    media_type=str(r["media_type"]),  # type: ignore[arg-type]
+                    filename=str(r["filename"]),
+                    file_size=int(r["file_size"] or 0),
+                    storage_mode_used=str(r["storage_mode_used"] or "hardlink"),  # type: ignore[arg-type]
+                    exact_blake3=str(r["exact_blake3"] or ""),
+                    status=str(r["status"] or "approved"),
+                    imported_at=str(r["imported_at"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            ]
+            found_ids = [it.id for it in deleted_items]
+            id_ph = ",".join("?" for _ in found_ids)
+            conn.execute(
+                f"DELETE FROM smart_collection_items WHERE collection_id = ? AND id IN ({id_ph})",
+                [collection_id, *found_ids],
+            )
+            col_rels = [
+                it.collection_relative_path
+                for it in deleted_items
+                if it.collection_relative_path
+            ]
+            if col_rels:
+                rel_ph = ",".join("?" for _ in col_rels)
+                conn.execute(
+                    f"DELETE FROM smart_media_assets "
+                    f"WHERE collection_id = ? AND origin = 'collection' "
+                    f"AND relative_path IN ({rel_ph})",
+                    [collection_id, *col_rels],
+                )
+            return deleted_items
+
     def save_duplicate_groups_batch(
         self,
         collection_id: str,
