@@ -228,7 +228,7 @@ pub fn detect_duplicates(req: DuplicateDetectionRequest) -> Result<DuplicateDete
                 let b = &req.assets[b_idx];
                 let sa = &signals[a_idx];
                 let sb = &signals[b_idx];
-                if a.media_type == "image" {
+                if a.media_type == "image" && b.media_type == "image" {
                     image_match::verify_image_pair(
                         a_idx,
                         b_idx,
@@ -238,8 +238,18 @@ pub fn detect_duplicates(req: DuplicateDetectionRequest) -> Result<DuplicateDete
                         sb,
                         req.verify_ssim_on_disk,
                     )
-                } else {
+                } else if a.media_type == "video" && b.media_type == "video" {
                     video_match::verify_video_pair(a_idx, b_idx, a, b, sa, sb)
+                } else {
+                    video_match::verify_still_video_vs_photo(
+                        a_idx,
+                        b_idx,
+                        a,
+                        b,
+                        sa,
+                        sb,
+                        req.verify_ssim_on_disk,
+                    )
                 }
             })
             .collect()

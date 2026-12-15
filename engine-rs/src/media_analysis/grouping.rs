@@ -228,7 +228,17 @@ pub fn build_duplicate_groups(
             0.0
         };
 
-        let media_type = assets[member_indices[0]].media_type.clone();
+        let has_img = member_indices
+            .iter()
+            .any(|&idx| assets[idx].media_type == "image");
+        let has_vid = member_indices
+            .iter()
+            .any(|&idx| assets[idx].media_type == "video");
+        let media_type = if has_img && has_vid {
+            "mixed".to_string()
+        } else {
+            assets[member_indices[0]].media_type.clone()
+        };
         let has_existing = members_out.iter().any(|m| m.is_existing_collection);
         let platforms: BTreeSet<&str> = member_indices
             .iter()
@@ -237,11 +247,17 @@ pub fn build_duplicate_groups(
             .collect();
         let plat_label = platforms.into_iter().collect::<Vec<_>>().join(" + ");
 
+        let media_label = if media_type == "mixed" {
+            "photo + 1-frame video"
+        } else {
+            media_type.as_str()
+        };
+
         let summary_reason = match group_match_kind.as_str() {
             "exact" => format!(
                 "{} exact duplicate {}{}",
                 members_out.len(),
-                media_type,
+                media_label,
                 if has_existing { " (matches existing Collection)" } else if !plat_label.is_empty() { " across sources" } else { "" }
             ),
             "partial_overlap" => format!(
@@ -252,7 +268,7 @@ pub fn build_duplicate_groups(
             _ => format!(
                 "{} visually similar {} ({})",
                 members_out.len(),
-                media_type,
+                media_label,
                 if has_existing && !plat_label.is_empty() {
                     format!("Collection + {plat_label}")
                 } else if !plat_label.is_empty() {

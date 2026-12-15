@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::candidate_index::{ParsedAssetSignals, ParsedVideoFrame};
-use super::image_match::{hamming_pdq, hamming_u64};
+use super::image_match::{hamming_pdq, hamming_u64, load_luma_12x12_from_disk};
 use super::{AssetFingerprintInput, MatchEdge};
 
 #[inline]
@@ -248,9 +248,10 @@ pub fn verify_video_pair(
     let min_cov = cov_a.min(cov_b);
     let max_cov = cov_a.max(cov_b);
 
-    // Verify frame density within the matched span so sparse coincidences cannot impersonate overlap
-    let avg_step = ((step_a + step_b) * 0.5).max(0.25);
-    let expected_in_span = (overlap_seconds / avg_step).max(1.0);
+    // Verify frame density against the coarser sampling step so cut-duration videos
+    // (where FFmpeg used a finer sample step on the shorter clip) are not unfairly penalized.
+    let coarser_step = step_a.max(step_b).max(0.25);
+    let expected_in_span = (overlap_seconds / coarser_step).max(1.0);
     let density = (best_count as f64 / expected_in_span).clamp(0.0, 1.0);
 
     let required_frames = if min_dur < 4.0 { 2 } else { 4 };
@@ -262,11 +263,17 @@ pub fn verify_video_pair(
     let is_full_visual = min_cov >= 0.72 && length_ratio >= 0.72;
 
     if !is_full_visual {
-        // Strict partial_overlap gate: eliminates brief/coincidental 15% overlaps in unrelated clips
+        // Detect trimmed / cut-second reposts where most of the shorter clip aligns cleanly
+        // inside a longer video while rejecting brief coincidental overlaps in long videos.
+        let trimmed_clip_match = overlap_seconds >= 1.8
+            && max_cov >= 0.68
+            && mean_ssim.unwrap_or(0.86) >= 0.86
+            && best_count >= 3;
         let strong_long_clip = overlap_seconds >= 5.0
             && mean_ssim.unwrap_or(0.0) >= 0.88
             && best_count >= 6;
-        if overlap_seconds < 2.5 || (max_cov < 0.45 && !strong_long_clip) {
+        if !trimmed_clip_match && (overlap_seconds < 2.5 || (max_cov < 0.45 && !strong_long_clip))
+        {
             return None;
         }
     }
@@ -311,5 +318,102 @@ pub fn verify_video_pair(
         match_reason: reason,
         overlap_seconds: Some((overlap_seconds * 100.0).round() / 100.0),
         overlap_coverage: Some((max_cov * 1000.0).round() / 1000.0),
+    })
+}
+
+/// Cross-media duplicate check between a 1-frame / static still video and a photo.
+pub fn verify_still_video_vs_photo(
+    a_idx: usize,
+    b_idx: usize,
+    a: &AssetFingerprintInput,
+    b: &AssetFingerprintInput,
+    sa: &ParsedAssetSignals,
+    sb: &ParsedAssetSignals,
+    verify_ssim_on_disk: bool,
+) -> Option<MatchEdge> {
+    let (img, img_sig, vid_sig) = if a.media_type == "image" && sb.is_still_video {
+        (a, sa, sb)
+    } else if b.media_type == "image" && sa.is_still_video {
+        (b, sb, sa)
+    } else {
+        return None;
+    };
+
+    let vf = vid_sig
+        .video_frame_hashes
+        .get(vid_sig.video_frame_hashes.len() / 2)?;
+
+    let pdq_sim = match (img_sig.pdq.as_ref(), vf.pdq.as_ref()) {
+        (Some(pa), Some(pb)) => 1.0 - (hamming_pdq(pa, pb) as f64 / 256.0),
+        _ => 0.0,
+    };
+    let phash_sim = img_sig
+        .phash
+        .map(|pa| 1.0 - (hamming_u64(pa, vf.phash) as f64 / 64.0))
+        .unwrap_or(0.0);
+    let dhash_sim = img_sig
+        .dhash
+        .map(|da| 1.0 - (hamming_u64(da, vf.dhash) as f64 / 64.0))
+        .unwrap_or(0.0);
+    let center_sim = img_sig
+        .crop_center
+        .map(|ca| 1.0 - (hamming_u64(ca, vf.center_phash) as f64 / 64.0))
+        .unwrap_or(0.0);
+
+    let hash_cand = pdq_sim >= 0.80
+        || (phash_sim >= 0.86 && dhash_sim >= 0.82)
+        || (center_sim >= 0.88 && dhash_sim >= 0.82);
+    if !hash_cand {
+        return None;
+    }
+
+    let mut ssim_opt: Option<f64> = None;
+    if verify_ssim_on_disk && vf.luma_12x12.len() == 144 {
+        if let Some(img_path) = img.abs_path.as_deref() {
+            if let Some(img_luma) = load_luma_12x12_from_disk(img_path) {
+                let s_tl = patch_ssim_12x12(&img_luma, &vf.luma_12x12, 0, 0, 8);
+                let s_tr = patch_ssim_12x12(&img_luma, &vf.luma_12x12, 4, 0, 8);
+                let s_bl = patch_ssim_12x12(&img_luma, &vf.luma_12x12, 0, 4, 8);
+                let s_br = patch_ssim_12x12(&img_luma, &vf.luma_12x12, 4, 4, 8);
+                let s_ctr = patch_ssim_12x12(&img_luma, &vf.luma_12x12, 2, 2, 8);
+                let mut corners = [s_tl, s_tr, s_bl, s_br];
+                corners.sort_by(|x, y| x.total_cmp(y));
+                let mean_patch = (corners[1] + corners[2] + corners[3]) / 3.0;
+                if mean_patch < 0.80 || s_ctr < 0.75 {
+                    return None;
+                }
+                ssim_opt = Some((0.5 * mean_patch + 0.5 * s_ctr).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    if ssim_opt.is_none() && !(pdq_sim >= 0.88 || (phash_sim >= 0.90 && dhash_sim >= 0.88)) {
+        return None;
+    }
+
+    let hash_score = pdq_sim.max(0.5 * phash_sim + 0.5 * dhash_sim);
+    let score = if let Some(s) = ssim_opt {
+        (0.55 * s + 0.45 * hash_score).clamp(0.0, 0.999)
+    } else {
+        hash_score.clamp(0.0, 0.995)
+    };
+    let ssim_tag = ssim_opt
+        .map(|s| format!(", SSIM {:.2}", s))
+        .unwrap_or_default();
+
+    Some(MatchEdge {
+        a_idx,
+        b_idx,
+        a_id: a.asset_id.clone(),
+        b_id: b.asset_id.clone(),
+        match_kind: "visual".to_string(),
+        similarity_score: (score * 1000.0).round() / 1000.0,
+        match_reason: format!(
+            "Still/1-frame video matches photo ({:.0}% visual{})",
+            score * 100.0,
+            ssim_tag
+        ),
+        overlap_seconds: None,
+        overlap_coverage: None,
     })
 }

@@ -478,3 +478,171 @@ def test_video_duplicate_and_partial_overlap_accuracy(tmp_path: Path) -> None:
     assert any(g["match_kind"] == "partial_overlap" for g in groups)
     partial_grp = next(g for g in groups if g["match_kind"] == "partial_overlap")
     assert any(m["asset_id"] == "v_clip" for m in partial_grp["members"])
+
+
+def test_one_frame_still_video_matches_photo_and_trimmed_cut_video_accuracy(
+    tmp_path: Path,
+) -> None:
+    """Verify 1-frame/static videos match duplicate photos & short trimmed video cuts match."""
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg, "FFmpeg is expected in test environment"
+
+    # 1. Patterned photo + 1.5s static still video made from that exact photo
+    photo_p = tmp_path / "portrait.png"
+    photo_diff = tmp_path / "other_photo.png"
+    _base_photo(seed=31, w=360, h=480).save(photo_p, format="PNG")
+    _base_photo(seed=99, w=360, h=480).save(photo_diff, format="PNG")
+
+    still_vid = tmp_path / "portrait_still.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-loop", "1", "-i", str(photo_p),
+            "-t", "1.5", "-r", "24", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(still_vid),
+        ],
+        check=True,
+    )
+
+    img_outs = {
+        o["asset_id"]: o
+        for o in analyze_images_batch(
+            [
+                {"asset_id": "img_match", "abs_path": str(photo_p)},
+                {"asset_id": "img_diff", "abs_path": str(photo_diff)},
+            ]
+        )
+    }
+    sv_res = analyze_single_video("sv_match", still_vid, "hash_sv_match")
+    assert sv_res["ok"]
+
+    def _img_item(aid: str, p: Path, o: dict) -> dict:
+        return {
+            "asset_id": aid,
+            "origin": "source",
+            "platform": "Instagram",
+            "relative_path": f"Instagram/{p.name}",
+            "abs_path": str(p),
+            "filename": p.name,
+            "media_type": "image",
+            "extension": "png",
+            "file_size": p.stat().st_size,
+            "width": o["width"],
+            "height": o["height"],
+            "has_audio": False,
+            "sharpness_score": o["sharpness_score"],
+            "exact_blake3": o["exact_blake3"],
+            "decoded_pixel_blake3": o["decoded_pixel_blake3"],
+            "phash_64": o["phash_64"],
+            "dhash_64": o["dhash_64"],
+            "pdq_256": o["pdq_256"],
+            "region_hashes": o["region_hashes"],
+            "color_hist": o["color_hist"],
+            "video_frames": [],
+            "is_query": True,
+        }
+
+    sv_item = {
+        "asset_id": "sv_match",
+        "origin": "source",
+        "platform": "TikTok",
+        "relative_path": f"TikTok/{still_vid.name}",
+        "abs_path": str(still_vid),
+        "filename": still_vid.name,
+        "media_type": "video",
+        "extension": "mp4",
+        "file_size": still_vid.stat().st_size,
+        "width": sv_res.get("width"),
+        "height": sv_res.get("height"),
+        "duration_seconds": sv_res.get("duration_seconds"),
+        "fps": sv_res.get("fps"),
+        "bitrate_bps": sv_res.get("bitrate_bps"),
+        "has_audio": False,
+        "exact_blake3": sv_res["exact_blake3"],
+        "video_frames": sv_res["video_frames"],
+        "is_query": True,
+    }
+
+    cross_resp = detect_duplicates(
+        [
+            _img_item("img_match", photo_p, img_outs["img_match"]),
+            _img_item("img_diff", photo_diff, img_outs["img_diff"]),
+            sv_item,
+        ],
+        verify_ssim_on_disk=True,
+    )
+    assert len(cross_resp["groups"]) == 1
+    c_grp = cross_resp["groups"][0]
+    assert c_grp["media_type"] == "mixed"
+    assert {m["asset_id"] for m in c_grp["members"]} == {"img_match", "sv_match"}
+
+    # 2. Full 12s clip vs 2.6s cut repost (diff duration, same underlying clip)
+    v_full = tmp_path / "v_full_12s.mp4"
+    v_cut = tmp_path / "v_cut_2_6s.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "testsrc2=size=320x240:rate=24:duration=12",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", str(v_full),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-ss", "3.0", "-i", str(v_full),
+            "-t", "2.6", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", str(v_cut),
+        ],
+        check=True,
+    )
+
+    r_full = analyze_single_video("v_full", v_full, "hash_full")
+    r_cut = analyze_single_video("v_cut", v_cut, "hash_cut")
+    assert r_full["ok"] and r_cut["ok"]
+
+    trim_resp = detect_duplicates(
+        [
+            {
+                "asset_id": "v_full",
+                "origin": "collection",
+                "platform": "Collection",
+                "relative_path": "Collections/C/videos/v_full.mp4",
+                "abs_path": str(v_full),
+                "filename": v_full.name,
+                "media_type": "video",
+                "extension": "mp4",
+                "file_size": v_full.stat().st_size,
+                "width": r_full.get("width"),
+                "height": r_full.get("height"),
+                "duration_seconds": r_full.get("duration_seconds"),
+                "fps": r_full.get("fps"),
+                "bitrate_bps": r_full.get("bitrate_bps"),
+                "has_audio": False,
+                "exact_blake3": r_full["exact_blake3"],
+                "video_frames": r_full["video_frames"],
+                "is_query": False,
+            },
+            {
+                "asset_id": "v_cut",
+                "origin": "source",
+                "platform": "TikTok",
+                "relative_path": "TikTok/u/videos/v_cut.mp4",
+                "abs_path": str(v_cut),
+                "filename": v_cut.name,
+                "media_type": "video",
+                "extension": "mp4",
+                "file_size": v_cut.stat().st_size,
+                "width": r_cut.get("width"),
+                "height": r_cut.get("height"),
+                "duration_seconds": r_cut.get("duration_seconds"),
+                "fps": r_cut.get("fps"),
+                "bitrate_bps": r_cut.get("bitrate_bps"),
+                "has_audio": False,
+                "exact_blake3": r_cut["exact_blake3"],
+                "video_frames": r_cut["video_frames"],
+                "is_query": True,
+            },
+        ],
+        verify_ssim_on_disk=False,
+    )
+    assert len(trim_resp["groups"]) == 1
+    assert {m["asset_id"] for m in trim_resp["groups"][0]["members"]} == {"v_full", "v_cut"}

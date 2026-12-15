@@ -23,6 +23,33 @@ pub struct ParsedAssetSignals {
     pub crop_quadrants: [Option<u64>; 4],
     pub rotations: [Option<u64>; 3], // 90, 180, 270
     pub video_frame_hashes: Vec<ParsedVideoFrame>,
+    pub is_still_video: bool,
+}
+
+/// Detect single-frame or static slideshow videos (e.g. a photo rendered as an .mp4)
+/// so they can be cross-matched against duplicate photos safely.
+pub fn is_static_still_video(frames: &[ParsedVideoFrame]) -> bool {
+    if frames.is_empty() {
+        return false;
+    }
+    if frames.len() == 1 {
+        return true;
+    }
+    if frames.len() > 24 {
+        return false;
+    }
+    let f0 = &frames[0];
+    frames[1..].iter().all(|fk| {
+        let c_dist = (f0.center_phash ^ fk.center_phash).count_ones();
+        let pdq_ok = match (f0.pdq.as_ref(), fk.pdq.as_ref()) {
+            (Some(a), Some(b)) => {
+                let d: u32 = a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum();
+                d <= 18
+            }
+            _ => (f0.phash ^ fk.phash).count_ones() <= 8,
+        };
+        c_dist <= 6 && pdq_ok
+    })
 }
 
 fn decode_hex_bytes(hex: &str) -> Vec<u8> {
@@ -89,6 +116,8 @@ pub fn parse_asset_signals(asset: &AssetFingerprintInput) -> ParsedAssetSignals 
         }
     }
 
+    let is_still_video = asset.media_type == "video" && is_static_still_video(&video_frame_hashes);
+
     ParsedAssetSignals {
         pdq,
         phash,
@@ -97,6 +126,7 @@ pub fn parse_asset_signals(asset: &AssetFingerprintInput) -> ParsedAssetSignals 
         crop_quadrants,
         rotations,
         video_frame_hashes,
+        is_still_video,
     }
 }
 
@@ -302,6 +332,29 @@ pub fn generate_candidate_pairs(
                     }
                 }
             }
+            // Cross-media probe: image <-> 1-frame/static still video
+            if let Some(pdq) = sig.pdq.as_ref() {
+                for key in bands_pdq(pdq) {
+                    if let Some(list) = video_pdq_mih.get(&key) {
+                        for &j in list {
+                            if signals[j].is_still_video {
+                                candidate_buf.push(j);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ph) = sig.phash {
+                for key in bands_u64(ph) {
+                    let mut tmp = Vec::new();
+                    query_band_with_1bit_neighbors(&video_frame_mih, key, &mut tmp);
+                    for j in tmp {
+                        if signals[j].is_still_video {
+                            candidate_buf.push(j);
+                        }
+                    }
+                }
+            }
         } else if a.media_type == "video" {
             video_hits.clear();
             for vf in &sig.video_frame_hashes {
@@ -325,6 +378,20 @@ pub fn generate_candidate_pairs(
                     *video_hits.entry(j).or_insert(0) += 1;
                 }
             }
+            // Cross-media probe when this video is 1-frame/static still: probe image MIH tables
+            let mut cross_img_hits: Vec<usize> = Vec::new();
+            if sig.is_still_video {
+                if let Some(vf0) = sig.video_frame_hashes.first() {
+                    if let Some(ref pdq) = vf0.pdq {
+                        for key in bands_pdq(pdq) {
+                            query_band_with_1bit_neighbors(&pdq_mih, key, &mut cross_img_hits);
+                        }
+                    }
+                    for key in bands_u64(vf0.phash) {
+                        query_band_with_1bit_neighbors(&phash_mih, key, &mut cross_img_hits);
+                    }
+                }
+            }
             // Also keep exact matches unconditionally
             let exact_vec: Vec<usize> = if !a.exact_blake3.is_empty() {
                 exact_map
@@ -337,18 +404,24 @@ pub fn generate_candidate_pairs(
             candidate_buf.clear();
             candidate_buf.extend(exact_vec);
             for (j, hits) in &video_hits {
-                // Any video with >= 2 frame band hits (or short clip >= 1) is verified temporally
                 if *hits >= 1 {
                     candidate_buf.push(*j);
                 }
             }
+            candidate_buf.extend(cross_img_hits);
         }
 
         candidate_buf.sort_unstable();
         candidate_buf.dedup();
 
         for &j in &candidate_buf {
-            if j == i || assets[i].media_type != assets[j].media_type {
+            if j == i {
+                continue;
+            }
+            let same_type = assets[i].media_type == assets[j].media_type;
+            let still_video_vs_image = (assets[i].media_type == "image" && signals[j].is_still_video)
+                || (signals[i].is_still_video && assets[j].media_type == "image");
+            if !same_type && !still_video_vs_image {
                 continue;
             }
             let pair = if i < j { (i, j) } else { (j, i) };

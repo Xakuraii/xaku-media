@@ -159,6 +159,18 @@ fn verify_disk_ssim(
     })
 }
 
+/// Decode an image file into a 12x12 grayscale luma vector (144 bytes) matching
+/// video frame `luma_12x12` layout for cross-media still-video verification.
+pub fn load_luma_12x12_from_disk(abs_path: &str) -> Option<Vec<u8>> {
+    let p = Path::new(abs_path);
+    if !p.is_file() {
+        return None;
+    }
+    let img = decode_image_safe(p).ok()?;
+    let small = resize(&img.to_luma8(), 12, 12, FilterType::Triangle);
+    Some(small.into_raw())
+}
+
 /// Evaluate one image pair and return `Some(MatchEdge)` if verified as duplicate.
 pub fn verify_image_pair(
     a_idx: usize,
@@ -263,9 +275,9 @@ pub fn verify_image_pair(
     }
 
     let global_composite = 0.50 * pdq_sim + 0.30 * phash_sim + 0.20 * dhash_sim;
-    let is_global_cand = pdq_sim >= 0.85 || (phash_sim >= 0.86 && dhash_sim >= 0.82);
-    let is_crop_cand = crop_best >= 0.88 && color_sim >= 0.48;
-    let is_rot_cand = rot_best >= 0.90 && color_sim >= 0.58;
+    let is_global_cand = pdq_sim >= 0.86 || (phash_sim >= 0.88 && dhash_sim >= 0.84);
+    let is_crop_cand = crop_best >= 0.89 && color_sim >= 0.52;
+    let is_rot_cand = rot_best >= 0.91 && color_sim >= 0.60;
 
     if !(is_global_cand || is_crop_cand || is_rot_cand) {
         return None;
@@ -276,7 +288,7 @@ pub fn verify_image_pair(
         verify_disk_ssim(
             a.abs_path.as_deref(),
             b.abs_path.as_deref(),
-            if rot_best > global_composite && rot_best >= 0.90 {
+            if rot_best > global_composite && rot_best >= 0.91 {
                 rot_deg
             } else {
                 None
@@ -289,16 +301,16 @@ pub fn verify_image_pair(
 
     let ssim_best = ssim_stats.map(|s| s.global_mean.max(s.center_mean).max(s.rot_mean));
 
-    // Strict accuracy-first SSIM enforcement (no blind PDQ bypass)
+    // Strict accuracy-first SSIM enforcement (prevents unrelated "random pic" matches)
     let passed = if let Some(s) = ssim_stats {
         let global_ok = is_global_cand
-            && s.global_mean >= 0.72
-            && (s.global_p25 >= 0.48 || s.center_mean >= 0.76);
-        let crop_ok = is_crop_cand && s.center_mean >= 0.76;
-        let rot_ok = is_rot_cand && s.rot_mean >= 0.80;
+            && s.global_mean >= 0.74
+            && (s.global_p25 >= 0.50 || s.center_mean >= 0.78);
+        let crop_ok = is_crop_cand && s.center_mean >= 0.78;
+        let rot_ok = is_rot_cand && s.rot_mean >= 0.82;
         global_ok || crop_ok || rot_ok
     } else {
-        pdq_sim >= 0.90 || (phash_sim >= 0.92 && dhash_sim >= 0.88 && color_sim >= 0.70)
+        pdq_sim >= 0.91 || (phash_sim >= 0.93 && dhash_sim >= 0.90 && color_sim >= 0.72)
     };
 
     if !passed {
