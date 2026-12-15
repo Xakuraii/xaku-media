@@ -4,6 +4,7 @@ import type { DiscoveredMediaItem } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
 import {
   avatarThumbFor,
+  buildScanThumbnailCandidates,
   isAlbumImagePost,
   partitionImagePosts,
 } from "../src/components/bulk-scan/utils";
@@ -178,5 +179,47 @@ test("avatarThumbFor prefers the video or image thumbnail over default profile a
   assert.equal(
     avatarThumbFor(fallbackOnly),
     "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/default_pfp.jpg"
+  );
+});
+
+test("buildScanThumbnailCandidates falls back from thumbnail_url to original_url & format URLs for photos", () => {
+  const fbPhoto: DiscoveredMediaItem = {
+    id: "fb-photo-1",
+    media_type: "image",
+    thumbnail_url: "https://scontent.xx.fbcdn.net/thumb.jpg",
+    original_url: "https://scontent.xx.fbcdn.net/full.jpg",
+    available_formats: [
+      {
+        format_id: "src",
+        url: "https://scontent.xx.fbcdn.net/alt.jpg",
+        http_headers: { Referer: "https://www.facebook.com/" },
+      },
+      {
+        format_id: "thumb_dup",
+        url: "https://scontent.xx.fbcdn.net/thumb.jpg",
+      },
+    ],
+  };
+  const cands = buildScanThumbnailCandidates(fbPhoto);
+  assert.deepEqual(
+    cands.map((c) => c.url),
+    [
+      "https://scontent.xx.fbcdn.net/thumb.jpg",
+      "https://scontent.xx.fbcdn.net/full.jpg",
+      "https://scontent.xx.fbcdn.net/alt.jpg",
+    ]
+  );
+  assert.equal(cands[0].headers?.Referer, "https://www.facebook.com/");
+
+  const vid: DiscoveredMediaItem = {
+    id: "vid-1",
+    media_type: "video",
+    thumbnail_url: "https://cdn.example.com/poster.jpg",
+    original_url: "https://cdn.example.com/video.mp4",
+    available_formats: [{ format_id: "mp4", url: "https://cdn.example.com/stream.mp4" }],
+  };
+  assert.deepEqual(
+    buildScanThumbnailCandidates(vid).map((c) => c.url),
+    ["https://cdn.example.com/poster.jpg"]
   );
 });
