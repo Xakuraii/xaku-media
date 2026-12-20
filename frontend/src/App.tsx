@@ -70,6 +70,7 @@ import {
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
 import { shouldShowUpdateButton } from "./desktop/updateUtils";
+import { ReleaseNotesMarkdown } from "./components/ReleaseNotesMarkdown";
 import { RELEASE_CONFIG } from "./landing/downloadConfig";
 
 const ACTIVE_TASK_STATUSES = new Set<string>([
@@ -3757,7 +3758,7 @@ export const App: React.FC = () => {
           }}
         >
           <div
-            className="bg-page border border-hairline rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4"
+            className="bg-page border border-hairline rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -3801,9 +3802,7 @@ export const App: React.FC = () => {
                   A newer release (<span className="font-mono font-semibold text-ink">{updateInfo.latestVersion}</span>) is ready. Click Download Update to open the installer — your settings, cookies, and JSON progress will stay intact.
                 </p>
                 {updateInfo.notes && (
-                  <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-xl border border-hairline bg-surface p-3 font-mono text-[11px] text-ink/85">
-                    {updateInfo.notes}
-                  </pre>
+                  <ReleaseNotesMarkdown notes={updateInfo.notes} onOpenLink={openExternal} />
                 )}
               </div>
             ) : updateInfo?.status === "error" ? (
