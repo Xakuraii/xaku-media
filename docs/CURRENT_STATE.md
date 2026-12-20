@@ -393,6 +393,7 @@ The system relies on a secure 3-tier desktop architecture:
     - Fixed `normalize_formats()`, `ytdlp.py`, `chooseFormat()`, and `App.tsx` preview selection to preserve direct progressive HTTPS MP4 streams with omitted (`None`) codec metadata (restoring Pornhub video previews over the Electron proxy).
     - Added `AlbumDestinationModal`, `album_rule_key()`/`album_folder()`, and portable `source_album_rules` persistence (included in Backup & Restore) across all 5 main platforms + `Others`, writing per-album `Images/`, `Videos/`, and `xakumedia-library.json` manifests.
     - Added Scan-Media-style `Shift+Click` range multi-select & batch delete in `DownloadLibraryView`, atomic `remove_files()` + `purge_deleted_db_records()` (purging `download_tasks` by normalized path/`original_url` and settled `favorite_scan_cache` rows), live `library_status`-driven `downloaded` badges in `BulkScanView`, and XSS-safe `ReleaseNotesMarkdown` rendering in the desktop Update modal.
+    - **Verification & Packaging:** `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**393 passed** in `153.36s`), `npm run typecheck` clean, `npm run test:frontend` (**36 passed**), `npm run build` clean, `npm run test:desktop` smoke test passed (`v2.4.0`), and `npm run package:win` built `dist-package/v2.4.0/XakuMedia-Setup-2.4.0.exe` (`185,782,971` bytes), `dist-package/v2.4.0/XakuMedia-Portable-2.4.0.exe` (`164,059,812` bytes), and `dist-package/v2.4.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with portable Python verified (`native=True`).
 
 ---
 

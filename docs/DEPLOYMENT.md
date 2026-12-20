@@ -63,8 +63,8 @@ This creates verified distribution assets inside a versioned subfolder `dist-pac
 
 | Asset File | Distribution Format | Verified Size | Description |
 | :--- | :--- | :--- | :--- |
-| `XakuMedia-Setup-2.4.0.exe` | NSIS Windows Setup Wizard | TBD (updated post-build) | Desktop shortcuts, Start menu icon, auto-uninstaller |
-| `XakuMedia-Portable-2.4.0.exe` | Single Standalone Binary | TBD (updated post-build) | Zero installation, registry-free portable executable |
+| `XakuMedia-Setup-2.4.0.exe` | NSIS Windows Setup Wizard | ~177.2 MiB (`185,782,971` bytes) | Desktop shortcuts, Start menu icon, auto-uninstaller |
+| `XakuMedia-Portable-2.4.0.exe` | Single Standalone Binary | ~156.5 MiB (`164,059,812` bytes) | Zero installation, registry-free portable executable |
 
 ### Publishing via GitHub CLI (`gh`)
 

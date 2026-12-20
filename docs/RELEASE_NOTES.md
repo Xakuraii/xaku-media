@@ -41,20 +41,22 @@
 ## 3. Distribution Artifacts (`dist-package/v2.4.0/`)
 
 1. **Windows NSIS Setup Installer:**
-   - File: `dist-package/v2.4.0/XakuMedia-Setup-2.4.0.exe` (updated post-build)
+   - File: `dist-package/v2.4.0/XakuMedia-Setup-2.4.0.exe` (`185,782,971` bytes / ~177.2 MiB)
    - Features: Standard Windows installation wizard, Start Menu & Desktop shortcuts, uninstaller.
 2. **Windows Portable Executable:**
-   - File: `dist-package/v2.4.0/XakuMedia-Portable-2.4.0.exe` (updated post-build)
+   - File: `dist-package/v2.4.0/XakuMedia-Portable-2.4.0.exe` (`164,059,812` bytes / ~156.5 MiB)
    - Features: Single-file zero-install executable suitable for portable drives or ad-hoc runs.
 3. **Unpacked Application Bundle:**
-   - Folder: `dist-package/v2.4.0/win-unpacked/XakuMedia.exe` (updated post-build)
+   - Folder: `dist-package/v2.4.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes / ~180.1 MiB)
    - Features: Bundled standalone Electron 33 + Python 3.12 + `_xaku_native.pyd` / `xakumedia-worker.exe` + FFmpeg/FFprobe binaries.
 
 ---
 
 ## 4. Verification Summary
 
-- Verified pre-package checks updated post-build below.
+- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); full `pytest backend/tests` (**393 passed** in `153.36s`).
+- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**36 passed**, 0 failed).
+- **Desktop & Packaging:** `npm run build` clean; `npm run test:desktop` passed (`v2.4.0` ping round-trip + SSRF/DB/FFmpeg/IPC smoke checks); `npm run package:win` built `dist-package/v2.4.0/` cleanly with portable Python verified (`native=True`).
 
 ---
 
