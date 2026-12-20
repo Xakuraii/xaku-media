@@ -408,3 +408,76 @@ def test_album_subfolder_routing_separates_albums_and_persists_rules(tmp_path: P
     _, cleared = repo.set_source_album_rule(url_a, "clear")
     assert cleared is None
 
+
+def test_delete_library_files_updates_json_manifests_and_keeps_others(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from xakumedia.core.config import default_config
+    from xakumedia.db.repository import MediaRepository
+    from xakumedia.downloader.library import load_manifest, record_download, record_skipped
+    from xakumedia.server.dispatcher import RpcDispatcher
+    from xakumedia.server.protocol import JsonRpcRequest
+
+    dl_root = tmp_path / "dl"
+    monkeypatch.setattr(default_config, "download_dir", dl_root)
+
+    img_dir = dl_root / "Others" / "pixibb.com" / "Images"
+    img_dir.mkdir(parents=True)
+    f1 = img_dir / "pixibb.com-img-1.jpg"
+    f2 = img_dir / "pixibb.com-img-2.jpg"
+    f3 = img_dir / "pixibb.com-img-3.jpg"
+    for f in (f1, f2, f3):
+        f.write_bytes(b"data")
+
+    it1 = _item(
+        provider="web",
+        media_type=MediaType.IMAGE,
+        extractor="web",
+        source_url="https://sexy.pixibb.com/a/",
+        author="pixibb.com",
+    )
+    it2 = it1.model_copy(update={"id": "i2", "original_url": "https://cdn.example.com/2.jpg"})
+    it3 = it1.model_copy(update={"id": "i3", "original_url": "https://cdn.example.com/3.jpg"})
+    it_skip = it1.model_copy(
+        update={"id": "i4", "original_url": "https://cdn.example.com/4.jpg"}
+    )
+
+    it_stale = it1.model_copy(
+        update={"id": "i5", "original_url": "https://cdn.example.com/5.jpg"}
+    )
+    record_download(it1, f1)
+    record_download(it2, f2)
+    record_download(it3, f3)
+    record_download(it_stale, img_dir / "old_missing_name.jpg")
+    skip_ids = record_skipped([it_skip])
+    stale_id = next(
+        k
+        for k, v in load_manifest(img_dir)["items"].items()
+        if isinstance(v, dict) and v.get("filename") == "old_missing_name.jpg"
+    )
+
+    repo = MediaRepository(db_path=tmp_path / "lib.db")
+    dispatcher = RpcDispatcher(repository=repo)
+    resp = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="del-1",
+            method="delete_library_files",
+            params={
+                "file_paths": [str(f1), str(f2)],
+                "file_identities": [{"folder_path": str(img_dir), "identity": stale_id}],
+                "skipped_entries": [{"folder_path": str(img_dir), "identity": skip_ids[0]}],
+            },
+        )
+    )
+    assert resp.error is None
+    assert resp.result["deleted_files"] == 2
+    assert resp.result["manifest_removed"] == 3
+    assert resp.result["skipped_removed"] == 1
+    assert not f1.exists()
+    assert not f2.exists()
+    assert f3.exists()
+
+    remaining_items = load_manifest(img_dir)["items"]
+    remaining_names = [e.get("filename") for e in remaining_items.values() if isinstance(e, dict)]
+    assert remaining_names == [f3.name]

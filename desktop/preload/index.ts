@@ -220,6 +220,22 @@ const api: DesktopApi = {
   ): Promise<{ deleted: boolean; file_path: string }> => {
     return ipcRenderer.invoke("python:deleteLibraryFile", filePath);
   },
+  deleteLibraryFiles: async (
+    filePaths: string[],
+    skippedEntries?: Array<{ folder_path: string; identity: string }>,
+    fileIdentities?: Array<{ folder_path: string; identity: string }>
+  ): Promise<{
+    deleted_files: number;
+    manifest_removed: number;
+    skipped_removed: number;
+  }> => {
+    return ipcRenderer.invoke(
+      "python:deleteLibraryFiles",
+      filePaths,
+      skippedEntries,
+      fileIdentities
+    );
+  },
   unskipLibraryEntry: async (
     folderPath: string,
     identity: string

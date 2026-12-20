@@ -7,6 +7,8 @@ import type {
   SavedSourceRecord,
 } from "../../desktop/shared/types";
 import {
+  applyShiftRangeSelection,
+  libraryEntryKey,
   resolveLibraryUserAvatar,
   sortLibraryItems,
   sortLibraryPlatforms,
@@ -171,4 +173,28 @@ test("resolveLibraryUserAvatar prefers Saved Sources avatar and falls back to li
   assert.equal(resolvedFallback.matchedSource, null);
   assert.equal(resolvedFallback.candidates.length, 1);
   assert.ok(resolvedFallback.candidates[0].includes("local.jpg"));
+});
+
+test("applyShiftRangeSelection selects forward, reverse, and single toggles cleanly", () => {
+  const keys = ["k1", "k2", "k3", "k4", "k5"].map((id) =>
+    libraryEntryKey("C:/Downloads/Images", makeItem(id, `${id}.jpg`, "2026-12-01T00:00:00Z"))
+  );
+
+  // Single click selects k2 and sets anchor
+  const s1 = applyShiftRangeSelection(keys, new Set(), null, keys[1], false);
+  assert.deepEqual(Array.from(s1.next), [keys[1]]);
+  assert.equal(s1.anchor, keys[1]);
+
+  // Forward Shift+Click selects k2..k4
+  const s2 = applyShiftRangeSelection(keys, s1.next, s1.anchor, keys[3], true);
+  assert.deepEqual(Array.from(s2.next).sort(), [keys[1], keys[2], keys[3]]);
+
+  // Reverse Shift+Click from k4 back to k1 selects k1..k4
+  const s3 = applyShiftRangeSelection(keys, new Set([keys[3]]), keys[3], keys[0], true);
+  assert.deepEqual(Array.from(s3.next).sort(), [keys[0], keys[1], keys[2], keys[3]]);
+
+  // Clicking an already-selected item without Shift deselects it
+  const s4 = applyShiftRangeSelection(keys, s3.next, keys[3], keys[1], false);
+  assert.equal(s4.next.has(keys[1]), false);
+  assert.equal(s4.anchor, keys[1]);
 });

@@ -1076,6 +1076,19 @@ export interface DesktopApi {
   deleteLibraryFile?: (filePath: string) => Promise<{ deleted: boolean; file_path: string }>;
 
   /**
+   * Batch delete multiple library files (and/or skipped entries) and update JSON manifests once per folder.
+   */
+  deleteLibraryFiles?: (
+    filePaths: string[],
+    skippedEntries?: Array<{ folder_path: string; identity: string }>,
+    fileIdentities?: Array<{ folder_path: string; identity: string }>
+  ) => Promise<{
+    deleted_files: number;
+    manifest_removed: number;
+    skipped_removed: number;
+  }>;
+
+  /**
    * Remove a skipped item entry from a folder's xakumedia-library.json manifest.
    */
   unskipLibraryEntry?: (

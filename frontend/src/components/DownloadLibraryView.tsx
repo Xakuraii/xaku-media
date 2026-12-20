@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   Check,
+  CheckSquare,
   ChevronRight,
   Download,
   ExternalLink,
@@ -19,6 +20,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Square,
   Trash2,
   User,
   X,
@@ -38,7 +40,9 @@ import type {
   SavedSourceRecord,
 } from "../../../desktop/shared/types";
 import {
+  applyShiftRangeSelection,
   isVideoAvatarSrc,
+  libraryEntryKey,
   resolveLibraryUserAvatar,
   sortLibraryFolders,
   sortLibraryItems,
@@ -217,6 +221,9 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LibraryEntryItem | null>(null);
   const [deleteUserTarget, setDeleteUserTarget] = useState<LibraryUserFolder | null>(null);
+  const [selectedItemKeys, setSelectedItemKeys] = useState<Set<string>>(new Set());
+  const [selectionAnchorKey, setSelectionAnchorKey] = useState<string | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState<boolean>(false);
   const [previewAvatarTarget, setPreviewAvatarTarget] = useState<AvatarPreviewTarget | null>(null);
   const [previewCandidateIdx, setPreviewCandidateIdx] = useState<number>(0);
   const [mergeMode, setMergeMode] = useState<boolean>(false);
@@ -367,7 +374,59 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
 
   useEffect(() => {
     setVisibleLimit(LIBRARY_PAGE_SIZE);
+    setSelectedItemKeys(new Set());
+    setSelectionAnchorKey(null);
   }, [selectedPlatform, selectedUser, selectedFolder, filter, searchQuery, sortField, sortOrder]);
+
+  const orderedEntryKeys = useMemo(
+    () => activeFolderItems.map(({ item, folderPath }) => libraryEntryKey(folderPath, item)),
+    [activeFolderItems]
+  );
+
+  const selectedEntries = useMemo(
+    () =>
+      activeFolderItems.filter(({ item, folderPath }) =>
+        selectedItemKeys.has(libraryEntryKey(folderPath, item))
+      ),
+    [activeFolderItems, selectedItemKeys]
+  );
+
+  const selectedDownloadedEntries = useMemo(
+    () => selectedEntries.filter(({ item }) => item.status !== "skipped"),
+    [selectedEntries]
+  );
+
+  const selectedSkippedEntries = useMemo(
+    () => selectedEntries.filter(({ item }) => item.status === "skipped"),
+    [selectedEntries]
+  );
+
+  const handleToggleItemSelection = (entryKey: string, shiftKey: boolean) => {
+    const res = applyShiftRangeSelection(
+      orderedEntryKeys,
+      selectedItemKeys,
+      selectionAnchorKey,
+      entryKey,
+      shiftKey
+    );
+    setSelectedItemKeys(res.next);
+    setSelectionAnchorKey(res.anchor);
+  };
+
+  const handleSelectAllItems = () => {
+    if (selectedItemKeys.size === orderedEntryKeys.length && orderedEntryKeys.length > 0) {
+      setSelectedItemKeys(new Set());
+      setSelectionAnchorKey(null);
+    } else {
+      setSelectedItemKeys(new Set(orderedEntryKeys));
+      setSelectionAnchorKey(orderedEntryKeys[0] ?? null);
+    }
+  };
+
+  const handleClearSelection = () => {
+    setSelectedItemKeys(new Set());
+    setSelectionAnchorKey(null);
+  };
 
   const visibleFolderItems = useMemo(
     () => (activeFolderItems.length > visibleLimit ? activeFolderItems.slice(0, visibleLimit) : activeFolderItems),
@@ -468,6 +527,43 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
     try {
       await window.api.deleteLibraryFile(deleteTarget.file_path);
       setDeleteTarget(null);
+      handleClearSelection();
+      await loadLibrary(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (selectedEntries.length === 0) return;
+    setBusyKey("bulk-delete");
+    try {
+      const filePaths = selectedDownloadedEntries
+        .map(({ item }) => item.file_path)
+        .filter((p): p is string => Boolean(p));
+      const fileIdentities = selectedDownloadedEntries.map(({ item, folderPath }) => ({
+        folder_path: folderPath,
+        identity: item.identity,
+      }));
+      const skippedEntries = selectedSkippedEntries.map(({ item, folderPath }) => ({
+        folder_path: folderPath,
+        identity: item.identity,
+      }));
+
+      if (window.api?.deleteLibraryFiles) {
+        await window.api.deleteLibraryFiles(filePaths, skippedEntries, fileIdentities);
+      } else {
+        for (const fp of filePaths) {
+          await window.api?.deleteLibraryFile?.(fp);
+        }
+        for (const sk of skippedEntries) {
+          await window.api?.unskipLibraryEntry?.(sk.folder_path, sk.identity);
+        }
+      }
+      setBulkDeleteOpen(false);
+      handleClearSelection();
       await loadLibrary(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1147,9 +1243,48 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                 </button>
               ))}
             </div>
-            <span className="font-mono text-xs text-muted">
-              {activeFolderItems.length} {activeFolderItems.length === 1 ? "item" : "items"}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeFolderItems.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleSelectAllItems}
+                    className="rounded-full border border-hairline bg-surface px-2.5 py-1 font-mono text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-ink"
+                    title="Select all matching items (Click to select, Shift+Click for range)"
+                  >
+                    {selectedItemKeys.size === activeFolderItems.length && activeFolderItems.length > 0
+                      ? "Clear all"
+                      : "Select all"}
+                  </button>
+                  {selectedEntries.length > 0 && (
+                    <>
+                      <span className="font-mono text-[11px] font-semibold text-accent">
+                        {selectedEntries.length} selected
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleClearSelection}
+                        className="rounded-full border border-hairline bg-surface px-2.5 py-1 font-mono text-[11px] text-muted transition-colors hover:text-ink"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBulkDeleteOpen(true)}
+                        className="inline-flex items-center gap-1 rounded-full border border-red-500/40 bg-red-600 px-3 py-1 font-mono text-[11px] font-semibold text-white transition-colors hover:bg-red-500"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Delete ({selectedEntries.length})</span>
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+              <span className="font-mono text-xs text-muted">
+                {activeFolderItems.length} {activeFolderItems.length === 1 ? "item" : "items"}
+                {activeFolderItems.length > 1 && selectedEntries.length === 0 ? " · Shift+Click to select range" : ""}
+              </span>
+            </div>
           </div>
 
           {activeFolderItems.length === 0 ? (
@@ -1161,36 +1296,49 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
                 {visibleFolderItems.map(({ item, folderPath }) => {
                   const isSkipped = item.status === "skipped";
+                  const entryKey = libraryEntryKey(folderPath, item);
+                  const isSelected = selectedItemKeys.has(entryKey);
                   const mediaUrl =
                     item.file_path && window.api?.toMediaLoaderUrl
                       ? window.api.toMediaLoaderUrl(item.file_path)
                       : null;
                   const discovered = toDiscoveredItem(item);
-                  const busy = busyKey === item.identity;
+                  const busy = busyKey === item.identity || busyKey === "bulk-delete";
 
                   return (
                     <div
-                      key={`${folderPath}:${item.identity}:${item.filename || ""}`}
+                      key={entryKey}
                       style={{
                         contentVisibility: "auto",
                         containIntrinsicSize: "auto 240px",
                         contain: "layout style paint",
                       }}
-                      className={`flex flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors ${
-                        isSkipped
+                      className={`group flex flex-col justify-between overflow-hidden rounded-xl border bg-surface transition-colors select-none ${
+                        isSelected
+                          ? "border-accent ring-1 ring-accent/40"
+                          : isSkipped
                           ? "border-amber-500/35 bg-amber-500/[0.03]"
                           : "border-hairline hover:border-hairline-strong"
                       }`}
                     >
                       {/* Thumbnail / Preview Area */}
                       <div
-                        onClick={() => {
+                        onMouseDown={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleToggleItemSelection(entryKey, true);
+                            return;
+                          }
                           if (!isSkipped && item.file_path) {
                             onPreviewItem(discovered, item.file_path);
                           }
                         }}
                         className={`relative aspect-video w-full overflow-hidden bg-band ${
-                          !isSkipped && item.file_path ? "cursor-pointer group" : ""
+                          !isSkipped && item.file_path ? "cursor-pointer" : ""
                         }`}
                       >
                         {!isSkipped && mediaUrl && item.media_type === "image" ? (
@@ -1225,7 +1373,7 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                         )}
 
                       {!isSkipped && item.file_path && (
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
                           <span className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-on-accent shadow-lg">
                             {item.media_type === "image" ? (
                               <Eye className="h-4 w-4" />
@@ -1243,6 +1391,30 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                       >
                         {isSkipped ? "skipped" : item.extension || item.media_type}
                       </span>
+                      <button
+                        type="button"
+                        onMouseDown={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleItemSelection(entryKey, e.shiftKey);
+                        }}
+                        aria-label={isSelected ? "Deselect item" : "Select item"}
+                        aria-pressed={isSelected}
+                        title="Click to select, Shift+Click for range selection"
+                        className={`absolute right-1.5 top-1.5 z-10 rounded p-1 text-white/90 transition-colors ${
+                          isSelected
+                            ? "bg-accent text-on-accent shadow"
+                            : "bg-black/75 hover:bg-accent hover:text-on-accent"
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="h-3.5 w-3.5" />
+                        ) : (
+                          <Square className="h-3.5 w-3.5" />
+                        )}
+                      </button>
                       {!isSkipped && item.size_bytes != null && (
                         <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-white/90">
                           {formatBytes(item.size_bytes)}
@@ -1401,6 +1573,65 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
               >
                 {busyKey === deleteTarget.identity && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>Delete File</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Selected Confirmation Modal */}
+      {bulkDeleteOpen && selectedEntries.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (busyKey !== "bulk-delete") setBulkDeleteOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md space-y-4 rounded-2xl border border-red-500/30 bg-page p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-ink">
+              Delete {selectedEntries.length} Selected {selectedEntries.length === 1 ? "Item" : "Items"}?
+            </h3>
+            <div className="space-y-1.5 font-mono text-xs text-muted">
+              {selectedDownloadedEntries.length > 0 && (
+                <p>
+                  <span className="font-semibold text-ink">
+                    {selectedDownloadedEntries.length}
+                  </span>{" "}
+                  downloaded {selectedDownloadedEntries.length === 1 ? "file" : "files"} will be
+                  permanently deleted from disk and removed from{" "}
+                  <span className="text-ink">xakumedia-library.json</span>.
+                </p>
+              )}
+              {selectedSkippedEntries.length > 0 && (
+                <p>
+                  <span className="font-semibold text-ink">
+                    {selectedSkippedEntries.length}
+                  </span>{" "}
+                  skipped {selectedSkippedEntries.length === 1 ? "entry" : "entries"} will be
+                  removed from <span className="text-ink">xakumedia-library.json</span>.
+                </p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(false)}
+                disabled={busyKey === "bulk-delete"}
+                className="rounded-xl bg-raised px-4 py-2 font-mono text-xs text-ink/80 hover:text-ink disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmBulkDelete()}
+                disabled={busyKey === "bulk-delete"}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 font-mono text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {busyKey === "bulk-delete" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Delete ({selectedEntries.length})</span>
               </button>
             </div>
           </div>

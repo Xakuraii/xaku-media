@@ -1377,6 +1377,89 @@ class RpcDispatcher:
                 pass
             return {"deleted": deleted, "file_path": str(target)}
 
+        def delete_library_files_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from pathlib import Path
+
+            from ..core.config import default_config
+            from ..db import default_repository
+            from ..db.connection import get_db_session
+            from ..downloader.library import remove_files, unskip_entry_by_id
+            from ..utils.paths import validate_destination_path
+
+            raw_paths = params.get("file_paths") or []
+            raw_skipped = params.get("skipped_entries") or []
+            raw_identities = params.get("file_identities") or []
+            if (
+                not isinstance(raw_paths, list)
+                or not isinstance(raw_skipped, list)
+                or not isinstance(raw_identities, list)
+            ):
+                raise TypeError(
+                    "Parameters 'file_paths', 'skipped_entries', and 'file_identities' "
+                    "must be lists."
+                )
+
+            validated_targets: list[Path] = []
+            deleted_files = 0
+            for raw_p in raw_paths:
+                if not raw_p or not isinstance(raw_p, str):
+                    continue
+                target = validate_destination_path(Path(raw_p), default_config.download_dir)
+                if target.exists() and target.is_file():
+                    target.unlink()
+                    deleted_files += 1
+                validated_targets.append(target)
+
+            identities_by_dir: dict[Path, set[str]] = {}
+            for entry in raw_identities:
+                if not isinstance(entry, dict):
+                    continue
+                folder_str = entry.get("folder_path")
+                identity = entry.get("identity")
+                if not folder_str or not identity:
+                    continue
+                folder = validate_destination_path(
+                    Path(str(folder_str)), default_config.download_dir
+                )
+                identities_by_dir.setdefault(folder, set()).add(str(identity))
+
+            manifest_removed = (
+                remove_files(validated_targets, identities_by_dir=identities_by_dir)
+                if (validated_targets or identities_by_dir)
+                else 0
+            )
+
+            if validated_targets:
+                repo = self.repository or default_repository
+                try:
+                    with get_db_session(repo.db_path) as conn:
+                        conn.executemany(
+                            "DELETE FROM download_tasks WHERE destination_path = ?",
+                            [(str(t),) for t in validated_targets],
+                        )
+                except Exception:
+                    pass
+
+            skipped_removed = 0
+            for entry in raw_skipped:
+                if not isinstance(entry, dict):
+                    continue
+                folder_str = entry.get("folder_path")
+                identity = entry.get("identity")
+                if not folder_str or not identity:
+                    continue
+                folder = validate_destination_path(
+                    Path(str(folder_str)), default_config.download_dir
+                )
+                if unskip_entry_by_id(folder, str(identity)):
+                    skipped_removed += 1
+
+            return {
+                "deleted_files": deleted_files,
+                "manifest_removed": manifest_removed,
+                "skipped_removed": skipped_removed,
+            }
+
         def unskip_library_entry_handler(params: dict[str, Any]) -> dict[str, Any]:
             from pathlib import Path
 
@@ -1504,6 +1587,7 @@ class RpcDispatcher:
         self.register("import_database_backup", import_database_backup_handler)
         self.register("scan_download_library", scan_download_library_handler)
         self.register("delete_library_file", delete_library_file_handler)
+        self.register("delete_library_files", delete_library_files_handler)
         self.register("unskip_library_entry", unskip_library_entry_handler)
         self.register("delete_library_user_folder", delete_library_user_folder_handler)
         self.register("merge_library_user_folders", merge_library_user_folders_handler)

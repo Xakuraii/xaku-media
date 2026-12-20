@@ -745,6 +745,24 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
+    "python:deleteLibraryFiles",
+    async (
+      _event,
+      filePaths: string[],
+      skippedEntries?: Array<{ folder_path: string; identity: string }>,
+      fileIdentities?: Array<{ folder_path: string; identity: string }>
+    ) => {
+      const res = await pythonBridge.sendRequest("delete_library_files", {
+        file_paths: filePaths,
+        skipped_entries: skippedEntries || [],
+        file_identities: fileIdentities || [],
+      });
+      notifyLibraryChanged();
+      return res;
+    }
+  );
+
+  ipcMain.handle(
     "python:unskipLibraryEntry",
     async (_event, folderPath: string, identity: string) => {
       const res = await pythonBridge.sendRequest("unskip_library_entry", {

@@ -323,3 +323,40 @@ export function resolveLibraryUserAvatar(
     label: matched ? decodePercentText(matched.title) : user.name,
   };
 }
+
+/**
+ * Stable unique selection key for a Download Library entry card.
+ */
+export function libraryEntryKey(folderPath: string, item: LibraryEntryItem): string {
+  return `${folderPath}:${item.identity}:${item.filename || ""}`;
+}
+
+/**
+ * Toggle one item or select a contiguous Shift+Click range across ``orderedKeys``.
+ */
+export function applyShiftRangeSelection(
+  orderedKeys: string[],
+  current: Set<string>,
+  anchorKey: string | null,
+  clickedKey: string,
+  shiftKey: boolean
+): { next: Set<string>; anchor: string } {
+  const next = new Set(current);
+  if (shiftKey && anchorKey && orderedKeys.includes(anchorKey)) {
+    const startIdx = orderedKeys.indexOf(anchorKey);
+    const endIdx = orderedKeys.indexOf(clickedKey);
+    if (startIdx !== -1 && endIdx !== -1) {
+      const [lo, hi] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+      for (let i = lo; i <= hi; i++) {
+        next.add(orderedKeys[i]);
+      }
+      return { next, anchor: anchorKey };
+    }
+  }
+  if (next.has(clickedKey)) {
+    next.delete(clickedKey);
+  } else {
+    next.add(clickedKey);
+  }
+  return { next, anchor: clickedKey };
+}

@@ -1129,21 +1129,57 @@ def collect_manifest_settled_for_source(
 
 def remove_file(file_path: Path | str) -> bool:
     """Forget a file's manifest entry after its media file is deleted."""
-    path = Path(file_path)
-    removed = False
-    with _dir_lock(path.parent):
-        data = load_manifest(path.parent)
-        stale = [
-            identity
-            for identity, entry in data["items"].items()
-            if isinstance(entry, dict) and entry.get("filename") == path.name
-        ]
-        for identity in stale:
-            data["items"].pop(identity, None)
-            removed = True
-        if removed:
-            _write_manifest(path.parent, data)
-    return removed
+    return remove_files([file_path]) > 0
+
+
+def remove_files(
+    file_paths: Iterable[Path | str],
+    identities_by_dir: dict[Path, set[str]] | None = None,
+) -> int:
+    """Remove manifest entries for multiple deleted files, writing each folder JSON once.
+
+    Matches entries by case-insensitive ``filename`` and optional ``identity``
+    keys so no stale record remains in ``xakumedia-library.json``.
+    """
+    by_dir: dict[Path, set[str]] = {}
+    for raw in file_paths:
+        path = Path(raw)
+        if not path.name:
+            continue
+        by_dir.setdefault(path.parent, set()).add(path.name.lower())
+
+    extra_ids: dict[Path, set[str]] = {}
+    if identities_by_dir:
+        for folder, ids in identities_by_dir.items():
+            if ids:
+                extra_ids.setdefault(Path(folder), set()).update(ids)
+
+    all_dirs = set(by_dir.keys()) | set(extra_ids.keys())
+    total_removed = 0
+    for directory in all_dirs:
+        names_lower = by_dir.get(directory, set())
+        target_ids = extra_ids.get(directory, set())
+        with _dir_lock(directory):
+            data = load_manifest(directory)
+            raw_items = data.get("items")
+            if not isinstance(raw_items, dict) or not raw_items:
+                continue
+            stale = [
+                identity
+                for identity, entry in raw_items.items()
+                if identity in target_ids
+                or (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("filename"), str)
+                    and entry["filename"].lower() in names_lower
+                )
+            ]
+            for identity in stale:
+                raw_items.pop(identity, None)
+            if stale:
+                _write_manifest(directory, data)
+                total_removed += len(stale)
+    return total_removed
 
 
 def apply_renames(renamed: Iterable[tuple[Path, Path]]) -> None:
@@ -1897,6 +1933,7 @@ __all__ = [
     "record_downloads_batch",
     "record_skipped",
     "remove_file",
+    "remove_files",
     "scan_download_library",
     "status_for",
     "unskip_entry_by_id",
