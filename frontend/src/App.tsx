@@ -304,9 +304,20 @@ export const App: React.FC = () => {
     const chosen = chooseFormat(item, preferredResolution);
 
     if (withUrls.length > 0) {
+      const isProgressiveVideoFallback = (f: typeof withUrls[number]): boolean => {
+        if (f.requires_merge) return false;
+        const container = (f.container || "").toLowerCase();
+        if (!["mp4", "webm", "mov", "m4v", "ogv"].includes(container)) return false;
+        if (/audio/i.test(f.format_id || "") || /audio\s*only/i.test(f.resolution || "")) {
+          return false;
+        }
+        const vc = (f.video_codec || "").trim().toLowerCase();
+        const ac = (f.audio_codec || "").trim().toLowerCase();
+        return !vc && (!ac || ac !== "none");
+      };
       const hasVideoCodec = (f: typeof withUrls[number]): boolean => {
         const vc = (f.video_codec || "").trim().toLowerCase();
-        return Boolean(vc && vc !== "none");
+        return Boolean(vc && vc !== "none") || isProgressiveVideoFallback(f);
       };
       const isDirectVideoUrl = (f: typeof withUrls[number]): boolean =>
         !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url || "");
@@ -3391,6 +3402,9 @@ export const App: React.FC = () => {
                           src={previewModal.mediaItem.thumbnail_url}
                           alt={previewModal.mediaItem.title || "Video thumbnail"}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="mx-auto max-h-48 rounded-lg object-contain border border-white/10"
                         />
                       )}
@@ -3423,8 +3437,12 @@ export const App: React.FC = () => {
                           : previewModal.mediaItem.available_formats?.find(
                               (f) =>
                                 f.url &&
-                                f.video_codec &&
-                                f.video_codec.toLowerCase() !== "none" &&
+                                ((f.video_codec && f.video_codec.toLowerCase() !== "none") ||
+                                  (!f.requires_merge &&
+                                    ["mp4", "webm", "mov", "m4v", "ogv"].includes(
+                                      (f.container || "").toLowerCase()
+                                    ) &&
+                                    !/audio/i.test(f.format_id || ""))) &&
                                 !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url)
                             )?.url ||
                             previewModal.mediaItem.original_url)

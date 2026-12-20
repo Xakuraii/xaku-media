@@ -297,3 +297,49 @@ def test_youtube_international_handle_decoding_and_audio_preference() -> None:
     audio = dm._best_audio_format(item, target_container="mp4")
     assert audio is not None
     assert audio.format_id == "251"
+
+
+def test_normalize_formats_keeps_progressive_mp4_with_unknown_codecs() -> None:
+    """Progressive HTTPS MP4s with vcodec=None/acodec=None (e.g. Pornhub) must be kept over HLS."""
+    raw = [
+        {
+            "format_id": "sb0",
+            "ext": "mhtml",
+            "protocol": "mhtml",
+            "vcodec": None,
+            "acodec": None,
+            "url": "https://cdn.example.com/storyboard.mhtml",
+        },
+        {
+            "format_id": "720p",
+            "ext": "mp4",
+            "protocol": "https",
+            "height": 720,
+            "vcodec": None,
+            "acodec": None,
+            "url": "https://cdn.example.com/720p.mp4",
+        },
+        {
+            "format_id": "hls-1739",
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "height": 720,
+            "width": 1280,
+            "vcodec": "avc1.64001f",
+            "acodec": "mp4a.40.2",
+            "url": "https://cdn.example.com/hls/720p/index.m3u8",
+        },
+        {
+            "format_id": "1080p",
+            "ext": "mp4",
+            "protocol": "https",
+            "height": 1080,
+            "vcodec": None,
+            "acodec": None,
+            "url": "https://cdn.example.com/1080p.mp4",
+        },
+    ]
+
+    formats = normalize_formats(raw)
+    assert [f.format_id for f in formats] == ["1080p", "720p"]
+    assert all(f.is_direct_stream and not f.requires_merge for f in formats)

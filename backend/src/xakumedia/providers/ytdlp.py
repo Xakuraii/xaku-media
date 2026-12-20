@@ -1913,7 +1913,18 @@ class YtDlpProvider(BaseProvider):
             info.get("formats", []), info.get("http_headers")
         )
         page_url = info.get("webpage_url") or source_url
-        video_formats = [fmt for fmt in formats if fmt.video_codec]
+        video_formats = [
+            fmt
+            for fmt in formats
+            if fmt.video_codec
+            or (
+                fmt.is_direct_stream
+                and not fmt.audio_codec
+                and (fmt.container or "").lower()
+                in ("mp4", "webm", "mov", "m4v", "mkv", "flv", "ogv")
+                and "audio" not in (fmt.format_id or "").lower()
+            )
+        ]
 
         if is_tiktok(source_url) and not video_formats:
             # Photo-mode posts only expose their background audio to yt-dlp.
