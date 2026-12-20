@@ -4,8 +4,8 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Universal Web & Adult-Site Scanning: scan any public video site, multi-page image gallery, or HTML5/HLS webpage via GenericWebProvider and ~1,750+ dedicated yt-dlp extractors — automatically organized under Others/ while keeping Facebook, Instagram, TikTok, X & YouTube separate",
-    "Direct Progressive MP4 Previews: preserves direct HTTPS MP4 streams when codec metadata is omitted (fixing Pornhub and similar adult/generic video previews) with Range streaming through the secure Electron preview proxy",
+    "Universal Web Scanning: scan other public video sites, multi-page image galleries, or HTML5/HLS webpages via GenericWebProvider and ~1,750+ dedicated yt-dlp extractors — automatically organized under Others/ while keeping Facebook, Instagram, TikTok, X & YouTube separate",
+    "Direct Progressive MP4 Previews: preserves direct HTTPS MP4 streams when codec metadata is omitted (fixing third-party video previews) with Range streaming through the secure Electron preview proxy",
     "Album Subfolder Prompt & Persistent Routing: when scanning albums, playlists, carousels, or web galleries across all 5 main platforms and Others, choose Direct vs Album subfolder with its own Images/Videos and xakumedia-library.json — remembered across rescans and portable backups",
     "Download Library Shift+Click Multi-Select & Live Rescan Sync: Scan-Media-style Shift+Click range selection, batch delete updating xakumedia-library.json by identity and filename, automatic download_tasks + settled cache purging so deleted files immediately return as New, and formatted Markdown release notes in the Update popup",
     "Built on Smart Collections local Rust + FFmpeg deduplication, NTFS hard links, nested collection folders, Chrome TLS impersonation, and cross-device JSON backup & restore",
