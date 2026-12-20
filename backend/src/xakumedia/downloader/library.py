@@ -1135,12 +1135,17 @@ def remove_file(file_path: Path | str) -> bool:
 def remove_files(
     file_paths: Iterable[Path | str],
     identities_by_dir: dict[Path, set[str]] | None = None,
+    *,
+    removed_entries_out: list[dict[str, Any]] | None = None,
 ) -> int:
     """Remove manifest entries for multiple deleted files, writing each folder JSON once.
 
-    Matches entries by case-insensitive ``filename`` and optional ``identity``
-    keys so no stale record remains in ``xakumedia-library.json``.
+    Flushes queued manifest writes first so a pending write cannot resurrect a
+    deleted entry, and matches by both case-insensitive ``filename`` and
+    optional ``identity`` keys so no stale record remains in JSON.
     """
+    flush_manifest_writes()
+
     by_dir: dict[Path, set[str]] = {}
     for raw in file_paths:
         path = Path(raw)
@@ -1175,11 +1180,110 @@ def remove_files(
                 )
             ]
             for identity in stale:
-                raw_items.pop(identity, None)
+                entry = raw_items.pop(identity, None)
+                if removed_entries_out is not None and isinstance(entry, dict):
+                    removed_entries_out.append(entry)
             if stale:
                 _write_manifest(directory, data)
                 total_removed += len(stale)
     return total_removed
+
+
+def purge_deleted_db_records(
+    repository: Any,
+    target_paths: Iterable[Path | str] = (),
+    removed_entries: Iterable[dict[str, Any]] = (),
+) -> int:
+    """Remove completed ``download_tasks`` and settled cache rows for deleted media.
+
+    Ensures deleted files immediately show up as NEW again on subsequent scans
+    across all 5 main platforms and ``Others`` (including ``Only new`` and
+    Favorites rescans).
+    """
+    from ..db.connection import get_db_session
+    from ..scanning.favorite_cache import canonical_source_cache_key
+
+    norm_paths = {
+        str(Path(p)).replace("/", "\\").lower()
+        for p in target_paths
+        if p
+    }
+    orig_urls: set[str] = set()
+    settled_by_source: dict[str, set[str]] = {}
+    for entry in removed_entries:
+        if not isinstance(entry, dict):
+            continue
+        orig_u = entry.get("original_url")
+        if isinstance(orig_u, str) and orig_u.strip():
+            orig_urls.add(orig_u.strip())
+        src_u = entry.get("source_url")
+        if isinstance(src_u, str) and src_u.strip():
+            src_key = canonical_source_cache_key(src_u)
+            if src_key:
+                tokens = settled_by_source.setdefault(src_key, set())
+                for tok_key in (
+                    "post_id",
+                    "provider_media_id",
+                    "media_id",
+                    "original_url",
+                    "post_url",
+                ):
+                    tv = entry.get(tok_key)
+                    if isinstance(tv, str) and tv.strip():
+                        clean_tv = tv.strip()
+                        tokens.add(clean_tv)
+                        base_tv = _pid_base(clean_tv)
+                        if base_tv:
+                            tokens.add(base_tv)
+
+    if not norm_paths and not orig_urls and not settled_by_source:
+        return 0
+
+    removed_tasks = 0
+    try:
+        with get_db_session(repository.db_path) as conn:
+            # Also collect post_ids from media_items for any deleted original_url
+            for url in orig_urls:
+                for row in conn.execute(
+                    "SELECT source_url, post_id FROM media_items WHERE original_url = ?",
+                    (url,),
+                ).fetchall():
+                    r_src, r_pid = row[0], row[1]
+                    if r_src and r_pid:
+                        sk = canonical_source_cache_key(str(r_src))
+                        if sk:
+                            settled_by_source.setdefault(sk, set()).add(str(r_pid).strip())
+
+            for np in norm_paths:
+                cur = conn.execute(
+                    "DELETE FROM download_tasks "
+                    "WHERE LOWER(REPLACE(destination_path, '/', '\\')) = ?",
+                    (np,),
+                )
+                removed_tasks += max(cur.rowcount or 0, 0)
+
+            for url in orig_urls:
+                cur = conn.execute(
+                    "DELETE FROM download_tasks "
+                    "WHERE status = 'completed' "
+                    "  AND media_id IN (SELECT id FROM media_items WHERE original_url = ?)",
+                    (url,),
+                )
+                removed_tasks += max(cur.rowcount or 0, 0)
+
+            for src_key, tokens in settled_by_source.items():
+                if not tokens:
+                    continue
+                for tok in tokens:
+                    conn.execute(
+                        "DELETE FROM favorite_scan_cache "
+                        "WHERE source_key = ? AND state = 'settled' "
+                        "  AND (post_key = ? OR post_key LIKE ?)",
+                        (src_key, tok, f"%:{tok}"),
+                    )
+    except Exception as exc:
+        logger.debug("Could not purge DB records for deleted library media: %s", exc)
+    return removed_tasks
 
 
 def apply_renames(renamed: Iterable[tuple[Path, Path]]) -> None:
@@ -1598,23 +1702,34 @@ def delete_user_folder(
     target, _root, platform_name, user_name = _assert_user_folder(user_folder_path, base_dir)
     repo = repository or default_repository
 
-    prefix_norm = str(target).rstrip("\\/") + os.sep
-    prefix_fwd = target.as_posix().rstrip("/") + "/"
+    prefix_norm = str(target).rstrip("\\/").replace("/", "\\").lower() + "\\"
+    target_norm = str(target).rstrip("\\/").replace("/", "\\").lower()
+    manifest_entries: list[dict[str, Any]] = []
+    if target.is_dir():
+        for m_dir in _discover_manifest_dirs(target):
+            try:
+                raw_items = (load_manifest(m_dir).get("items") or {}).values()
+                manifest_entries.extend(e for e in raw_items if isinstance(e, dict))
+            except Exception:
+                pass
+
     removed_db = 0
     try:
         with get_db_session(repo.db_path) as conn:
             cursor = conn.execute(
                 """
                 DELETE FROM download_tasks
-                WHERE destination_path = ?
-                   OR destination_path LIKE ?
-                   OR destination_path LIKE ?
+                WHERE LOWER(REPLACE(destination_path, '/', '\\')) = ?
+                   OR LOWER(REPLACE(destination_path, '/', '\\')) LIKE ?
                 """,
-                (str(target), f"{prefix_norm}%", f"{prefix_fwd}%"),
+                (target_norm, f"{prefix_norm}%"),
             )
             removed_db = max(cursor.rowcount, 0)
     except Exception as exc:
         logger.debug("Could not prune download_tasks for deleted user folder %s: %s", target, exc)
+
+    if manifest_entries:
+        removed_db += purge_deleted_db_records(repo, (), manifest_entries)
 
     _invalidate_manifest_tree(target)
     deleted = False
@@ -1929,6 +2044,7 @@ __all__ = [
     "manifest_path",
     "media_identity",
     "merge_user_folders",
+    "purge_deleted_db_records",
     "record_download",
     "record_downloads_batch",
     "record_skipped",

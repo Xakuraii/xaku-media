@@ -1349,8 +1349,7 @@ class RpcDispatcher:
 
             from ..core.config import default_config
             from ..db import default_repository
-            from ..db.connection import get_db_session
-            from ..downloader.library import remove_file
+            from ..downloader.library import purge_deleted_db_records, remove_files
             from ..utils.paths import validate_destination_path
 
             file_path_str = params.get("file_path")
@@ -1364,17 +1363,11 @@ class RpcDispatcher:
             if target.exists() and target.is_file():
                 target.unlink()
                 deleted = True
-            remove_file(target)
+            removed_entries: list[dict[str, Any]] = []
+            remove_files([target], removed_entries_out=removed_entries)
 
             repo = self.repository or default_repository
-            try:
-                with get_db_session(repo.db_path) as conn:
-                    conn.execute(
-                        "DELETE FROM download_tasks WHERE destination_path = ?",
-                        (str(target),),
-                    )
-            except Exception:
-                pass
+            purge_deleted_db_records(repo, [target], removed_entries)
             return {"deleted": deleted, "file_path": str(target)}
 
         def delete_library_files_handler(params: dict[str, Any]) -> dict[str, Any]:
@@ -1382,8 +1375,11 @@ class RpcDispatcher:
 
             from ..core.config import default_config
             from ..db import default_repository
-            from ..db.connection import get_db_session
-            from ..downloader.library import remove_files, unskip_entry_by_id
+            from ..downloader.library import (
+                purge_deleted_db_records,
+                remove_files,
+                unskip_entry_by_id,
+            )
             from ..utils.paths import validate_destination_path
 
             raw_paths = params.get("file_paths") or []
@@ -1423,22 +1419,20 @@ class RpcDispatcher:
                 )
                 identities_by_dir.setdefault(folder, set()).add(str(identity))
 
+            removed_entries: list[dict[str, Any]] = []
             manifest_removed = (
-                remove_files(validated_targets, identities_by_dir=identities_by_dir)
+                remove_files(
+                    validated_targets,
+                    identities_by_dir=identities_by_dir,
+                    removed_entries_out=removed_entries,
+                )
                 if (validated_targets or identities_by_dir)
                 else 0
             )
 
-            if validated_targets:
+            if validated_targets or removed_entries:
                 repo = self.repository or default_repository
-                try:
-                    with get_db_session(repo.db_path) as conn:
-                        conn.executemany(
-                            "DELETE FROM download_tasks WHERE destination_path = ?",
-                            [(str(t),) for t in validated_targets],
-                        )
-                except Exception:
-                    pass
+                purge_deleted_db_records(repo, validated_targets, removed_entries)
 
             skipped_removed = 0
             for entry in raw_skipped:

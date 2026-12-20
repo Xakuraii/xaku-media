@@ -290,42 +290,19 @@ export function BulkScanView({
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [prefillUrl, onPrefillConsumed]);
 
-  const refreshDownloadedInFlightRef = useRef(false);
-  const refreshDownloadedPendingRef = useRef(false);
   const refreshDownloaded = useCallback(async () => {
-    if (refreshDownloadedInFlightRef.current) {
-      refreshDownloadedPendingRef.current = true;
-      return;
-    }
-    refreshDownloadedInFlightRef.current = true;
-    try {
-      const result = await window.api?.getDownloadTasks?.(undefined, 500);
-      const next = new Set<string>();
-      for (const task of result?.tasks || []) {
-        if (task.status !== "completed") continue;
-        const item = task.media_item;
-        if (!item) continue;
-        itemKeys(item).forEach((key) => next.add(key));
-      }
-      setCompletedTaskKeys(next);
-    } catch {
-      // Non-fatal; "select new" will just be conservative.
-    } finally {
-      refreshDownloadedInFlightRef.current = false;
-      if (refreshDownloadedPendingRef.current) {
-        refreshDownloadedPendingRef.current = false;
-        void refreshDownloaded();
-      }
-    }
+    // Live library_status on scanned items is the authoritative source of truth
+    // (derived straight from xakumedia-library.json on disk). Clearing the
+    // optimistic in-session completion overlay ensures deleted files never stay
+    // stuck with a stale "downloaded" badge from historical download_tasks rows.
+    setCompletedTaskKeys(new Set());
   }, []);
 
   useEffect(() => {
-    void refreshDownloaded();
     let libraryRefreshTimer: number | null = null;
     const offDownload = window.api?.onDownloadCompleted?.((completedTask) => {
       const item = completedTask?.media_item;
       if (!item) {
-        void refreshDownloaded();
         return;
       }
       markItemsStatus([item], "downloaded");
@@ -345,7 +322,7 @@ export function BulkScanView({
       libraryRefreshTimer = window.setTimeout(() => {
         libraryRefreshTimer = null;
         void refreshDownloaded();
-      }, 750);
+      }, 650);
     });
     return () => {
       if (libraryRefreshTimer !== null) {
@@ -911,7 +888,6 @@ export function BulkScanView({
         }.`
       );
       onDownloadStarted?.();
-      void refreshDownloaded();
       return true;
     } catch (err) {
       setError(explainDownloadFailure(err));

@@ -481,3 +481,115 @@ def test_delete_library_files_updates_json_manifests_and_keeps_others(
     remaining_items = load_manifest(img_dir)["items"]
     remaining_names = [e.get("filename") for e in remaining_items.values() if isinstance(e, dict)]
     assert remaining_names == [f3.name]
+
+
+def test_deleted_library_file_purges_download_tasks_and_settled_cache_so_rescan_is_new(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from xakumedia.core.config import default_config
+    from xakumedia.db.connection import get_db_session
+    from xakumedia.db.repository import MediaRepository
+    from xakumedia.downloader.library import annotate_items, record_download
+    from xakumedia.models.queue import DownloadTask, TaskStatus
+    from xakumedia.scanning.favorite_cache import canonical_source_cache_key
+    from xakumedia.server.dispatcher import RpcDispatcher
+    from xakumedia.server.protocol import JsonRpcRequest
+
+    dl_root = tmp_path / "dl"
+    monkeypatch.setattr(default_config, "download_dir", dl_root)
+
+    ig_dir = dl_root / "Instagram" / "creator" / "Images"
+    ig_dir.mkdir(parents=True)
+    f_del = ig_dir / "creator-img-1.jpg"
+    f_keep = ig_dir / "creator-img-2.jpg"
+    f_del.write_bytes(b"a")
+    f_keep.write_bytes(b"b")
+
+    src_url = "https://www.instagram.com/creator/"
+    it_del = _item(
+        provider="gallerydl",
+        media_type=MediaType.IMAGE,
+        extractor="instagram",
+        source_url=src_url,
+        author="creator",
+    ).model_copy(
+        update={
+            "id": "ig-1",
+            "post_id": "POST_DEL",
+            "original_url": "https://cdn.example.com/ig-1.jpg",
+        }
+    )
+    it_keep = it_del.model_copy(
+        update={
+            "id": "ig-2",
+            "post_id": "POST_KEEP",
+            "original_url": "https://cdn.example.com/ig-2.jpg",
+        }
+    )
+
+    record_download(it_del, f_del)
+    record_download(it_keep, f_keep)
+
+    repo = MediaRepository(db_path=tmp_path / "purge.db")
+    repo.save_media_item(it_del)
+    repo.save_media_item(it_keep)
+
+    # Simulate stored task path with forward slashes & different casing on Windows
+    task_del = DownloadTask(
+        id="t-del",
+        media_item=it_del,
+        status=TaskStatus.COMPLETED,
+        destination_path=str(f_del).replace("\\", "/").upper(),
+    )
+    task_keep = DownloadTask(
+        id="t-keep",
+        media_item=it_keep,
+        status=TaskStatus.COMPLETED,
+        destination_path=str(f_keep),
+    )
+    repo.save_download_task(task_del)
+    repo.save_download_task(task_keep)
+
+    src_key = canonical_source_cache_key(src_url)
+    with get_db_session(repo.db_path) as conn:
+        conn.execute(
+            "INSERT INTO favorite_scan_cache (source_key, provider, post_key, section, state) "
+            "VALUES (?, 'gallerydl', 'instagram:POST_DEL', '', 'settled')",
+            (src_key,),
+        )
+        conn.execute(
+            "INSERT INTO favorite_scan_cache (source_key, provider, post_key, section, state) "
+            "VALUES (?, 'gallerydl', 'instagram:POST_KEEP', '', 'settled')",
+            (src_key,),
+        )
+
+    dispatcher = RpcDispatcher(repository=repo)
+    resp = dispatcher.dispatch(
+        JsonRpcRequest(
+            id="del-ig",
+            method="delete_library_files",
+            params={
+                "file_paths": [str(f_del)],
+                "skipped_entries": [],
+            },
+        )
+    )
+    assert resp.error is None
+    assert not f_del.exists()
+    assert f_keep.exists()
+
+    # Re-annotating both items must mark deleted item as NEW (None) and keep sibling downloaded
+    it_del_fresh = it_del.model_copy(update={"library_status": None})
+    it_keep_fresh = it_keep.model_copy(update={"library_status": None})
+    annotate_items([it_del_fresh, it_keep_fresh])
+    assert it_del_fresh.library_status is None
+    assert it_keep_fresh.library_status == "downloaded"
+
+    with get_db_session(repo.db_path) as conn:
+        rem_tasks = [r[0] for r in conn.execute("SELECT id FROM download_tasks").fetchall()]
+        rem_cache = [
+            r[0] for r in conn.execute("SELECT post_key FROM favorite_scan_cache").fetchall()
+        ]
+    assert rem_tasks == ["t-keep"]
+    assert rem_cache == ["instagram:POST_KEEP"]
