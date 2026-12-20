@@ -9,19 +9,19 @@
 
 ## 1. Executive Summary
 
-**XakuMedia v2.4.0** expands discovery to **any public website** (including adult video sites and multi-page image galleries under `Others/`), restores **direct progressive MP4 previews** (including Pornhub), adds **persistent Album Subfolder routing** across all 5 main platforms and `Others`, upgrades **Download Library** with Scan-Media-style `Shift+Click` multi-select and live rescan sync after deletion, and renders **formatted Markdown release notes** inside the desktop Update popup.
+**XakuMedia v2.4.0** expands discovery to **other public websites** (including video sites and multi-page image galleries under `Others/`), restores **direct progressive MP4 previews**, adds **persistent Album Subfolder routing** across all 5 main platforms and `Others`, upgrades **Download Library** with Scan-Media-style `Shift+Click` multi-select and live rescan sync after deletion, and renders **formatted Markdown release notes** inside the desktop Update popup.
 
 ---
 
 ## 2. What Changed in v2.4.0
 
-### Universal Public Website & Adult-Site Scanning (`providers/web.py`, `providers/platforms/other.py`, `providers/ytdlp.py`)
-- Added **`GenericWebProvider`** / **`OtherWebProvider`** and cached **`has_dedicated_ytdlp_extractor()`** matching (~1,750+ dedicated `yt-dlp` extractors including adult video sites), fixing `"No provider supports this URL"` and `UrlCategory.GALLERY` errors.
+### Universal Public Website Scanning (`providers/web.py`, `providers/platforms/other.py`, `providers/ytdlp.py`)
+- Added **`GenericWebProvider`** / **`OtherWebProvider`** and cached **`has_dedicated_ytdlp_extractor()`** matching (~1,750+ dedicated `yt-dlp` extractors for other websites), fixing `"No provider supports this URL"` and `UrlCategory.GALLERY` errors.
 - Supports multi-page image galleries (preferring focused post/gallery containers over related thumbnails), full-resolution `<a href>` upgrades, HTML5 `<video>`/`<source>`, inline stream URLs, and quiet `yt-dlp` iframe/embed probing.
 - Keeps the **5 main platforms** (`Facebook`, `Instagram`, `Tiktok`, `X`, `Youtube`) strictly separated and routes all other websites cleanly to **`Others/`**, while preserving SSRF checks and raising `PrivateMediaError` on HTTP 401/403 or CAPTCHA gates.
 
 ### Direct Progressive MP4 Previews (`extractors/video.py`, `providers/ytdlp.py`, `App.tsx`, `bulk-scan/utils.ts`)
-- Fixed `normalize_formats()` so direct progressive HTTPS MP4 streams with omitted (`None`) codec metadata (such as Pornhub `1080p`/`720p`/`480p`/`240p`) are preserved ahead of HLS `.m3u8` playlists instead of being dropped.
+- Fixed `normalize_formats()` so direct progressive HTTPS MP4 streams with omitted (`None`) codec metadata (such as `1080p`/`720p`/`480p`/`240p` progressive streams on other video sites) are preserved ahead of HLS `.m3u8` playlists instead of being dropped.
 - Updated `chooseFormat()`, `pickPlayableRemoteCandidates()`, and the `<video>` preview modal to play progressive MP4s via Electron's header-forwarding `media-loader://remote/...` proxy with Range seeking, and added `onError` hiding for broken fallback poster images.
 
 ### Album Subfolder Prompt & Persistent Routing (`AlbumDestinationModal.tsx`, `downloader/layout.py`, `db/repository.py`, `db/backup.py`)
