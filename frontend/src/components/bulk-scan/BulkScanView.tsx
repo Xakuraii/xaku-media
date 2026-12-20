@@ -5,7 +5,13 @@ import type {
   SavedSourceRecord,
   ScanOptionsPayload,
   ScanPost,
+  SourceAlbumRule,
 } from "../../../../desktop/shared/types";
+import {
+  AlbumDestinationModal,
+  type AlbumDestinationDecision,
+  type AlbumDestinationPromptEntry,
+} from "./AlbumDestinationModal";
 import { JobStatusList } from "./JobStatusList";
 import { PostBrowser } from "./PostBrowser";
 import { ScanErrorPanel } from "./ScanErrorPanel";
@@ -24,13 +30,17 @@ import {
 } from "./selectionUtils";
 import { useScanSelection } from "./useScanSelection";
 import {
+  canonicalAlbumKey,
   chooseFormat,
   countPosts,
   decodePercentText,
   filterPosts,
   formatScanSourceLabel,
+  isAlbumSourceUrl,
   orderItemsOldestFirst,
   parseUrls,
+  platformLabelForUrl,
+  suggestAlbumFolderName,
 } from "./utils";
 
 /**
@@ -237,7 +247,28 @@ export function BulkScanView({
   const [preferredResolution, setPreferredResolution] = useState<string>("1080p");
   const [refreshingStats, setRefreshingStats] = useState<boolean>(false);
   const [savingUrls, setSavingUrls] = useState<Set<string>>(new Set());
+  const [sourceAlbumRules, setSourceAlbumRules] = useState<Record<string, SourceAlbumRule>>({});
+  const [albumPrompt, setAlbumPrompt] = useState<{
+    entries: AlbumDestinationPromptEntry[];
+    items: DiscoveredMediaItem[];
+    skippedExcluded: number;
+    clearOnConfirm: boolean;
+  } | null>(null);
+  const [savingAlbumRules, setSavingAlbumRules] = useState<boolean>(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await window.api?.getSourceAlbumRules?.();
+        if (res?.rules && typeof res.rules === "object") {
+          setSourceAlbumRules(res.rules);
+        }
+      } catch {
+        // ignore if unavailable
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -832,7 +863,68 @@ export function BulkScanView({
     }
   };
 
-  const queueDownloadItems = async (items: DiscoveredMediaItem[]): Promise<boolean> => {
+  const applyAlbumRulesToItems = useCallback(
+    (
+      items: DiscoveredMediaItem[],
+      rulesOverride?: Record<string, SourceAlbumRule>
+    ): DiscoveredMediaItem[] => {
+      const rules = rulesOverride ?? sourceAlbumRules;
+      return items.map((item) => {
+        if (item.metadata_extra?.album_folder) return item;
+        const key = canonicalAlbumKey(item.source_url || "");
+        const rule = key ? rules[key] : undefined;
+        if (rule && rule.mode === "album" && rule.name) {
+          return {
+            ...item,
+            metadata_extra: {
+              ...(item.metadata_extra || {}),
+              album_folder: rule.name,
+            },
+          };
+        }
+        return item;
+      });
+    },
+    [sourceAlbumRules]
+  );
+
+  const enqueueResolvedItems = async (
+    activeItems: DiscoveredMediaItem[],
+    skippedExcluded: number,
+    rulesOverride?: Record<string, SourceAlbumRule>
+  ): Promise<boolean> => {
+    if (!window.api?.startBatchDownload) return false;
+    setDownloading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const routedItems = applyAlbumRulesToItems(activeItems, rulesOverride);
+      const orderedItems = orderItemsOldestFirst(routedItems);
+      const payload = orderedItems.map((item) => ({
+        media_item: item,
+        selected_format: chooseFormat(item, preferredResolution),
+      }));
+      const result = await window.api.startBatchDownload(payload);
+      setNotice(
+        `Queued ${result.tasks.length} download${result.tasks.length === 1 ? "" : "s"}${
+          skippedExcluded > 0 ? ` (${skippedExcluded} skipped excluded)` : ""
+        }.`
+      );
+      onDownloadStarted?.();
+      void refreshDownloaded();
+      return true;
+    } catch (err) {
+      setError(explainDownloadFailure(err));
+      return false;
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const queueDownloadItems = async (
+    items: DiscoveredMediaItem[],
+    clearOnConfirm = false
+  ): Promise<boolean> => {
     if (!window.api?.startBatchDownload) {
       setError({
         title: "Downloader unavailable",
@@ -866,35 +958,90 @@ export function BulkScanView({
       return false;
     }
 
-    setDownloading(true);
-    setError(null);
-    setNotice(null);
+    // Check if any album/gallery/playlist sources do not yet have a saved folder choice.
+    const unconfiguredByKey = new Map<string, AlbumDestinationPromptEntry>();
+    if (window.api?.setSourceAlbumRule) {
+      const itemsBySource = new Map<string, DiscoveredMediaItem[]>();
+      for (const item of activeItems) {
+        const srcUrl = (item.source_url || "").trim();
+        if (!srcUrl) continue;
+        const list = itemsBySource.get(srcUrl) || [];
+        list.push(item);
+        itemsBySource.set(srcUrl, list);
+      }
+
+      for (const [srcUrl, srcItems] of itemsBySource.entries()) {
+        if (srcItems.every((it) => Boolean(it.metadata_extra?.album_folder))) continue;
+        if (!isAlbumSourceUrl(srcUrl, srcItems)) continue;
+        const key = canonicalAlbumKey(srcUrl);
+        if (!key || sourceAlbumRules[key]) continue;
+        const existing = unconfiguredByKey.get(key);
+        const countToAdd = srcItems.filter((it) => !it.metadata_extra?.album_folder).length;
+        if (existing) {
+          existing.itemCount += countToAdd;
+        } else {
+          const postTitle = allPosts.find((p) => p.source_url === srcUrl)?.title;
+          unconfiguredByKey.set(key, {
+            key,
+            sourceUrl: srcUrl,
+            platformLabel: platformLabelForUrl(srcUrl),
+            userLabel: srcItems[0]?.author || "media",
+            suggestedName: suggestAlbumFolderName(srcUrl, postTitle),
+            itemCount: countToAdd,
+          });
+        }
+      }
+    }
+
+    if (unconfiguredByKey.size > 0) {
+      setAlbumPrompt({
+        entries: Array.from(unconfiguredByKey.values()),
+        items: activeItems,
+        skippedExcluded,
+        clearOnConfirm,
+      });
+      return false;
+    }
+
+    return enqueueResolvedItems(activeItems, skippedExcluded);
+  };
+
+  const handleConfirmAlbumPrompt = async (decisions: AlbumDestinationDecision[]) => {
+    if (!albumPrompt) return;
+    setSavingAlbumRules(true);
     try {
-      const orderedItems = orderItemsOldestFirst(activeItems);
-      const payload = orderedItems.map((item) => ({
-        media_item: item,
-        selected_format: chooseFormat(item, preferredResolution),
-      }));
-      const result = await window.api.startBatchDownload(payload);
-      setNotice(
-        `Queued ${result.tasks.length} download${result.tasks.length === 1 ? "" : "s"}${
-          skippedExcluded > 0 ? ` (${skippedExcluded} skipped excluded)` : ""
-        }.`
+      const updatedRules: Record<string, SourceAlbumRule> = { ...sourceAlbumRules };
+      for (const d of decisions) {
+        const res = await window.api?.setSourceAlbumRule?.(
+          d.sourceUrl,
+          d.mode,
+          d.mode === "album" ? d.name : undefined
+        );
+        const savedKey = res?.key || d.key;
+        updatedRules[savedKey] = res?.rule ?? { mode: d.mode, name: d.name };
+        updatedRules[d.key] = updatedRules[savedKey];
+      }
+      setSourceAlbumRules(updatedRules);
+      const pending = albumPrompt;
+      setAlbumPrompt(null);
+      const queued = await enqueueResolvedItems(
+        pending.items,
+        pending.skippedExcluded,
+        updatedRules
       );
-      onDownloadStarted?.();
-      void refreshDownloaded();
-      return true;
+      if (queued && pending.clearOnConfirm) {
+        clearSelection();
+      }
     } catch (err) {
       setError(explainDownloadFailure(err));
-      return false;
     } finally {
-      setDownloading(false);
+      setSavingAlbumRules(false);
     }
   };
 
   const downloadSelected = async () => {
     if (selectedItems.length === 0) return;
-    const queued = await queueDownloadItems(selectedItems);
+    const queued = await queueDownloadItems(selectedItems, true);
     if (queued) clearSelection();
   };
 
@@ -913,7 +1060,8 @@ export function BulkScanView({
     setError(null);
     setNotice(null);
     try {
-      const result = await window.api.skipMediaItems(selectedItems);
+      const routedToSkip = applyAlbumRulesToItems(selectedItems);
+      const result = await window.api.skipMediaItems(routedToSkip);
       markItemsStatus(selectedItems, "skipped");
       setNotice(
         `Skipped ${result.count} item${result.count === 1 ? "" : "s"}; they will not show as new again.`
@@ -936,7 +1084,8 @@ export function BulkScanView({
     setError(null);
     setNotice(null);
     try {
-      const result = await window.api.unskipMediaItems(toUnskip);
+      const routedToUnskip = applyAlbumRulesToItems(toUnskip);
+      const result = await window.api.unskipMediaItems(routedToUnskip);
       markItemsStatus(toUnskip, null);
       setNotice(
         `Restored ${result.count} item${result.count === 1 ? "" : "s"} as new.`
@@ -951,15 +1100,16 @@ export function BulkScanView({
 
   const toggleSingleSkip = async (item: DiscoveredMediaItem): Promise<boolean> => {
     const currentlySkipped = isItemSkipped(item, skipped);
+    const routed = applyAlbumRulesToItems([item]);
     if (currentlySkipped) {
       if (!window.api?.unskipMediaItems) return false;
-      await window.api.unskipMediaItems([item]);
+      await window.api.unskipMediaItems(routed);
       markItemsStatus([item], null);
       setNotice("Restored item as new.");
       return false;
     }
     if (!window.api?.skipMediaItems) return false;
-    await window.api.skipMediaItems([item]);
+    await window.api.skipMediaItems(routed);
     markItemsStatus([item], "skipped");
     setNotice("Marked item as skipped; it will not show as new again.");
     return true;
@@ -1233,6 +1383,14 @@ export function BulkScanView({
             If a site returns nothing, the error card explains whether cookies are required.
           </p>
         </div>
+      )}
+      {albumPrompt && (
+        <AlbumDestinationModal
+          entries={albumPrompt.entries}
+          busy={savingAlbumRules}
+          onCancel={() => setAlbumPrompt(null)}
+          onConfirm={(decisions) => void handleConfirmAlbumPrompt(decisions)}
+        />
       )}
     </div>
   );

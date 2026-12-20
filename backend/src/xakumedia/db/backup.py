@@ -53,6 +53,7 @@ PORTABLE_PREFERENCE_KEYS: frozenset[str] = frozenset(
         "auto_skip_downloaded",
         "only_new_default",
         "language",
+        "source_album_rules",
     }
 )
 

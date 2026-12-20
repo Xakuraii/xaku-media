@@ -506,6 +506,20 @@ export interface BatchDownloadItemParam {
   destination_path?: string | null;
 }
 
+export interface SourceAlbumRule {
+  mode: "direct" | "album";
+  name: string;
+}
+
+export interface SourceAlbumRulesResult {
+  rules: Record<string, SourceAlbumRule>;
+}
+
+export interface SetSourceAlbumRuleResult {
+  key: string;
+  rule: SourceAlbumRule | null;
+}
+
 export interface StartBatchDownloadResult {
   tasks: DownloadTaskRecord[];
   count: number;
@@ -1149,6 +1163,16 @@ export interface DesktopApi {
   onDownloadCompleted: (
     callback: (task: DownloadTaskRecord) => void
   ) => () => void;
+
+  /**
+   * Persist or clear an album destination rule for a gallery/album source URL.
+   */
+  getSourceAlbumRules?: () => Promise<SourceAlbumRulesResult>;
+  setSourceAlbumRule?: (
+    sourceUrl: string,
+    mode: "direct" | "album" | "clear",
+    albumName?: string
+  ) => Promise<SetSourceAlbumRuleResult>;
 
   /**
    * Start bulk batch download for multiple media items.

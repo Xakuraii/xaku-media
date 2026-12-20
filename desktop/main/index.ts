@@ -804,6 +804,19 @@ function registerIpcHandlers(): void {
     return pythonBridge.sendRequest("get_download_tasks", { status, limit });
   });
 
+  ipcMain.handle("python:getSourceAlbumRules", async () => {
+    return pythonBridge.sendRequest("get_source_album_rules", {});
+  });
+  ipcMain.handle(
+    "python:setSourceAlbumRule",
+    async (_event, sourceUrl: string, mode: string, albumName?: string) => {
+      return pythonBridge.sendRequest("set_source_album_rule", {
+        source_url: sourceUrl,
+        mode,
+        album_name: albumName,
+      });
+    }
+  );
   ipcMain.handle(
     "python:startBatchDownload",
     async (_event, items: any[], targetDir?: string) => {

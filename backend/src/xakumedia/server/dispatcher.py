@@ -323,6 +323,7 @@ class RpcDispatcher:
 
             posts = default_repository.get_scan_posts(scan_id)
             for post in posts:
+                default_repository.apply_source_album_rules(post.media_items)
                 annotate_items(post.media_items)
             return {"posts": [post.model_dump(mode="json") for post in posts]}
 
@@ -331,10 +332,12 @@ class RpcDispatcher:
             if not raw_items or not isinstance(raw_items, list):
                 raise TypeError("Parameter 'items' is required and must be a non-empty list.")
 
+            from ..db import default_repository
             from ..downloader.library import record_skipped
             from ..models.media import MediaItem
 
             items = [MediaItem.model_validate(item) for item in raw_items]
+            default_repository.apply_source_album_rules(items)
             identities = record_skipped(items)
             return {
                 "count": len(items),
@@ -347,10 +350,12 @@ class RpcDispatcher:
             if not raw_items or not isinstance(raw_items, list):
                 raise TypeError("Parameter 'items' is required and must be a non-empty list.")
 
+            from ..db import default_repository
             from ..downloader.library import unskip_items
             from ..models.media import MediaItem
 
             items = [MediaItem.model_validate(item) for item in raw_items]
+            default_repository.apply_source_album_rules(items)
             identities = unskip_items(items)
             return {
                 "count": len(identities),
@@ -481,7 +486,28 @@ class RpcDispatcher:
             if not items or not isinstance(items, list):
                 raise TypeError("Parameter 'items' is required and must be a non-empty list.")
 
+            from ..db import default_repository
             from ..downloader import default_download_manager
+            from ..downloader.layout import album_rule_key
+
+            rules = default_repository.get_source_album_rules()
+            if rules:
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        continue
+                    m_raw = entry.get("media_item")
+                    if not isinstance(m_raw, dict):
+                        continue
+                    extra = m_raw.get("metadata_extra")
+                    if isinstance(extra, dict) and extra.get("album_folder"):
+                        continue
+                    src = str(m_raw.get("source_url") or "")
+                    rule = rules.get(album_rule_key(src)) if src else None
+                    if rule and rule.get("mode") == "album" and rule.get("name"):
+                        if not isinstance(extra, dict):
+                            extra = {}
+                            m_raw["metadata_extra"] = extra
+                        extra["album_folder"] = rule["name"]
 
             target_dir = params.get("target_dir")
             tasks = default_download_manager.start_batch_download(
@@ -492,6 +518,28 @@ class RpcDispatcher:
                 "tasks": [t.model_dump(mode="json") for t in tasks],
                 "count": len(tasks),
             }
+
+        def get_source_album_rules_handler(params: dict[str, Any]) -> dict[str, Any]:
+            from ..db import default_repository
+
+            return {"rules": default_repository.get_source_album_rules()}
+
+        def set_source_album_rule_handler(params: dict[str, Any]) -> dict[str, Any]:
+            source_url = params.get("source_url")
+            mode = params.get("mode")
+            album_name = params.get("album_name")
+            if not source_url or not isinstance(source_url, str):
+                raise TypeError("Parameter 'source_url' is required and must be a string.")
+            if not mode or not isinstance(mode, str):
+                raise TypeError("Parameter 'mode' is required and must be a string.")
+            from ..db import default_repository
+
+            key, rule = default_repository.set_source_album_rule(
+                source_url=source_url,
+                mode=mode,
+                album_name=str(album_name) if album_name is not None else None,
+            )
+            return {"key": key, "rule": rule}
 
         def pause_download_handler(params: dict[str, Any]) -> dict[str, Any]:
             task_id = params.get("task_id")
@@ -1388,6 +1436,8 @@ class RpcDispatcher:
         self.register("get_scan_posts", get_scan_posts_handler)
         self.register("skip_media_items", skip_media_items_handler)
         self.register("unskip_media_items", unskip_media_items_handler)
+        self.register("get_source_album_rules", get_source_album_rules_handler)
+        self.register("set_source_album_rule", set_source_album_rule_handler)
         self.register("get_library_stats", get_library_stats_handler)
         self.register("get_provider_capabilities", get_provider_capabilities_handler)
         self.register("save_media_item", save_media_item_handler)

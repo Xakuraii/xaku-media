@@ -2627,6 +2627,92 @@ class MediaRepository:
                 )
         return deleted
 
+    # =========================================================================
+    # Album Destination Rules (persisted per canonical source URL)
+    # =========================================================================
+
+    def get_source_album_rules(self) -> dict[str, dict[str, str]]:
+        """Return mapping of canonical source URL -> {'mode': 'direct'|'album', 'name': str}."""
+        raw = self.get_preference("source_album_rules", {})
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            mode = str(v.get("mode") or "").lower()
+            if mode not in ("direct", "album"):
+                continue
+            name = str(v.get("name") or "").strip() if mode == "album" else ""
+            out[k] = {"mode": mode, "name": name}
+        return out
+
+    def get_source_album_rule(self, source_url: str) -> dict[str, str] | None:
+        """Look up saved album destination rule for ``source_url``."""
+        from ..downloader.layout import album_rule_key
+
+        key = album_rule_key(source_url)
+        if not key:
+            return None
+        return self.get_source_album_rules().get(key)
+
+    def set_source_album_rule(
+        self,
+        source_url: str,
+        mode: str,
+        album_name: str | None = None,
+    ) -> tuple[str, dict[str, str] | None]:
+        """Persist or clear the album destination rule for ``source_url``."""
+        from ..downloader.layout import album_rule_key
+        from ..utils.naming import sanitize_username
+
+        key = album_rule_key(source_url)
+        if not key:
+            raise ValueError("A valid source URL is required.")
+        norm_mode = (mode or "").strip().lower()
+        rules = self.get_source_album_rules()
+
+        if norm_mode == "clear":
+            rules.pop(key, None)
+            self.set_preference("source_album_rules", rules)
+            return key, None
+        if norm_mode not in ("direct", "album"):
+            raise ValueError("Mode must be 'direct', 'album', or 'clear'.")
+
+        if norm_mode == "album":
+            safe_name = sanitize_username((album_name or "").strip(), fallback="")
+            if not safe_name or safe_name.lower() in ("images", "videos", "audio", "collections"):
+                raise ValueError("Please enter a valid album folder name.")
+            entry = {"mode": "album", "name": safe_name}
+        else:
+            entry = {"mode": "direct", "name": ""}
+
+        rules[key] = entry
+        self.set_preference("source_album_rules", rules)
+        return key, entry
+
+    def apply_source_album_rules(self, items: list[Any]) -> None:
+        """Attach saved ``album_folder`` metadata onto MediaItems when not already set."""
+        if not items:
+            return
+        rules = self.get_source_album_rules()
+        if not rules:
+            return
+        from ..downloader.layout import album_rule_key
+
+        for item in items:
+            extra = getattr(item, "metadata_extra", None)
+            if isinstance(extra, dict) and extra.get("album_folder"):
+                continue
+            src = getattr(item, "source_url", None) or ""
+            key = album_rule_key(src)
+            rule = rules.get(key) if key else None
+            if rule and rule.get("mode") == "album" and rule.get("name"):
+                if not isinstance(extra, dict):
+                    extra = {}
+                    item.metadata_extra = extra
+                extra["album_folder"] = rule["name"]
+
 
 # Default singleton instance bound to default_config.database_path
 default_repository = MediaRepository()

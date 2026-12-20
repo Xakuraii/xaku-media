@@ -272,3 +272,139 @@ def test_third_party_domains_with_focus_substrings_stay_in_others(tmp_path: Path
     )
     assert platform_folder(real_x) == "X"
 
+
+def test_album_subfolder_routing_separates_albums_and_persists_rules(tmp_path: Path) -> None:
+    from xakumedia.db.backup import _is_portable_pref_key
+    from xakumedia.db.repository import MediaRepository
+    from xakumedia.downloader.layout import album_folder, album_rule_key
+    from xakumedia.downloader.library import (
+        MANIFEST_FILENAME,
+        record_download,
+        scan_download_library,
+    )
+
+    assert _is_portable_pref_key("source_album_rules") is True
+
+    url_a = "https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos/"
+    url_b = "https://sexy.pixibb.com/dongeuran-party-256-photos/"
+    assert album_rule_key(url_a) != album_rule_key(url_b)
+
+    fb_a = "https://www.facebook.com/media/set/?set=a.111"
+    fb_b = "https://www.facebook.com/media/set/?set=a.222"
+    assert album_rule_key(fb_a) != album_rule_key(fb_b)
+
+    # All 5 main platforms support album subfolders & keep distinct keys per album/playlist
+    assert album_rule_key("https://www.facebook.com/permalink.php?story_fbid=101&id=9") != (
+        album_rule_key("https://www.facebook.com/permalink.php?story_fbid=202&id=9")
+    )
+    assert album_rule_key("https://www.youtube.com/playlist?list=PLAAA") != (
+        album_rule_key("https://www.youtube.com/playlist?list=PLBBB")
+    )
+    for plat_name, extractor_name, sample_url, sample_author, sample_album in (
+        ("Facebook", "facebook", fb_a, "fbuser", "Summer Album"),
+        ("Instagram", "instagram", "https://www.instagram.com/p/C123/", "iguser", "Lookbook"),
+        ("Tiktok", "tiktok", "https://www.tiktok.com/@tt/playlist/mix-123", "tt", "Dance Mix"),
+        ("X", "twitter", "https://x.com/i/lists/123456", "xuser", "Saved List"),
+        (
+            "Youtube",
+            "youtube",
+            "https://www.youtube.com/playlist?list=PL123",
+            "ytuser",
+            "Favorites",
+        ),
+    ):
+        it = _item(
+            provider="gallerydl",
+            media_type=MediaType.VIDEO,
+            extractor=extractor_name,
+            source_url=sample_url,
+            author=sample_author,
+        )
+        it.metadata_extra["album_folder"] = sample_album
+        assert destination_directory(it, tmp_path / "dl5") == (
+            tmp_path / "dl5" / plat_name / sample_author / sample_album / "Videos"
+        )
+
+    db_path = tmp_path / "test.db"
+    repo = MediaRepository(db_path=db_path)
+
+    _, rule_a = repo.set_source_album_rule(url_a, "album", "Arrest Restraint Set")
+    _, rule_b = repo.set_source_album_rule(url_b, "album", "Party 256 Set")
+    assert rule_a == {"mode": "album", "name": "Arrest Restraint Set"}
+    assert rule_b == {"mode": "album", "name": "Party 256 Set"}
+
+    item_a = _item(
+        provider="web",
+        media_type=MediaType.IMAGE,
+        extractor="web",
+        source_url=url_a,
+        author="pixibb.com",
+    )
+    item_b = _item(
+        provider="web",
+        media_type=MediaType.IMAGE,
+        extractor="web",
+        source_url=url_b,
+        author="pixibb.com",
+    )
+    item_vid = _item(
+        provider="web",
+        media_type=MediaType.VIDEO,
+        extractor="web",
+        source_url=url_a,
+        author="pixibb.com",
+    )
+    repo.apply_source_album_rules([item_a, item_b, item_vid])
+
+    assert album_folder(item_a) == "Arrest Restraint Set"
+    assert album_folder(item_b) == "Party 256 Set"
+
+    dl_root = tmp_path / "downloads"
+    dir_a = destination_directory(item_a, dl_root)
+    dir_b = destination_directory(item_b, dl_root)
+    dir_vid = destination_directory(item_vid, dl_root)
+
+    assert dir_a == dl_root / "Others" / "pixibb.com" / "Arrest Restraint Set" / "Images"
+    assert dir_b == dl_root / "Others" / "pixibb.com" / "Party 256 Set" / "Images"
+    assert dir_vid == dl_root / "Others" / "pixibb.com" / "Arrest Restraint Set" / "Videos"
+
+    # Each album subfolder receives its own JSON manifest and is discovered by library scan
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    file_a = dir_a / "pixibb.com-img-1.jpg"
+    file_b = dir_b / "pixibb.com-img-1.jpg"
+    file_a.write_bytes(b"img-a")
+    file_b.write_bytes(b"img-b")
+    record_download(item_a, file_a)
+    record_download(item_b, file_b)
+
+    assert (dir_a / MANIFEST_FILENAME).is_file()
+    assert (dir_b / MANIFEST_FILENAME).is_file()
+
+    lib = scan_download_library(dl_root, include_items=False)
+    others = next(p for p in lib["platforms"] if p["name"] == "Others")
+    user = next(u for u in others["users"] if u["name"] == "pixibb.com")
+    folder_names = sorted(f["name"] for f in user["folders"])
+    assert folder_names == ["Arrest Restraint Set/Images", "Party 256 Set/Images"]
+
+    # Reserved names are rejected safely
+    with __import__("pytest").raises(ValueError):
+        repo.set_source_album_rule(url_a, "album", "Images")
+
+    bad_item = _item(
+        provider="web",
+        media_type=MediaType.IMAGE,
+        extractor="web",
+        source_url="https://example.org/test",
+        author="example.org",
+    )
+    bad_item.metadata_extra["album_folder"] = "Collections"
+    assert album_folder(bad_item) is None
+    assert destination_directory(bad_item, dl_root) == dl_root / "Others" / "example.org" / "Images"
+
+    # Direct and clear modes work cleanly
+    _, direct_rule = repo.set_source_album_rule(url_a, "direct")
+    assert direct_rule == {"mode": "direct", "name": ""}
+    _, cleared = repo.set_source_album_rule(url_a, "clear")
+    assert cleared is None
+

@@ -3,10 +3,15 @@ import test from "node:test";
 import type { SavedSourceRecord, SourceCollectionRecord } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
 import {
+  canonicalAlbumKey,
   chooseFormat,
   decodeNonAsciiUri,
   decodePercentText,
   formatScanSourceLabel,
+  isAlbumSourceUrl,
+  platformLabelForUrl,
+  sanitizeAlbumFolderName,
+  suggestAlbumFolderName,
 } from "../src/components/bulk-scan/utils";
 import {
   buildCollectionTree,
@@ -142,6 +147,50 @@ test("chooseFormat avoids HLS playlist manifests when direct streams exist", () 
     "1080p"
   );
   assert.equal(picked?.format_id, "137");
+});
+
+test("chooseFormat selects highest progressive MP4 when codec metadata is null", () => {
+  const picked = chooseFormat(
+    {
+      id: "ph-vid",
+      source_url: "https://www.pornhub.com/view_video.php?viewkey=abc",
+      media_type: "video",
+      original_url: "https://cdn.example.com/1080p.mp4",
+      available_formats: [
+        {
+          format_id: "720p",
+          container: "mp4",
+          resolution: "720p",
+          height: 720,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/720p.mp4",
+        },
+        {
+          format_id: "1080p",
+          container: "mp4",
+          resolution: "1080p",
+          height: 1080,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/1080p.mp4",
+        },
+        {
+          format_id: "hls-3330",
+          container: "mp4",
+          resolution: "1080p",
+          video_codec: "avc1.640028",
+          audio_codec: "mp4a.40.2",
+          height: 1080,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/index.m3u8",
+        },
+      ],
+    },
+    "best"
+  );
+  assert.equal(picked?.format_id, "1080p");
 });
 
 test("buildCollectionViews groups cross-platform creators and filters favorites cleanly", () => {

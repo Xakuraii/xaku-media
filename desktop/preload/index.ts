@@ -56,6 +56,8 @@ import type {
   SmartScanSessionRecord,
   SourceCollectionRecord,
   SkipMediaItemsResult,
+  SourceAlbumRulesResult,
+  SetSourceAlbumRuleResult,
   StartBatchDownloadResult,
   StartDownloadResult,
   SupportedBrowsersResult,
@@ -290,6 +292,16 @@ const api: DesktopApi = {
     return () => {
       ipcRenderer.removeListener("download:completed", handler);
     };
+  },
+  getSourceAlbumRules: async (): Promise<SourceAlbumRulesResult> => {
+    return ipcRenderer.invoke("python:getSourceAlbumRules");
+  },
+  setSourceAlbumRule: async (
+    sourceUrl: string,
+    mode: "direct" | "album" | "clear",
+    albumName?: string
+  ): Promise<SetSourceAlbumRuleResult> => {
+    return ipcRenderer.invoke("python:setSourceAlbumRule", sourceUrl, mode, albumName);
   },
   startBatchDownload: async (
     items: BatchDownloadItemParam[],
