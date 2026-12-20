@@ -1214,3 +1214,25 @@ def test_nested_source_collections_cycle_guard_and_promote_on_delete(
     assert repo.get_source_collection(f_a.id).parent_id == wrapper["id"]
     assert repo.get_source_collection(f_b.id).parent_id is None
     assert repo.get_source_collection(f_c.id).parent_id == wrapper["id"]
+
+
+def test_infer_source_identity_maps_arbitrary_and_adult_sites_to_others() -> None:
+    from xakumedia.sources.rescan import infer_source_identity
+
+    # 5 main platforms remain distinct
+    assert infer_source_identity("https://www.youtube.com/@creator")[0] == "Youtube"
+    assert infer_source_identity("https://x.com/creator")[0] == "X"
+    assert infer_source_identity("https://www.tiktok.com/@creator")[0] == "Tiktok"
+    assert infer_source_identity("https://www.facebook.com/creator")[0] == "Facebook"
+    assert infer_source_identity("https://www.instagram.com/creator/")[0] == "Instagram"
+
+    # Arbitrary web/adult/gallery sites all map cleanly into Others
+    for url in (
+        "https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos/",
+        "https://www.pornhub.com/model/someone",
+        "https://www.xvideos.com/profiles/someone",
+        "https://example.org/photos/set-1",
+    ):
+        platform, author = infer_source_identity(url)
+        assert platform == "Others"
+        assert author

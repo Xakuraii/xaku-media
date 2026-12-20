@@ -66,7 +66,20 @@ _KIND_FOLDERS = {
     MediaType.AUDIO: "Audio",
 }
 
-_GENERIC_PLATFORMS = {"", "gallery", "direct", "ytdlp", "gallerydl", "media", "unknown"}
+_GENERIC_PLATFORMS = {
+    "",
+    "gallery",
+    "direct",
+    "ytdlp",
+    "gallerydl",
+    "media",
+    "unknown",
+    "web",
+    "generic",
+    "html",
+    "other",
+    "others",
+}
 
 
 def _normalize_platform(value: str | None) -> str | None:
@@ -100,8 +113,9 @@ def _host_platform(url: str | None) -> str | None:
     for domain, platform in _HOST_ALIASES.items():
         if host == domain or host.endswith(f".{domain}"):
             return platform
-    # Unknown hosts still get their own folder so unlike sites never mix.
-    return _normalize_platform(host.split(".", 1)[0])
+    # Any non-focus host belongs to Others rather than substring-matching focus aliases.
+    safe = sanitize_username(host.split(".", 1)[0], fallback="")
+    return safe or "other"
 
 
 def platform_key(media_item: MediaItem) -> str:

@@ -8,6 +8,7 @@ from .platforms import (
     OtherGalleryProvider,
     OtherProvider,
     OtherVideoProvider,
+    OtherWebProvider,
     TikTokProvider,
     XProvider,
     YouTubeProvider,
@@ -18,6 +19,7 @@ from .registry import (
     provider_capabilities,
     resolve_provider,
 )
+from .web import GenericWebProvider
 from .ytdlp import YtDlpProvider
 
 __all__ = [
@@ -25,6 +27,7 @@ __all__ = [
     "make_media_item",
     "make_post",
     "GalleryDlProvider",
+    "GenericWebProvider",
     "YtDlpProvider",
     "TikTokProvider",
     "YouTubeProvider",
@@ -34,6 +37,7 @@ __all__ = [
     "OtherProvider",
     "OtherVideoProvider",
     "OtherGalleryProvider",
+    "OtherWebProvider",
     "resolve_provider",
     "provider_capabilities",
     "is_profile_source",

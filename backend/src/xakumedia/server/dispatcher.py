@@ -2,6 +2,7 @@
 
 import platform
 import sys
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -164,10 +165,26 @@ class RpcDispatcher:
                     classified, video_item = extract_video_info(url)
                     if video_item is not None:
                         media_items = [video_item]
-                except UnsupportedSourceError:
-                    if direct_error is not None:
-                        raise direct_error
-                    raise
+                except UnsupportedSourceError as ytdlp_exc:
+                    # 4. Universal public web fallback (HTML galleries, embeds, video tags)
+                    from ..models.post import ScanOptions
+                    from ..providers.web import GenericWebProvider
+
+                    if GenericWebProvider.match(url):
+                        web_provider = GenericWebProvider()
+                        classified = web_provider.classify(url)
+                        posts = list(
+                            web_provider.iter_posts(
+                                url,
+                                ScanOptions(max_posts=3),
+                                threading.Event(),
+                            )
+                        )
+                        media_items = [m for p in posts for m in p.media_items]
+                    else:
+                        if direct_error is not None:
+                            raise direct_error
+                        raise ytdlp_exc
 
             # If no provider produced media, surface the direct-probe failure
             # (e.g. "HTTP 404") instead of a generic unsupported-source error.

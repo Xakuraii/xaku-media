@@ -6,6 +6,7 @@ from .other import (
     OtherGalleryProvider,
     OtherProvider,
     OtherVideoProvider,
+    OtherWebProvider,
     resolve_other_provider,
 )
 from .tiktok import TikTokProvider
@@ -20,6 +21,7 @@ __all__ = [
     "OtherGalleryProvider",
     "OtherProvider",
     "OtherVideoProvider",
+    "OtherWebProvider",
     "TikTokProvider",
     "XProvider",
     "YouTubeProvider",

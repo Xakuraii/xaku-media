@@ -232,3 +232,43 @@ def test_facebook_user_folder_reuses_existing_legacy_display_name_directory(tmp_
     assert destination_directory(new_item, tmp_path) == (
         tmp_path / "Facebook" / "NI CH" / "Images"
     )
+
+
+def test_third_party_domains_with_focus_substrings_stay_in_others(tmp_path: Path) -> None:
+    mirror_item = _item(
+        provider="web",
+        media_type=MediaType.VIDEO,
+        extractor="web",
+        source_url="https://youtube-dl-mirror.org/videos/demo",
+        author="demo",
+    )
+    adult_item = _item(
+        provider="ytdlp",
+        media_type=MediaType.VIDEO,
+        extractor="XVideos",
+        source_url="https://www.xvideos.com/video.123/test",
+        author="creator",
+    )
+    gallery_item = _item(
+        provider="web",
+        media_type=MediaType.IMAGE,
+        extractor="web",
+        source_url="https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos/",
+        author="sexy.pixibb",
+    )
+    real_x = _item(
+        provider="gallerydl",
+        media_type=MediaType.IMAGE,
+        extractor="twitter",
+        source_url="https://x.com/nasa/status/1",
+        author="nasa",
+    )
+
+    assert platform_folder(mirror_item) == "Others"
+    assert platform_folder(adult_item) == "Others"
+    assert platform_folder(gallery_item) == "Others"
+    assert destination_directory(gallery_item, tmp_path) == (
+        tmp_path / "Others" / "sexy.pixibb" / "Images"
+    )
+    assert platform_folder(real_x) == "X"
+
