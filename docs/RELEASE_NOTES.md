@@ -1,6 +1,6 @@
-# XakuMedia v2.3.0 — Smart Collections Deduplication, HEVC Previews & Nested Folders
+# XakuMedia v2.4.0 — Universal Web Scanning, Album Subfolders & Library Multi-Select
 
-**Release Date:** December 15, 2026  
+**Release Date:** December 20, 2026  
 **Maintainer:** Xakuraii (`XAKURAII`)  
 **Target Platform:** Windows 11 / Windows 10 (64-bit)  
 **License:** MIT License
@@ -9,53 +9,57 @@
 
 ## 1. Executive Summary
 
-**XakuMedia v2.3.0** introduces **Smart Collections** (local Rust + FFmpeg media deduplication, NTFS hard links, `Recover Storage`, and cross-device manifests), **Nested Collection Folders** across Saved Sources & Favorites, **Download Library sorting & Saved Source avatar previews**, **HEVC local video preview fallback**, **Google Search SEO upgrades** on the public landing page, and **per-version `dist-package/v<version>/` packaging isolation**.
+**XakuMedia v2.4.0** expands discovery to **any public website** (including adult video sites and multi-page image galleries under `Others/`), restores **direct progressive MP4 previews** (including Pornhub), adds **persistent Album Subfolder routing** across all 5 main platforms and `Others`, upgrades **Download Library** with Scan-Media-style `Shift+Click` multi-select and live rescan sync after deletion, and renders **formatted Markdown release notes** inside the desktop Update popup.
 
 ---
 
-## 2. What Changed in v2.3.0
+## 2. What Changed in v2.4.0
 
-### Smart Collections — Local Rust + FFmpeg Media Deduplication (`engine-rs/src/media_analysis/`, `backend/src/xakumedia/smart_collections/`, `db/schema.py` V11)
-- **Unified Cross-Platform Creator Archives:** Combine downloaded folders from Facebook, Instagram, TikTok, X, YouTube, and web sources into `Collections/<Creator Name>/{images/,videos/,collection.json,fingerprints.json,review_history.json}` using **NTFS Hard Links** (default, 0 extra bytes), safe **Copy**, or explicit **Move** without altering Scan Media, Downloads, or Download Library manifests.
-- **Calibrated High-Precision Detection (`SC_ALGO_VERSION = 2`):** Combines 128 KB streaming BLAKE3 exact hashing, `64×64` 16-block windowed luminance SSIM + 256-bit PDQ DCT + 5-region crop + dihedral rotation verification for photos (`1.000` precision/recall), and FFmpeg `12×12` patch-SSIM + color histogram temporal alignment for videos (`exact`, `visual`, `partial_overlap` >= 2.5s), eliminating coincidental same-duration / same-room selfie false positives.
-- **Skip-Aware & Incremental Full-Collection Matching:** Excludes `xakumedia-library.json` `status == "skipped"` files automatically, indexes imported collection items immediately so incremental `New Scan`s check new items against all existing collection media as well as new items across platforms, and integrates metadata + fingerprints cleanly into `db/backup.py`.
+### Universal Public Website & Adult-Site Scanning (`providers/web.py`, `providers/platforms/other.py`, `providers/ytdlp.py`)
+- Added **`GenericWebProvider`** / **`OtherWebProvider`** and cached **`has_dedicated_ytdlp_extractor()`** matching (~1,750+ dedicated `yt-dlp` extractors including adult video sites), fixing `"No provider supports this URL"` and `UrlCategory.GALLERY` errors.
+- Supports multi-page image galleries (preferring focused post/gallery containers over related thumbnails), full-resolution `<a href>` upgrades, HTML5 `<video>`/`<source>`, inline stream URLs, and quiet `yt-dlp` iframe/embed probing.
+- Keeps the **5 main platforms** (`Facebook`, `Instagram`, `Tiktok`, `X`, `Youtube`) strictly separated and routes all other websites cleanly to **`Others/`**, while preserving SSRF checks and raising `PrivateMediaError` on HTTP 401/403 or CAPTCHA gates.
 
-### Local HEVC Video Previews (`desktop/main/index.ts`, `server/dispatcher.py`, `LocalMediaPreview.tsx`, `App.tsx`)
-- Fixed `prepare_playable_preview_handler` parameter wiring (`source_path` + `file_path`) and added automatic thumbnail poster extraction + on-demand FFmpeg H.264 preview transcoding whenever Chromium hits HEVC/ByteVC1/unsupported streams or `videoWidth === 0`.
+### Direct Progressive MP4 Previews (`extractors/video.py`, `providers/ytdlp.py`, `App.tsx`, `bulk-scan/utils.ts`)
+- Fixed `normalize_formats()` so direct progressive HTTPS MP4 streams with omitted (`None`) codec metadata (such as Pornhub `1080p`/`720p`/`480p`/`240p`) are preserved ahead of HLS `.m3u8` playlists instead of being dropped.
+- Updated `chooseFormat()`, `pickPlayableRemoteCandidates()`, and the `<video>` preview modal to play progressive MP4s via Electron's header-forwarding `media-loader://remote/...` proxy with Range seeking, and added `onError` hiding for broken fallback poster images.
 
-### Nested Collection Folders & Download Library Improvements (`SavedSourcesView.tsx`, `DownloadLibraryView.tsx`, `CollectionArchiveGrid.tsx`)
-- **Multi-Folder Collections:** Create collection folders across Saved Sources and Favorites and wrap multiple child folders directly inside a collection modal.
-- **Download Library Sorting & Avatars:** Sort platforms, creator folders, and files by date or character ascending/descending, and display + preview Saved Source profile avatars across creator folders.
+### Album Subfolder Prompt & Persistent Routing (`AlbumDestinationModal.tsx`, `downloader/layout.py`, `db/repository.py`, `db/backup.py`)
+- When downloading from albums, playlists, carousels, or web galleries across **all 5 main platforms and `Others`**, XakuMedia asks whether to save **Direct in root folder** (`<Platform>/<user>/{Images,Videos}`) or inside a custom **Album subfolder** (`<Platform>/<user>/<Album Name>/{Images,Videos}`).
+- Persists rules per canonical URL (`album_rule_key()` / `canonicalAlbumKey()`, preserving Facebook `?set=` and `?story_fbid=&id=` params) in portable `app_preferences.source_album_rules` so future scans, downloads, skips, and cross-device Backup & Restore routes stay automatic, with each album keeping its own `xakumedia-library.json`.
 
-### Public Landing SEO & Versioned Windows Packaging (`frontend/index.html`, `frontend/src/landing/`, `scripts/package-build.mjs`)
-- Added **Smart Collections** to the landing app showcase, upgraded Google Search SEO (`robots.txt`, `site.webmanifest`, Schema.org `SoftwareApplication` + `HowTo` + `FAQPage` JSON-LD, OpenGraph/Twitter tags, dynamic canonical URLs, and semantic `<noscript>` markup), and updated `npm run package:*` to emit clean isolated releases inside `dist-package/v<version>/`.
+### Download Library Shift+Click Multi-Select & Live Rescan Sync (`DownloadLibraryView.tsx`, `downloader/library.py`, `BulkScanView.tsx`)
+- Added Scan-Media-style selection in **Download Library**: plain thumbnail click always previews, tick button toggles single items, and `Shift+Click` (on tick button or thumbnail) selects the full contiguous range with `select-none` text-highlight prevention.
+- Batch delete (`delete_library_files`) updates `xakumedia-library.json` atomically once per folder (matching both `identity` and case-insensitive `filename`), purges matching `download_tasks` rows by normalized Windows path and `original_url`, and clears matching `state='settled'` rows in `favorite_scan_cache`.
+- Scan Media now drives `downloaded` badges from live `xakumedia-library.json` on disk so deleted files immediately return as **New** across all 5 main platforms and `Others`.
+
+### Formatted Markdown Update Popup (`ReleaseNotesMarkdown.tsx`, `desktop/markdownUtils.ts`, `App.tsx`)
+- Replaced raw `<pre>` Markdown text in the desktop Update modal with a lightweight, XSS-safe React Markdown renderer supporting headings, bold/italic text, bullet/numbered lists, inline code, horizontal rules, and external `http(s)` links.
 
 ---
 
-## 3. Distribution Artifacts (`dist-package/v2.3.0/`)
+## 3. Distribution Artifacts (`dist-package/v2.4.0/`)
 
 1. **Windows NSIS Setup Installer:**
-   - File: `dist-package/v2.3.0/XakuMedia-Setup-2.3.0.exe` (`185,718,561` bytes / ~177 MiB)
+   - File: `dist-package/v2.4.0/XakuMedia-Setup-2.4.0.exe` (updated post-build)
    - Features: Standard Windows installation wizard, Start Menu & Desktop shortcuts, uninstaller.
 2. **Windows Portable Executable:**
-   - File: `dist-package/v2.3.0/XakuMedia-Portable-2.3.0.exe` (`164,009,298` bytes / ~156 MiB)
+   - File: `dist-package/v2.4.0/XakuMedia-Portable-2.4.0.exe` (updated post-build)
    - Features: Single-file zero-install executable suitable for portable drives or ad-hoc runs.
 3. **Unpacked Application Bundle:**
-   - Folder: `dist-package/v2.3.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes)
+   - Folder: `dist-package/v2.4.0/win-unpacked/XakuMedia.exe` (updated post-build)
    - Features: Bundled standalone Electron 33 + Python 3.12 + `_xaku_native.pyd` / `xakumedia-worker.exe` + FFmpeg/FFprobe binaries.
 
 ---
 
 ## 4. Verification Summary
 
-- **Rust Native Engine:** `cargo test --manifest-path engine-rs/Cargo.toml` (**8 passed; 0 failed**).
-- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); full `pytest backend/tests` (**377 passed**).
-- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**29 passed**).
-- **Desktop & Packaging:** `npm run build` clean; `npm run test:desktop` and `npm run package:win` verified cleanly into `dist-package/v2.3.0/`.
+- Verified pre-package checks updated post-build below.
 
 ---
 
 ## Previous Releases
+- **`v2.3.0` (Dec 15, 2026):** Introduced **Smart Collections** (local Rust + FFmpeg media deduplication, NTFS hard links, `Recover Storage`, cross-device manifests), **Nested Collection Folders**, **Download Library sorting & Saved Source avatar previews**, **HEVC local video preview fallback**, **Google Search SEO**, and versioned `dist-package/v<version>/` builds (`185,718,561` bytes Setup / `164,009,298` bytes Portable).
 - **`v2.2.0` (Dec 9, 2026):** Introduced **Cross-Device Portable Database & Scan Cache Backup / Restore**, **4-Part Range & Parallel Dual-Stream Rust Transfers**, **Universal Scan Cache**, **Real-Time Saved Source Avatar Refresh**, and X / YouTube / Unicode fixes (`184,622,955` bytes Setup / `163,013,241` bytes Portable).
 - **`v2.1.0` (Dec 3, 2026):** Introduced the **Favorites** workflow, sequential **Auto Rescan**, `favorite_scan_cache` (Migration V8), `Only New` toggle, tab-persistent scans, creator-name scan labels, **1-click Delete All**, Facebook `profile.php?id=` canonicalization, and 24h Stories.
 - **`v2.0.1` (Dec 1, 2026):** Session-safety patch introducing Chrome BoringSSL TLS (`curl_cffi chrome136`), checkpoint/429 circuit breaker, zero background/CDN cookie leaks, standalone cross-platform PhotoShelf, H.264/Range playback fixes, TikTok avatar recovery, and unified Facebook folders.

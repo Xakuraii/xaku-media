@@ -58,7 +58,7 @@ $RootDir = Split-Path -Parent $ScriptDir
 Set-Location $RootDir
 
 function Write-Banner {
-    $pkgVersion = "2.3.0"
+    $pkgVersion = "2.4.0"
     try {
         $pkg = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
         if ($pkg.version) { $pkgVersion = $pkg.version }
