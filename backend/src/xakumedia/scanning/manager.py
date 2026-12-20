@@ -258,6 +258,8 @@ class ScanManager:
             for job in jobs:
                 items = [item for post in job.posts for item in post.media_items]
                 if items:
+                    if hasattr(self.repository, "apply_source_album_rules"):
+                        self.repository.apply_source_album_rules(items)
                     annotate_items(items, context=ctx)
         except Exception as exc:
             logger.debug(f"Could not refresh scan job library statuses: {exc}")
@@ -565,6 +567,8 @@ class ScanManager:
                 for item in new_items:
                     seen_media.add(item.id)
 
+                if hasattr(self.repository, "apply_source_album_rules"):
+                    self.repository.apply_source_album_rules(new_items)
                 annotate_items(new_items, context=library_ctx)
                 post_pkey = ""
                 post_section = ""

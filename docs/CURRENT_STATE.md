@@ -1,8 +1,8 @@
 # XakuMedia — Current Project State
 
-**Last Updated:** December 15, 2026
-**Active Milestone:** XakuMedia v2.3.0 — Smart Collections Deduplication, Nested Collections & Versioned Releases
-**Overall Status:** Updated to **v2.3.0** shipping **Smart Collections** (Rust BLAKE3 + calibrated v2 perceptual PDQ/`64×64` windowed SSIM photo & FFmpeg temporal patch-SSIM video deduplication, `xakumedia-library.json` skipped-item exclusion, full-collection comparison across incremental `New Scan`s, NTFS hard links, `Recover Storage` Recycle Bin cleanup, and local HEVC H.264/thumbnail preview fallback), **Nested Collection Folders** across Saved Sources and Favorites, **Download Library** date/name sorting and Saved Source avatar previews, enhanced **Google Search SEO** on the public landing page, and **per-version `dist-package/v<version>/` organization**.
+**Last Updated:** December 20, 2026
+**Active Milestone:** XakuMedia v2.4.0 — Universal Web Scanning, Album Subfolders, Library Multi-Select & Progressive MP4 Previews
+**Overall Status:** Updated to **v2.4.0** shipping **Universal Public Website & Adult-Site Extraction** (`GenericWebProvider` / `OtherWebProvider` + ~1,750+ dedicated `yt-dlp` extractors routed to `Others/`), **Direct Progressive MP4 Previews** (fixing Pornhub and similar video previews when codec metadata is omitted), **Album Subfolder Prompt & Persistent Routing** across all 5 main platforms + `Others` (portable via `source_album_rules`), **Download Library Shift+Click Multi-Select & Batch Delete Sync** (atomic `xakumedia-library.json` removal + `download_tasks` / settled `favorite_scan_cache` purging + live `library_status` badges so deleted media returns as new), and **XSS-safe Markdown Release Notes Preview** inside the desktop Update modal.
 
 ---
 
@@ -388,6 +388,12 @@ The system relies on a secure 3-tier desktop architecture:
   - **Version 2.3.0 Release — Smart Collections Hardening, Nested Folders, Library Sorting, SEO Landing & Versioned Dist (`desktop/`, `frontend/`, `scripts/package-build.mjs`, `dist-package/v2.3.0/`):**
     - Added multi-folder **Nested Collection Folders** across Saved Sources and Favorites, **Download Library** ascending/descending date & character sorting + Saved Source profile avatar previews, Google Search SEO enhancements (`robots.txt`, `site.webmanifest`, Schema.org JSON-LD, `<noscript>`, canonical meta, `Smart Collections` showcase tab), and versioned packaging in `dist-package/v<version>/`.
     - **Verification & Packaging:** `cargo test --manifest-path engine-rs/Cargo.toml` (**8 passed; 0 failed**), `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**377 passed** including `1.000` synthetic photo precision/recall, same-room burst-selfie hard negatives, skipped-manifest exclusion + `prepare_playable_preview` RPC, and FFmpeg video partial-overlap tests), `npm run typecheck` clean, `npm run test:frontend` (**29 passed**), `npm run test:desktop` smoke test passed (`2.3.0`), and `npm run package:win` built `dist-package/v2.3.0/XakuMedia-Setup-2.3.0.exe` (`185,718,561` bytes), `dist-package/v2.3.0/XakuMedia-Portable-2.3.0.exe` (`164,009,298` bytes), and `dist-package/v2.3.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with verified `_xaku_native.pyd` `sc_*` exports.
+  - **Version 2.4.0 Release — Universal Web Scanning, Progressive MP4 Previews, Album Subfolders, Library Multi-Select & Markdown Update Modal (`providers/web.py`, `extractors/video.py`, `downloader/`, `frontend/`):**
+    - Added `GenericWebProvider` / `OtherWebProvider` and dedicated `yt-dlp` extractor matching so public galleries, HTML5/HLS video pages, and adult sites scan cleanly into `Others/` (fixing `UrlCategory.GALLERY`) while preserving SSRF & access-control guards and strict 5-platform separation.
+    - Fixed `normalize_formats()`, `ytdlp.py`, `chooseFormat()`, and `App.tsx` preview selection to preserve direct progressive HTTPS MP4 streams with omitted (`None`) codec metadata (restoring Pornhub video previews over the Electron proxy).
+    - Added `AlbumDestinationModal`, `album_rule_key()`/`album_folder()`, and portable `source_album_rules` persistence (included in Backup & Restore) across all 5 main platforms + `Others`, writing per-album `Images/`, `Videos/`, and `xakumedia-library.json` manifests.
+    - Added Scan-Media-style `Shift+Click` range multi-select & batch delete in `DownloadLibraryView`, atomic `remove_files()` + `purge_deleted_db_records()` (purging `download_tasks` by normalized path/`original_url` and settled `favorite_scan_cache` rows), live `library_status`-driven `downloaded` badges in `BulkScanView`, and XSS-safe `ReleaseNotesMarkdown` rendering in the desktop Update modal.
+    - **Verification & Packaging:** `ruff check backend/src backend/tests` clean, `pytest backend/tests` (**393 passed** in `153.36s`), `npm run typecheck` clean, `npm run test:frontend` (**36 passed**), `npm run build` clean, `npm run test:desktop` smoke test passed (`v2.4.0`), and `npm run package:win` built `dist-package/v2.4.0/XakuMedia-Setup-2.4.0.exe` (`185,782,971` bytes), `dist-package/v2.4.0/XakuMedia-Portable-2.4.0.exe` (`164,059,812` bytes), and `dist-package/v2.4.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with portable Python verified (`native=True`).
 
 ---
 
@@ -403,7 +409,7 @@ The system relies on a secure 3-tier desktop architecture:
 
 ## 5. Project Completion & Release Sign-Off
 
-**Status:** **v2.3.0 Production Release Ready**
+**Status:** **v2.4.0 Production Release Ready**
 
 ### Release Verification Summary:
 1. **End-to-End Functionality:** Complete 5-platform & web URL discovery, `yt-dlp`/`gallery-dl` + Rust accelerated transfers, lossless FFmpeg muxing, Universal Scan Cache (`Only New` acceleration), Cross-Device Portable Backup & Restore, and **Smart Collections** local media deduplication & unified archive management.

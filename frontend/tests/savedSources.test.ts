@@ -3,10 +3,15 @@ import test from "node:test";
 import type { SavedSourceRecord, SourceCollectionRecord } from "../../desktop/shared/types";
 import type { PostWithScan } from "../src/components/bulk-scan/types";
 import {
+  canonicalAlbumKey,
   chooseFormat,
   decodeNonAsciiUri,
   decodePercentText,
   formatScanSourceLabel,
+  isAlbumSourceUrl,
+  platformLabelForUrl,
+  sanitizeAlbumFolderName,
+  suggestAlbumFolderName,
 } from "../src/components/bulk-scan/utils";
 import {
   buildCollectionTree,
@@ -144,6 +149,50 @@ test("chooseFormat avoids HLS playlist manifests when direct streams exist", () 
   assert.equal(picked?.format_id, "137");
 });
 
+test("chooseFormat selects highest progressive MP4 when codec metadata is null", () => {
+  const picked = chooseFormat(
+    {
+      id: "ph-vid",
+      source_url: "https://www.pornhub.com/view_video.php?viewkey=abc",
+      media_type: "video",
+      original_url: "https://cdn.example.com/1080p.mp4",
+      available_formats: [
+        {
+          format_id: "720p",
+          container: "mp4",
+          resolution: "720p",
+          height: 720,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/720p.mp4",
+        },
+        {
+          format_id: "1080p",
+          container: "mp4",
+          resolution: "1080p",
+          height: 1080,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/1080p.mp4",
+        },
+        {
+          format_id: "hls-3330",
+          container: "mp4",
+          resolution: "1080p",
+          video_codec: "avc1.640028",
+          audio_codec: "mp4a.40.2",
+          height: 1080,
+          is_direct_stream: true,
+          requires_merge: false,
+          url: "https://cdn.example.com/index.m3u8",
+        },
+      ],
+    },
+    "best"
+  );
+  assert.equal(picked?.format_id, "1080p");
+});
+
 test("buildCollectionViews groups cross-platform creators and filters favorites cleanly", () => {
   const s1 = makeSource("tt1", "https://www.tiktok.com/@gamer1", "Tiktok", true);
   const s2 = makeSource("yt1", "https://www.youtube.com/@gamer2", "Youtube", false);
@@ -273,4 +322,85 @@ test("buildCollectionTree keeps root folders compact and nests subfolders cleanl
       ["col-sub", "Reference Root"],
     ]
   );
+});
+
+test("album source detection, canonical keys, and folder sanitization behave cleanly", () => {
+  const urlA = "https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos/";
+  const urlB = "https://sexy.pixibb.com/dongeuran-party-256-photos/";
+
+  assert.notEqual(canonicalAlbumKey(urlA), canonicalAlbumKey(urlB));
+  assert.equal(
+    canonicalAlbumKey(urlA),
+    "https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos"
+  );
+  assert.notEqual(
+    canonicalAlbumKey("https://www.facebook.com/media/set/?set=a.111"),
+    canonicalAlbumKey("https://www.facebook.com/media/set/?set=a.222")
+  );
+
+  // Generic web galleries and platform album URLs prompt for album destination
+  assert.equal(
+    isAlbumSourceUrl(urlA, [
+      {
+        id: "1",
+        source_url: urlA,
+        media_type: "image",
+        original_url: "https://cdn.example.com/1.jpg",
+        available_formats: [],
+        metadata_extra: { extractor: "web" },
+      },
+    ]),
+    true
+  );
+  assert.equal(isAlbumSourceUrl("https://www.facebook.com/media/set/?set=a.111"), true);
+  assert.equal(isAlbumSourceUrl("https://www.facebook.com/media/set/?set=pcb.222"), true);
+  assert.equal(isAlbumSourceUrl("https://www.facebook.com/user/posts/999"), true);
+  assert.equal(
+    isAlbumSourceUrl("https://www.facebook.com/permalink.php?story_fbid=101&id=9"),
+    true
+  );
+  assert.equal(isAlbumSourceUrl("https://www.instagram.com/p/C12345/"), true);
+  assert.equal(isAlbumSourceUrl("https://www.instagram.com/stories/highlights/12345/"), true);
+  assert.equal(isAlbumSourceUrl("https://www.tiktok.com/@creator/playlist/mix-123"), true);
+  assert.equal(isAlbumSourceUrl("https://www.tiktok.com/@creator/collection/fav-456"), true);
+  assert.equal(isAlbumSourceUrl("https://www.tiktok.com/@creator/photo/789"), true);
+  assert.equal(isAlbumSourceUrl("https://x.com/i/lists/123456"), true);
+  assert.equal(
+    isAlbumSourceUrl("https://x.com/creator/status/123", [
+      { id: "1", source_url: "https://x.com/creator/status/123", media_type: "image", original_url: "https://a", available_formats: [] },
+      { id: "2", source_url: "https://x.com/creator/status/123", media_type: "image", original_url: "https://b", available_formats: [] },
+    ]),
+    true
+  );
+  assert.equal(isAlbumSourceUrl("https://www.youtube.com/playlist?list=PL123"), true);
+  assert.equal(isAlbumSourceUrl("https://imgur.com/a/abc123"), true);
+
+  // Distinct platform labels use exact hostnames (xvideos.com must be Others, not X)
+  assert.equal(platformLabelForUrl("https://www.facebook.com/media/set/?set=a.111"), "Facebook");
+  assert.equal(platformLabelForUrl("https://www.instagram.com/p/C12345/"), "Instagram");
+  assert.equal(platformLabelForUrl("https://www.tiktok.com/@creator/playlist/mix-123"), "Tiktok");
+  assert.equal(platformLabelForUrl("https://x.com/i/lists/123456"), "X");
+  assert.equal(platformLabelForUrl("https://www.youtube.com/playlist?list=PL123"), "Youtube");
+  assert.equal(platformLabelForUrl("https://www.xvideos.com/video.123/test"), "Others");
+
+  // Direct creator profiles and single videos do not prompt
+  assert.equal(isAlbumSourceUrl("https://www.youtube.com/@creator"), false);
+  assert.equal(isAlbumSourceUrl("https://www.tiktok.com/@creator"), false);
+  assert.equal(isAlbumSourceUrl("https://www.tiktok.com/@creator/video/123"), false);
+  assert.equal(isAlbumSourceUrl("https://x.com/creator"), false);
+  assert.equal(isAlbumSourceUrl("https://www.instagram.com/creator/"), false);
+  assert.equal(isAlbumSourceUrl("https://www.facebook.com/creator"), false);
+  assert.equal(
+    isAlbumSourceUrl("https://x.com/creator/status/123", [
+      { id: "1", source_url: "https://x.com/creator/status/123", media_type: "image", original_url: "https://a", available_formats: [] },
+    ]),
+    false
+  );
+
+  // Windows-safe folder name handling and reserved-name rejection
+  assert.equal(suggestAlbumFolderName(urlB), "dongeuran party 256 photos");
+  assert.equal(suggestAlbumFolderName(urlB, "Party: 256 Photos?"), "Party_ 256 Photos_");
+  assert.equal(sanitizeAlbumFolderName("Images"), "");
+  assert.equal(sanitizeAlbumFolderName("Collections"), "");
+  assert.equal(sanitizeAlbumFolderName(".."), "");
 });

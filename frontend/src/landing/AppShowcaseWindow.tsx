@@ -56,7 +56,7 @@ export const AppShowcaseWindow: React.FC = () => {
         </div>
       </div>
 
-      {/* Desktop app window chrome matching v2.3.0 App.tsx with left/right arrows */}
+      {/* Desktop app window chrome matching v2.4.0 App.tsx with left/right arrows */}
       <div className="relative">
         <button
           type="button"

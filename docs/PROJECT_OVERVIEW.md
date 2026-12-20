@@ -162,9 +162,9 @@ XakuMedia/
 │   └── shared/                     # Shared TypeScript interfaces & contracts
 │       └── types.ts                # Common data models between main and renderer
 ├── dist-package/                   # Generated Windows distribution packages by version
-│   └── v2.3.0/                     # Per-version isolated release folder
-│       ├── XakuMedia-Setup-2.3.0.exe   # Windows NSIS installer
-│       ├── XakuMedia-Portable-2.3.0.exe# Windows Portable executable
+│   └── v2.4.0/                     # Per-version isolated release folder
+│       ├── XakuMedia-Setup-2.4.0.exe   # Windows NSIS installer
+│       ├── XakuMedia-Portable-2.4.0.exe# Windows Portable executable
 │       └── win-unpacked/               # Unpacked standalone distribution bundle
 ├── docs/                           # Architectural, database, and setup documentation
 │   ├── ARCHITECTURE.md             # System boundaries, component design & ADRs
@@ -175,7 +175,7 @@ XakuMedia/
 │   ├── DOMAIN_MODEL.md             # Core business domains, entities & business rules
 │   ├── IPC_API.md                  # Comprehensive IPC & JSON-RPC API reference
 │   ├── PROJECT_OVERVIEW.md         # Application overview, features & stack
-│   ├── RELEASE_NOTES.md            # v2.3.0 production release notes
+│   ├── RELEASE_NOTES.md            # v2.4.0 production release notes
 │   ├── SECURITY.md                 # Security architecture, SSRF & IPC defenses
 │   ├── SETUP.md                    # Developer environment setup instructions
 │   └── SYSTEM_FLOWS.md             # End-to-end execution workflows & diagrams

@@ -14,7 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
-const version = String(pkg.version || "2.3.0").trim();
+const version = String(pkg.version || "2.4.0").trim();
 const versionOutDir = `dist-package/v${version}`;
 
 const extraArgs = process.argv.slice(2);

@@ -109,23 +109,36 @@ def normalize_formats(
     }
 
     has_direct_http_stream = any(
-        (f.get("vcodec") or "none") != "none"
+        f.get("vcodec") != "none"
         and str(f.get("protocol") or "").lower() in ("http", "https")
+        and str(f.get("ext") or "").lower() != "mhtml"
+        and "storyboard" not in str(f.get("format_note") or "").lower()
         and "/hls_playlist/" not in str(f.get("url") or "").lower()
+        and not str(f.get("url") or "").lower().split("?", 1)[0].endswith(".m3u8")
         for f in raw_formats
     )
 
     for f in raw_formats:
-        vcodec = f.get("vcodec") or "none"
-        acodec = f.get("acodec") or "none"
-
-        # Skip storyboards, mhtml, and non-media streams
-        if vcodec == "none" and acodec == "none":
-            continue
-        format_note = str(f.get("format_note") or "").lower()
-        if "storyboard" in format_note:
-            continue
+        raw_vcodec = f.get("vcodec")
+        raw_acodec = f.get("acodec")
         protocol = str(f.get("protocol") or "").lower()
+        container = f.get("ext")
+        container_low = str(container or "").lower()
+        format_id = str(f.get("format_id") or "unknown")
+        format_note = str(f.get("format_note") or "").lower()
+
+        # Skip storyboards, mhtml, and explicit non-media streams.
+        # Note: yt-dlp uses vcodec=None / acodec=None (not "none") for
+        # progressive streams where codec metadata is omitted (e.g. Pornhub).
+        if raw_vcodec == "none" and raw_acodec == "none":
+            continue
+        if (
+            "storyboard" in format_note
+            or "storyboard" in format_id.lower()
+            or container_low == "mhtml"
+            or protocol == "mhtml"
+        ):
+            continue
         fmt_url = str(f.get("url") or "").lower()
         if has_direct_http_stream and (
             protocol in ("m3u8", "m3u8_native")
@@ -136,18 +149,20 @@ def normalize_formats(
             # in standard <video> tags when direct progressive/DASH streams exist.
             continue
 
-        format_id = str(f.get("format_id") or "unknown")
-        container = f.get("ext")
         height = f.get("height")
         width = f.get("width")
         fps = float(f["fps"]) if f.get("fps") else None
         filesize = f.get("filesize") or f.get("filesize_approx")
         tbr = float(f.get("tbr") or f.get("vbr") or 0.0)
 
-        # Determine if separate audio/video stream requiring FFmpeg merge
-        is_video = vcodec != "none"
-        has_audio = acodec != "none"
+        # Unknown codecs (None) on progressive HTTP(S) formats are muxed streams;
+        # only explicit vcodec != "none" paired with acodec == "none" needs merge.
+        is_video = raw_vcodec != "none"
+        has_audio = raw_acodec != "none"
         requires_merge = is_video and not has_audio
+
+        vcodec = raw_vcodec if raw_vcodec not in (None, "none") else None
+        acodec = raw_acodec if raw_acodec not in (None, "none") else None
 
         tier = min(width, height) if (width and height) else height
         resolution_str = f"{tier}p" if tier else (f.get("resolution") or None)
@@ -167,8 +182,8 @@ def normalize_formats(
                     format_id=format_id,
                     container=container,
                     resolution=resolution_str,
-                    video_codec=vcodec if vcodec != "none" else None,
-                    audio_codec=acodec if acodec != "none" else None,
+                    video_codec=vcodec,
+                    audio_codec=acodec,
                     width=width,
                     height=height,
                     fps=fps,

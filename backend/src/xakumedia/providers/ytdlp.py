@@ -8,6 +8,7 @@ by the user without waiting for the whole collection.
 
 from __future__ import annotations
 
+import functools
 import re
 import threading
 import time
@@ -136,6 +137,35 @@ def is_youtube(url: str) -> bool:
 
 def is_tiktok(url: str) -> bool:
     return host_of(url) in TIKTOK_HOSTS
+
+
+@functools.lru_cache(maxsize=1)
+def _dedicated_ytdlp_extractors() -> tuple[Any, ...]:
+    """Return cached non-generic yt-dlp extractor classes (~1,750 supported sites)."""
+    try:
+        from yt_dlp.extractor import gen_extractor_classes
+
+        return tuple(
+            ie
+            for ie in gen_extractor_classes()
+            if getattr(ie, "IE_NAME", "") not in ("", "generic")
+        )
+    except Exception:
+        return ()
+
+
+def has_dedicated_ytdlp_extractor(url: str) -> bool:
+    """Return True when any dedicated yt-dlp extractor matches ``url``."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    for ie in _dedicated_ytdlp_extractors():
+        try:
+            if ie.suitable(cleaned):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def tiktok_impersonation_target() -> Any | None:
@@ -1883,7 +1913,18 @@ class YtDlpProvider(BaseProvider):
             info.get("formats", []), info.get("http_headers")
         )
         page_url = info.get("webpage_url") or source_url
-        video_formats = [fmt for fmt in formats if fmt.video_codec]
+        video_formats = [
+            fmt
+            for fmt in formats
+            if fmt.video_codec
+            or (
+                fmt.is_direct_stream
+                and not fmt.audio_codec
+                and (fmt.container or "").lower()
+                in ("mp4", "webm", "mov", "m4v", "mkv", "flv", "ogv")
+                and "audio" not in (fmt.format_id or "").lower()
+            )
+        ]
 
         if is_tiktok(source_url) and not video_formats:
             # Photo-mode posts only expose their background audio to yt-dlp.

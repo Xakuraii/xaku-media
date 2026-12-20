@@ -198,8 +198,7 @@ export function ScanSourceForm({
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 text-[11px] text-muted">
         <span>
-          Verified: YouTube channels, playlists, and single videos (yt-dlp). Other sites depend on
-          gallery-dl coverage and may require session cookies.
+          Supports Facebook, Instagram, TikTok, X, YouTube plus any public video site, gallery, or webpage (saved under Others).
         </span>
         <span className="font-mono">SSRF &amp; path guards active</span>
       </div>

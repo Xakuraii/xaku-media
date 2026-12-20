@@ -70,6 +70,7 @@ import {
 import { chooseFormat, orderItemsOldestFirst } from "./components/bulk-scan/utils";
 import { useDesktopTheme } from "./desktop/theme";
 import { shouldShowUpdateButton } from "./desktop/updateUtils";
+import { ReleaseNotesMarkdown } from "./components/ReleaseNotesMarkdown";
 import { RELEASE_CONFIG } from "./landing/downloadConfig";
 
 const ACTIVE_TASK_STATUSES = new Set<string>([
@@ -304,9 +305,20 @@ export const App: React.FC = () => {
     const chosen = chooseFormat(item, preferredResolution);
 
     if (withUrls.length > 0) {
+      const isProgressiveVideoFallback = (f: typeof withUrls[number]): boolean => {
+        if (f.requires_merge) return false;
+        const container = (f.container || "").toLowerCase();
+        if (!["mp4", "webm", "mov", "m4v", "ogv"].includes(container)) return false;
+        if (/audio/i.test(f.format_id || "") || /audio\s*only/i.test(f.resolution || "")) {
+          return false;
+        }
+        const vc = (f.video_codec || "").trim().toLowerCase();
+        const ac = (f.audio_codec || "").trim().toLowerCase();
+        return !vc && (!ac || ac !== "none");
+      };
       const hasVideoCodec = (f: typeof withUrls[number]): boolean => {
         const vc = (f.video_codec || "").trim().toLowerCase();
-        return Boolean(vc && vc !== "none");
+        return Boolean(vc && vc !== "none") || isProgressiveVideoFallback(f);
       };
       const isDirectVideoUrl = (f: typeof withUrls[number]): boolean =>
         !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url || "");
@@ -1390,7 +1402,7 @@ export const App: React.FC = () => {
                   Xaku<span className="text-accent">Media</span>
                 </span>
                 <span className="mt-0.5 inline-block rounded-md border border-hairline bg-raised px-2 py-0.5 font-mono text-[10px] font-semibold tracking-tight text-muted">
-                  V{RELEASE_CONFIG.version || "2.3.0"}
+                  V{RELEASE_CONFIG.version || "2.4.0"}
                 </span>
               </div>
             </div>
@@ -3391,6 +3403,9 @@ export const App: React.FC = () => {
                           src={previewModal.mediaItem.thumbnail_url}
                           alt={previewModal.mediaItem.title || "Video thumbnail"}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="mx-auto max-h-48 rounded-lg object-contain border border-white/10"
                         />
                       )}
@@ -3423,8 +3438,12 @@ export const App: React.FC = () => {
                           : previewModal.mediaItem.available_formats?.find(
                               (f) =>
                                 f.url &&
-                                f.video_codec &&
-                                f.video_codec.toLowerCase() !== "none" &&
+                                ((f.video_codec && f.video_codec.toLowerCase() !== "none") ||
+                                  (!f.requires_merge &&
+                                    ["mp4", "webm", "mov", "m4v", "ogv"].includes(
+                                      (f.container || "").toLowerCase()
+                                    ) &&
+                                    !/audio/i.test(f.format_id || ""))) &&
                                 !/\.m3u8(?:$|\?)|\/hls_playlist\//i.test(f.url)
                             )?.url ||
                             previewModal.mediaItem.original_url)
@@ -3739,7 +3758,7 @@ export const App: React.FC = () => {
           }}
         >
           <div
-            className="bg-page border border-hairline rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4"
+            className="bg-page border border-hairline rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -3754,7 +3773,7 @@ export const App: React.FC = () => {
                       : "XakuMedia Updates"}
                   </h3>
                   <p className="text-xs font-mono text-muted">
-                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.3.0"}
+                    Installed version: v{updateInfo?.currentVersion || systemInfo?.version || "2.4.0"}
                   </p>
                 </div>
               </div>
@@ -3783,9 +3802,7 @@ export const App: React.FC = () => {
                   A newer release (<span className="font-mono font-semibold text-ink">{updateInfo.latestVersion}</span>) is ready. Click Download Update to open the installer — your settings, cookies, and JSON progress will stay intact.
                 </p>
                 {updateInfo.notes && (
-                  <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-xl border border-hairline bg-surface p-3 font-mono text-[11px] text-ink/85">
-                    {updateInfo.notes}
-                  </pre>
+                  <ReleaseNotesMarkdown notes={updateInfo.notes} onOpenLink={openExternal} />
                 )}
               </div>
             ) : updateInfo?.status === "error" ? (

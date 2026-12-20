@@ -4,11 +4,11 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Smart Collections Local Deduplication: merge a creator's downloaded folders across TikTok, Instagram, Facebook, X & YouTube using Rust BLAKE3 exact hashing, perceptual PDQ + 64×64 windowed SSIM image verification, and calibrated FFmpeg video fingerprinting with zero-waste NTFS hard links",
-    "High-Precision Duplicate Review & Safe Exclusions: excludes xakumedia-library.json skipped items automatically, eliminates coincidental selfie/duration false positives, preserves full-collection comparisons across incremental New Scans, and previews HEVC/MKV clips via automatic H.264/thumbnail fallback",
-    "Nested Collection Folders & Library Sorting: organize Saved Sources and Favorites into multi-folder hierarchies, sort Download Library by date or character ascending/descending, and display Saved Source profile avatars across folders",
-    "Portable Cross-Device Backup & Accelerated Rust Core: export Saved Sources, Collections, Scan Cache, Smart Collections fingerprints, and preferences to one JSON, backed by 4-part Range Rust transfers and Universal Scan Cache",
-    "Built on Chrome BoringSSL HTTP/2 TLS impersonation, multi-account cookie failover, checkpoint/429 circuit breakers, standalone Photo grid, and lossless FFmpeg muxing",
+    "Universal Web & Adult-Site Scanning: scan any public video site, multi-page image gallery, or HTML5/HLS webpage via GenericWebProvider and ~1,750+ dedicated yt-dlp extractors — automatically organized under Others/ while keeping Facebook, Instagram, TikTok, X & YouTube separate",
+    "Direct Progressive MP4 Previews: preserves direct HTTPS MP4 streams when codec metadata is omitted (fixing Pornhub and similar adult/generic video previews) with Range streaming through the secure Electron preview proxy",
+    "Album Subfolder Prompt & Persistent Routing: when scanning albums, playlists, carousels, or web galleries across all 5 main platforms and Others, choose Direct vs Album subfolder with its own Images/Videos and xakumedia-library.json — remembered across rescans and portable backups",
+    "Download Library Shift+Click Multi-Select & Live Rescan Sync: Scan-Media-style Shift+Click range selection, batch delete updating xakumedia-library.json by identity and filename, automatic download_tasks + settled cache purging so deleted files immediately return as New, and formatted Markdown release notes in the Update popup",
+    "Built on Smart Collections local Rust + FFmpeg deduplication, NTFS hard links, nested collection folders, Chrome TLS impersonation, and cross-device JSON backup & restore",
   ];
 
   return (
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Latest v2.3.0 Smart Collections Deduplication, HEVC Previews &amp; Nested Collections release plus Rust speed highlights.
+            Latest v2.4.0 Universal Web Scanning, Album Subfolders, Library Multi-Select &amp; Progressive MP4 Previews release.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Smart Collections &amp; Rust Core
+                    Universal Web &amp; Albums
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">

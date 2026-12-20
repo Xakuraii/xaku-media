@@ -2949,5 +2949,201 @@ def test_youtube_channel_tabs_stay_sequential_when_cookiefile_present(
     assert len(posts) == 1
 
 
+def test_universal_web_and_adult_sites_route_to_others() -> None:
+    from xakumedia.providers.platforms.other import (
+        OtherGalleryProvider,
+        OtherProvider,
+        OtherVideoProvider,
+        OtherWebProvider,
+    )
+    from xakumedia.providers.registry import resolve_provider
+
+    # Arbitrary web / photo-gallery / adult blog domains fall through to OtherWebProvider
+    for web_url in (
+        "https://sexy.pixibb.com/dongeuran-arrest-restraint-189-photos/",
+        "https://example.org/galleries/set-1/",
+        "https://my-custom-blog.net/posts/summer-shoot",
+    ):
+        prov = resolve_provider(web_url)
+        assert isinstance(prov, OtherProvider)
+        assert isinstance(prov, OtherWebProvider)
+        assert prov.platform_name == "other"
+        classified = prov.classify(web_url)
+        assert classified.is_supported is True
+        assert classified.platform == "Others"
+        assert classified.category.value == "gallery"
+
+    # Dedicated yt-dlp extractors (adult & video sites) resolve to OtherVideoProvider -> Others
+    for video_url in (
+        "https://www.pornhub.com/view_video.php?viewkey=ph12345",
+        "https://www.xvideos.com/video.abc123/sample",
+        "https://vimeo.com/123456",
+    ):
+        prov = resolve_provider(video_url)
+        assert isinstance(prov, OtherProvider)
+        assert isinstance(prov, OtherVideoProvider)
+        assert prov.platform_name == "other"
+
+    # Dedicated gallery-dl sites resolve to OtherGalleryProvider -> Others
+    reddit = resolve_provider("https://www.reddit.com/r/pics/")
+    assert isinstance(reddit, OtherProvider)
+    assert isinstance(reddit, OtherGalleryProvider)
+
+    # Reserved/private domains remain rejected
+    for blocked in (
+        "https://example.invalid/gallery",
+        "http://localhost:8080/media",
+        "http://192.168.1.50/photos",
+    ):
+        with pytest.raises(UnsupportedSourceError):
+            resolve_provider(blocked)
+
+
+def test_generic_web_provider_gallery_pagination_focused_filtering_and_html5_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xakumedia.providers import web as web_mod
+    from xakumedia.providers.web import GenericWebProvider
+
+    page1_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Sample Gallery Set</title>
+        <meta name="author" content="Creator Alpha" />
+      </head>
+      <body>
+        <article>
+          <div class="entry-content">
+            <a href="https://cdn.example.org/full/01.jpg">
+              <img src="https://cdn.example.org/thumbs/01-150x150.jpg" alt="Photo 1" />
+            </a>
+            <video poster="https://cdn.example.org/poster.jpg">
+              <source src="https://cdn.example.org/clips/clip1.mp4" type="video/mp4" />
+            </video>
+          </div>
+          <div class="related-posts">
+            <img src="https://cdn.example.org/related/other-girl.jpg" alt="Related" />
+          </div>
+          <div class="page-links">
+            <a href="https://example.org/gallery/set-one/2/">2</a>
+          </div>
+        </article>
+      </body>
+    </html>"""
+
+    page2_html = """<!doctype html>
+    <html>
+      <head><title>Sample Gallery Set - Page 2</title></head>
+      <body>
+        <div class="entry-content">
+          <img data-src="https://cdn.example.org/full/02.webp" alt="Photo 2" />
+        </div>
+      </body>
+    </html>"""
+
+    def fake_fetch(url: str, *args: Any, **kwargs: Any):
+        if url.endswith("/2/"):
+            return url, 200, "text/html", page2_html.encode("utf-8")
+        return url, 200, "text/html", page1_html.encode("utf-8")
+
+    monkeypatch.setattr(web_mod, "_fetch_url_safely", fake_fetch)
+
+    provider = GenericWebProvider()
+    posts = list(
+        provider.iter_posts(
+            "https://example.org/gallery/set-one/",
+            ScanOptions(max_posts=5, include_images=True, include_videos=True),
+            threading.Event(),
+        )
+    )
+
+    assert len(posts) == 2
+    urls = [m.original_url for p in posts for m in p.media_items]
+    # Upgrades thumbnail link to full-res image
+    assert "https://cdn.example.org/full/01.jpg" in urls
+    assert "https://cdn.example.org/full/02.webp" in urls
+    # Extracts HTML5 video source
+    assert "https://cdn.example.org/clips/clip1.mp4" in urls
+    # Excludes related-post thumbnail outside focused .entry-content container
+    assert "https://cdn.example.org/related/other-girl.jpg" not in urls
+
+
+def test_generic_web_provider_respects_http_access_controls_and_captcha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xakumedia.providers import web as web_mod
+    from xakumedia.providers.web import GenericWebProvider
+
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_url_safely",
+        lambda url, *args, **kwargs: (
+            url,
+            403,
+            "text/html",
+            b"<html>cloudflare attention required</html>",
+        ),
+    )
+
+    provider = GenericWebProvider()
+    with pytest.raises(PrivateMediaError):
+        list(
+            provider.iter_posts(
+                "https://example.org/gated-gallery/",
+                ScanOptions(max_posts=1),
+                threading.Event(),
+            )
+        )
+
+
+def test_other_video_provider_falls_back_to_web_on_gallery_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xakumedia.providers.platforms import other as other_mod
+    from xakumedia.providers.ytdlp import YtDlpProvider
+
+    fallback_post = make_post(
+        provider="web",
+        source_url="https://www.pornhub.com/album/123",
+        post_key="https://www.pornhub.com/album/123",
+        provider_post_id="https://www.pornhub.com/album/123",
+        author="example",
+        title="Album",
+        media_items=[
+            make_media_item(
+                provider="web",
+                source_url="https://www.pornhub.com/album/123",
+                media_url="https://cdn.example.org/album-1.jpg",
+                media_type=MediaType.IMAGE,
+                post_id="https://www.pornhub.com/album/123",
+                provider_media_id="https://cdn.example.org/album-1.jpg",
+            )
+        ],
+    )
+
+    monkeypatch.setattr(
+        YtDlpProvider,
+        "iter_posts",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            UnsupportedSourceError("No video formats found")
+        ),
+    )
+    monkeypatch.setattr(
+        other_mod._OTHER_WEB,
+        "iter_posts",
+        lambda *args, **kwargs: iter([fallback_post]),
+    )
+
+    posts = list(
+        other_mod.OtherVideoProvider().iter_posts(
+            "https://www.pornhub.com/album/123",
+            ScanOptions(max_posts=1),
+            threading.Event(),
+        )
+    )
+    assert len(posts) == 1
+    assert posts[0].media_items[0].original_url == "https://cdn.example.org/album-1.jpg"
+
+
 
 

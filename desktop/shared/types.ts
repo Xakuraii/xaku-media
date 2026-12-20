@@ -506,6 +506,20 @@ export interface BatchDownloadItemParam {
   destination_path?: string | null;
 }
 
+export interface SourceAlbumRule {
+  mode: "direct" | "album";
+  name: string;
+}
+
+export interface SourceAlbumRulesResult {
+  rules: Record<string, SourceAlbumRule>;
+}
+
+export interface SetSourceAlbumRuleResult {
+  key: string;
+  rule: SourceAlbumRule | null;
+}
+
 export interface StartBatchDownloadResult {
   tasks: DownloadTaskRecord[];
   count: number;
@@ -1062,6 +1076,19 @@ export interface DesktopApi {
   deleteLibraryFile?: (filePath: string) => Promise<{ deleted: boolean; file_path: string }>;
 
   /**
+   * Batch delete multiple library files (and/or skipped entries) and update JSON manifests once per folder.
+   */
+  deleteLibraryFiles?: (
+    filePaths: string[],
+    skippedEntries?: Array<{ folder_path: string; identity: string }>,
+    fileIdentities?: Array<{ folder_path: string; identity: string }>
+  ) => Promise<{
+    deleted_files: number;
+    manifest_removed: number;
+    skipped_removed: number;
+  }>;
+
+  /**
    * Remove a skipped item entry from a folder's xakumedia-library.json manifest.
    */
   unskipLibraryEntry?: (
@@ -1149,6 +1176,16 @@ export interface DesktopApi {
   onDownloadCompleted: (
     callback: (task: DownloadTaskRecord) => void
   ) => () => void;
+
+  /**
+   * Persist or clear an album destination rule for a gallery/album source URL.
+   */
+  getSourceAlbumRules?: () => Promise<SourceAlbumRulesResult>;
+  setSourceAlbumRule?: (
+    sourceUrl: string,
+    mode: "direct" | "album" | "clear",
+    albumName?: string
+  ) => Promise<SetSourceAlbumRuleResult>;
 
   /**
    * Start bulk batch download for multiple media items.

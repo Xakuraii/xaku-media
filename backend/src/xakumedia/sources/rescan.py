@@ -118,7 +118,7 @@ def infer_source_identity(url: str) -> tuple[str | None, str | None]:
             platform = label
             break
     if platform is None and host:
-        platform = host.split(".", 1)[0].capitalize()
+        platform = "Others"
 
     segments = [seg for seg in parts.path.split("/") if seg]
     author: str | None = None

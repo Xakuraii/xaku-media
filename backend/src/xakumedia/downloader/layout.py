@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ..core.config import default_config
 from ..models.media import MediaItem, MediaType
@@ -66,7 +66,20 @@ _KIND_FOLDERS = {
     MediaType.AUDIO: "Audio",
 }
 
-_GENERIC_PLATFORMS = {"", "gallery", "direct", "ytdlp", "gallerydl", "media", "unknown"}
+_GENERIC_PLATFORMS = {
+    "",
+    "gallery",
+    "direct",
+    "ytdlp",
+    "gallerydl",
+    "media",
+    "unknown",
+    "web",
+    "generic",
+    "html",
+    "other",
+    "others",
+}
 
 
 def _normalize_platform(value: str | None) -> str | None:
@@ -100,8 +113,9 @@ def _host_platform(url: str | None) -> str | None:
     for domain, platform in _HOST_ALIASES.items():
         if host == domain or host.endswith(f".{domain}"):
             return platform
-    # Unknown hosts still get their own folder so unlike sites never mix.
-    return _normalize_platform(host.split(".", 1)[0])
+    # Any non-focus host belongs to Others rather than substring-matching focus aliases.
+    safe = sanitize_username(host.split(".", 1)[0], fallback="")
+    return safe or "other"
 
 
 def platform_key(media_item: MediaItem) -> str:
@@ -259,6 +273,58 @@ def user_folder(media_item: MediaItem, base_dir: Path | str | None = None) -> st
     return primary
 
 
+_RESERVED_ALBUM_NAMES = frozenset({"images", "videos", "audio", "collections"})
+
+
+def album_rule_key(source_url: str) -> str:
+    """Return a stable canonical key for saved album destination rules."""
+    from ..scanning.favorite_cache import canonical_source_cache_key
+
+    base = canonical_source_cache_key(source_url)
+    if not base:
+        return ""
+    try:
+        parts = urlsplit((source_url or "").strip())
+        host = (parts.hostname or "").lower().removeprefix("www.").removeprefix("m.")
+        path = (parts.path or "").rstrip("/").lower()
+        query = parse_qs(parts.query)
+        if host in ("facebook.com", "fb.com"):
+            extra: dict[str, str] = {}
+            if path in ("/media/set", "/photo", "/photo.php"):
+                set_id = (query.get("set") or [None])[0]
+                if set_id:
+                    extra["set"] = set_id
+            elif path == "/permalink.php":
+                fbid = (query.get("story_fbid") or [None])[0]
+                uid = (query.get("id") or [None])[0]
+                if fbid:
+                    extra["story_fbid"] = fbid
+                if uid:
+                    extra["id"] = uid
+            if extra:
+                # Replace any partial query suffix from base when permalink params differ
+                root_base = base.split("?", 1)[0]
+                return f"{root_base}?{urlencode(sorted(extra.items()))}"
+    except ValueError:
+        pass
+    return base
+
+
+def album_folder(media_item: MediaItem) -> str | None:
+    """Return the sanitized optional album subfolder name for a media item."""
+    extra = media_item.metadata_extra or {}
+    raw = extra.get("album_folder")
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    safe = sanitize_username(cleaned, fallback="")
+    if not safe or safe in (".", "..") or safe.lower() in _RESERVED_ALBUM_NAMES:
+        return None
+    return safe
+
+
 def media_kind_folder(media_item: MediaItem) -> str:
     """Return the media-kind subfolder (``Videos``, ``Images``, ``Audio``)."""
     return _KIND_FOLDERS.get(media_item.media_type, "Images")
@@ -268,18 +334,19 @@ def destination_directory(media_item: MediaItem, base_dir: Path | str | None = N
     """Build the destination directory for one media item.
 
     ``base_dir`` is treated as the download root, not the final folder, so an
-    explicit target still receives the platform/user/media-type structure.
+    explicit target still receives the platform/user/[album/]media-type structure.
     """
     root = Path(base_dir) if base_dir else default_config.download_dir
-    return (
-        root
-        / platform_folder(media_item)
-        / user_folder(media_item, base_dir=root)
-        / media_kind_folder(media_item)
-    )
+    base = root / platform_folder(media_item) / user_folder(media_item, base_dir=root)
+    album = album_folder(media_item)
+    if album:
+        return base / album / media_kind_folder(media_item)
+    return base / media_kind_folder(media_item)
 
 
 __all__ = [
+    "album_folder",
+    "album_rule_key",
     "destination_directory",
     "media_kind_folder",
     "platform_folder",

@@ -242,12 +242,24 @@ function qualityTier(format: MediaFormatInfoPayload): number {
   return 0;
 }
 
+function isProgressiveVideoFallback(format: MediaFormatInfoPayload): boolean {
+  if (format.requires_merge) return false;
+  const container = (format.container || "").toLowerCase();
+  const isVideoContainer = ["mp4", "webm", "mov", "m4v", "mkv", "flv", "ogv"].includes(container);
+  if (!isVideoContainer) return false;
+  if (/audio/i.test(format.format_id || "") || /audio\s*only/i.test(format.resolution || "")) {
+    return false;
+  }
+  const hasExplicitAudio = Boolean(format.audio_codec && format.audio_codec !== "none");
+  return !format.video_codec && !hasExplicitAudio;
+}
+
 function hasVideo(format: MediaFormatInfoPayload): boolean {
-  return Boolean(format.video_codec && format.video_codec !== "none");
+  return Boolean(format.video_codec && format.video_codec !== "none") || isProgressiveVideoFallback(format);
 }
 
 function hasAudio(format: MediaFormatInfoPayload): boolean {
-  return Boolean(format.audio_codec && format.audio_codec !== "none");
+  return Boolean(format.audio_codec && format.audio_codec !== "none") || isProgressiveVideoFallback(format);
 }
 
 function formatSize(format: MediaFormatInfoPayload): number {
@@ -595,4 +607,185 @@ export function buildScanThumbnailCandidates(
     out.push({ url: clean, headers: entry.headers });
   }
   return out;
+}
+
+const ALBUM_HOST_ALIASES: Record<string, string> = {
+  "twitter.com": "x.com",
+  "mobile.twitter.com": "x.com",
+  "fb.com": "facebook.com",
+  "instagr.am": "instagram.com",
+  "youtu.be": "youtube.com",
+};
+
+const RESERVED_ALBUM_NAMES = new Set(["images", "videos", "audio", "collections"]);
+
+/**
+ * Canonical source URL key matching backend ``canonical_source_cache_key``.
+ */
+export function canonicalAlbumKey(url: string): string {
+  const raw = (url || "").trim();
+  if (!raw) return "";
+  const withScheme = raw.includes("://") ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(withScheme);
+    let host = parsed.hostname.toLowerCase();
+    for (const prefix of ["www.", "m.", "mobile."]) {
+      if (host.startsWith(prefix)) {
+        host = host.slice(prefix.length);
+      }
+    }
+    host = ALBUM_HOST_ALIASES[host] || host;
+    const path = (parsed.pathname || "").replace(/\/+$/, "");
+    const kept: Array<[string, string]> = [];
+    if (host === "facebook.com" && path.toLowerCase() === "/profile.php") {
+      const id = parsed.searchParams.get("id");
+      if (id) kept.push(["id", id]);
+    } else if (
+      host === "facebook.com" &&
+      ["/media/set", "/photo", "/photo.php"].includes(path.toLowerCase())
+    ) {
+      const setId = parsed.searchParams.get("set");
+      if (setId) kept.push(["set", setId]);
+    } else if (host === "facebook.com" && path.toLowerCase() === "/permalink.php") {
+      const id = parsed.searchParams.get("id");
+      const storyFbid = parsed.searchParams.get("story_fbid");
+      if (id) kept.push(["id", id]);
+      if (storyFbid) kept.push(["story_fbid", storyFbid]);
+    } else if (host === "youtube.com" && path.toLowerCase() === "/playlist") {
+      const list = parsed.searchParams.get("list");
+      if (list) kept.push(["list", list]);
+    } else {
+      const keys = Array.from(new Set(parsed.searchParams.keys())).sort();
+      for (const k of keys) {
+        if (["v", "id", "list"].includes(k.toLowerCase())) {
+          const val = parsed.searchParams.get(k);
+          if (val) kept.push([k, val]);
+        }
+      }
+    }
+    const qs =
+      kept.length > 0
+        ? `?${new URLSearchParams(kept).toString()}`
+        : "";
+    return `${parsed.protocol.toLowerCase()}//${host}${path}${qs}`;
+  } catch {
+    return raw.toLowerCase().replace(/\/+$/, "");
+  }
+}
+
+/**
+ * Return the display library folder name for a URL (5 main platforms or Others)
+ * using exact hostname matching so third-party domains never substring-match.
+ */
+export function platformLabelForUrl(sourceUrl: string): string {
+  const raw = (sourceUrl || "").trim();
+  if (!raw) return "Others";
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    const host = parsed.hostname.toLowerCase().replace(/^(www|m|mobile)\./, "");
+    const isHost = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+    if (isHost("facebook.com") || isHost("fb.com") || isHost("fb.watch")) return "Facebook";
+    if (isHost("instagram.com") || isHost("instagr.am")) return "Instagram";
+    if (isHost("tiktok.com")) return "Tiktok";
+    if (isHost("x.com") || isHost("twitter.com")) return "X";
+    if (isHost("youtube.com") || isHost("youtu.be")) return "Youtube";
+  } catch {
+    // fall through
+  }
+  return "Others";
+}
+
+/**
+ * Return true when a scan source represents an album/gallery/playlist/post set
+ * rather than a direct user/channel profile across all 5 main platforms & Others.
+ */
+export function isAlbumSourceUrl(
+  sourceUrl: string,
+  items?: DiscoveredMediaItem[]
+): boolean {
+  const raw = (sourceUrl || "").trim();
+  if (!raw) return false;
+  if (items?.some((it) => String(it.metadata_extra?.extractor || "").toLowerCase() === "web")) {
+    return true;
+  }
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    const host = parsed.hostname.toLowerCase().replace(/^(www|m|mobile)\./, "");
+    const isHost = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+    const path = parsed.pathname.toLowerCase();
+    const qs = parsed.search.toLowerCase();
+
+    if (isHost("youtube.com") || isHost("youtu.be")) {
+      return path.includes("/playlist") || parsed.searchParams.has("list");
+    }
+    if (isHost("tiktok.com")) {
+      return (
+        path.includes("/playlist/") ||
+        path.includes("/collection/") ||
+        path.includes("/photo/")
+      );
+    }
+    if (isHost("x.com") || isHost("twitter.com")) {
+      if (path.startsWith("/i/lists/")) return true;
+      if (/^\/(?:[^/]+|i(?:\/web)?)\/status\/\d+/.test(path)) {
+        return (items?.length ?? 0) > 1;
+      }
+      return false;
+    }
+    if (isHost("facebook.com") || isHost("fb.com")) {
+      return (
+        path.includes("/media/set") ||
+        /[?&]set=(?:a|pb|pcb)\./.test(qs) ||
+        path.includes("/album/") ||
+        path.includes("/albums/") ||
+        path.includes("/posts/") ||
+        path.includes("/share/p/") ||
+        (path === "/permalink.php" && parsed.searchParams.has("story_fbid"))
+      );
+    }
+    if (isHost("instagram.com") || isHost("instagr.am")) {
+      return (
+        /^\/(?:[^/]+\/)?p\//.test(path) ||
+        path.includes("/stories/highlights/")
+      );
+    }
+    return (
+      /\/(album|albums|gallery|galleries|set|sets|artworks|post|posts|photo-set|photoset)\//i.test(path) ||
+      (isHost("imgur.com") && (path.startsWith("/a/") || path.startsWith("/gallery/")))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeAlbumFolderName(raw: string): string {
+  const cleaned = (raw || "")
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/, "")
+    .trim()
+    .slice(0, 80);
+  if (!cleaned || cleaned === "." || cleaned === "..") return "";
+  if (RESERVED_ALBUM_NAMES.has(cleaned.toLowerCase())) return "";
+  return cleaned;
+}
+
+export function suggestAlbumFolderName(
+  sourceUrl: string,
+  titleHint?: string | null
+): string {
+  const cleanTitle = (titleHint || "").trim();
+  if (cleanTitle && !/^https?:\/\//i.test(cleanTitle)) {
+    const safeTitle = sanitizeAlbumFolderName(cleanTitle);
+    if (safeTitle) return safeTitle;
+  }
+  try {
+    const parsed = new URL(sourceUrl.includes("://") ? sourceUrl : `https://${sourceUrl}`);
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    const last = segs[segs.length - 1] || parsed.hostname;
+    const decoded = decodePercentText(last).replace(/[-_]+/g, " ").trim();
+    return sanitizeAlbumFolderName(decoded) || "Album";
+  } catch {
+    return "Album";
+  }
 }
