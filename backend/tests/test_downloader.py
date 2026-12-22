@@ -742,3 +742,85 @@ def test_download_manager_refreshes_expired_facebook_url_on_download_error(
         "https://cdn.example.com/fb-fresh.mp4",
     ]
     refresh_mock.assert_called_once()
+
+
+def test_download_manager_allows_direct_gallerydl_original_video(
+    temp_dest_dir: Path, tmp_path: Path
+) -> None:
+    """Standalone direct gallery-dl videos without codec metadata download normally."""
+    repo = MediaRepository(tmp_path / "picazor_direct.db")
+    manager = DownloadManager(max_concurrent=1, repository=repo)
+
+    direct_fmt = MediaFormatInfo(
+        format_id="original",
+        container="mp4",
+        video_codec="h264",
+        audio_codec=None,
+        is_direct_stream=True,
+        requires_merge=False,
+        url="https://picazor.com/uploads/sample/video.mp4",
+    )
+    item = _video_item_with([direct_fmt])
+    item.provider = "gallerydl"
+    item.metadata_extra = {"extractor": "picazor"}
+
+    streamed: list[str] = []
+
+    import xakumedia.downloader.manager as dm_mod
+
+    def fake_stream(url: str, destination_path: Path, **kwargs: Any) -> Path:
+        streamed.append(url)
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        destination_path.write_bytes(b"mp4-bytes")
+        return destination_path
+
+    with patch.object(dm_mod, "download_stream", side_effect=fake_stream):
+        manager.start_download(media_item=item, selected_format=direct_fmt)
+        manager._executor.shutdown(wait=True)
+
+    stored = repo.get_download_tasks(limit=5)[0]
+    assert stored.status == TaskStatus.COMPLETED
+    assert streamed == ["https://picazor.com/uploads/sample/video.mp4"]
+
+
+def test_download_stream_falls_back_to_curl_cffi_on_403(temp_dest_dir: Path) -> None:
+    """When plain httpx receives 403, stream downloader retries via curl_cffi Chrome TLS."""
+    dest = temp_dest_dir / "videos" / "cf_video.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"cloudflare-rescued-bytes"
+
+    forbidden_resp = MagicMock()
+    forbidden_resp.status_code = 403
+    forbidden_resp.reason_phrase = "Forbidden"
+    forbidden_resp.is_error = True
+    forbidden_resp.headers = {}
+    forbidden_resp.__enter__.return_value = forbidden_resp
+    forbidden_resp.__exit__.return_value = None
+
+    mock_client = MagicMock()
+    mock_client.stream.return_value = forbidden_resp
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = None
+
+    cf_resp = MagicMock()
+    cf_resp.status_code = 200
+    cf_resp.reason = "OK"
+    cf_resp.headers = {"content-length": str(len(payload))}
+    cf_resp.iter_content.return_value = [payload]
+
+    with (
+        patch("httpx.Client", return_value=mock_client),
+        patch("curl_cffi.requests.get", return_value=cf_resp) as cf_get_mock,
+    ):
+        final_path = download_stream(
+            url="https://cdn.example.com/videos/cf_video.mp4",
+            destination_path=dest,
+            task_id="task-cf-403",
+            headers={"Referer": "https://example.com/"},
+        )
+
+    assert final_path == dest
+    assert dest.read_bytes() == payload
+    assert cf_get_mock.called
+    assert cf_get_mock.call_args.kwargs.get("impersonate") == "chrome"
+

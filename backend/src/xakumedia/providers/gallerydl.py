@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from gallery_dl import config as gdl_config
 from gallery_dl import extractor as gdl_extractor
@@ -196,16 +196,38 @@ def _extension(meta: dict[str, Any], media_url: str) -> str:
     return "jpg"
 
 
-def _http_headers(meta: dict[str, Any]) -> dict[str, str]:
+def _derive_video_thumbnail_url(category: str, media_url: str, meta: dict[str, Any]) -> str | None:
+    """Return an explicit thumbnail URL, or derive Picazor's sibling 300px video poster."""
+    for key in ("thumbnail", "thumb", "poster", "preview", "cover", "display_url"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if category == "picazor" and media_url:
+        try:
+            parts = urlsplit(media_url)
+            if "/" in parts.path:
+                parent, name = parts.path.rsplit("/", 1)
+                if name and not name.startswith("300px_"):
+                    thumb_path = f"{parent}/300px_{name}.jpg"
+                    return urlunsplit((parts.scheme, parts.netloc, thumb_path, "", ""))
+        except Exception:
+            return None
+    return None
+
+
+def _http_headers(meta: dict[str, Any], default_referer: str | None = None) -> dict[str, str]:
     """Copy gallery-dl's per-file request headers into a plain string map."""
     raw = meta.get("_http_headers") or {}
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        str(key): str(value)
-        for key, value in raw.items()
-        if value is not None
-    }
+    headers: dict[str, str] = {}
+    if isinstance(raw, dict):
+        headers = {
+            str(key): str(value)
+            for key, value in raw.items()
+            if value is not None
+        }
+    if default_referer and not any(k.lower() == "referer" for k in headers):
+        headers["Referer"] = default_referer
+    return headers
 
 
 def _audio_codec(extension: str) -> str:
@@ -979,20 +1001,22 @@ class GalleryDlProvider(BaseProvider):
                 height = meta.get("height")
                 filesize = meta.get("filesize") or meta.get("size")
                 resolution = f"{width}x{height}" if width and height else None
+                explicit_vcodec = meta.get("video_codec") or meta.get("vcodec")
+                explicit_acodec = meta.get("audio_codec") or meta.get("acodec")
+                video_codec = (
+                    str(explicit_vcodec or "h264") if is_video else None
+                )
+                audio_codec = (
+                    str(explicit_acodec)
+                    if is_video and explicit_acodec
+                    else ("aac" if is_video and category in MUXED_VIDEO_CATEGORIES else None)
+                )
                 format_info = MediaFormatInfo(
                     format_id="original",
                     container=ext,
                     resolution=resolution,
-                    video_codec=(
-                        str(meta.get("video_codec") or meta.get("vcodec") or "h264")
-                        if is_video
-                        else None
-                    ),
-                    audio_codec=(
-                        str(meta.get("audio_codec") or "aac")
-                        if is_video and category in MUXED_VIDEO_CATEGORIES
-                        else None
-                    ),
+                    video_codec=video_codec,
+                    audio_codec=audio_codec,
                     width=width,
                     height=height,
                     filesize_bytes=filesize,
@@ -1000,7 +1024,7 @@ class GalleryDlProvider(BaseProvider):
                     url=media_url,
                     requires_merge=False,
                     format_note=meta.get("format") or "original",
-                    http_headers=_http_headers(meta),
+                    http_headers=_http_headers(meta, default_referer=safe_url),
                 )
                 published_ts = (
                     extract_published_timestamp(meta)
@@ -1033,9 +1057,15 @@ class GalleryDlProvider(BaseProvider):
                         or meta.get("username")
                         else _author_label(group_meta)
                     ),
-                    thumbnail_url=meta.get("thumbnail")
-                    or meta.get("display_url")
-                    or (media_url if media_type == MediaType.IMAGE else None),
+                    thumbnail_url=(
+                        _derive_video_thumbnail_url(category, media_url, meta)
+                        if media_type == MediaType.VIDEO
+                        else (
+                            meta.get("thumbnail")
+                            or meta.get("display_url")
+                            or media_url
+                        )
+                    ),
                     duration_seconds=float(meta["duration"])
                     if meta.get("duration")
                     else None,

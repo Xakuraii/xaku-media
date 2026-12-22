@@ -499,7 +499,9 @@ class RpcDispatcher:
                     if not isinstance(m_raw, dict):
                         continue
                     extra = m_raw.get("metadata_extra")
-                    if isinstance(extra, dict) and extra.get("album_folder"):
+                    if isinstance(extra, dict) and (
+                        extra.get("album_folder") or extra.get("album_mode") == "direct"
+                    ):
                         continue
                     src = str(m_raw.get("source_url") or "")
                     rule = rules.get(album_rule_key(src)) if src else None
@@ -919,6 +921,138 @@ class RpcDispatcher:
             repo = self.repository or default_repository
             deleted = repo.delete_domain_headers(str(domain))
             return {"deleted": deleted, "domain": domain}
+
+        def fetch_preview_range_handler(params: dict[str, Any]) -> dict[str, Any]:
+            import base64
+            import re as _re
+            from urllib.parse import urljoin, urlsplit
+
+            from ..utils.security import validate_url_security
+
+            raw_url = str(params.get("url") or "").strip()
+            if not raw_url:
+                raise TypeError("Parameter 'url' is required.")
+            method = "HEAD" if str(params.get("method") or "GET").upper() == "HEAD" else "GET"
+            raw_headers = params.get("headers") or {}
+            range_header = params.get("range_header")
+            cookie_header = params.get("cookie_header")
+
+            max_slice = 2 * 1024 * 1024
+            req_headers: dict[str, str] = {}
+            if isinstance(raw_headers, dict):
+                for k, v in raw_headers.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        lk = k.lower()
+                        if lk in ("host", "content-length", "connection", "range", "cookie"):
+                            continue
+                        req_headers[k] = v
+
+            if isinstance(range_header, str) and range_header.strip():
+                m = _re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", range_header, _re.IGNORECASE)
+                if m and m.group(1):
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = min(int(m.group(2)), start + max_slice - 1)
+                    else:
+                        end = start + max_slice - 1
+                    req_headers["Range"] = f"bytes={start}-{end}"
+                else:
+                    req_headers["Range"] = range_header.strip()
+            elif method == "GET":
+                req_headers["Range"] = f"bytes=0-{max_slice - 1}"
+
+            def _same_site(host_a: str, host_b: str) -> bool:
+                a = host_a.lower().strip(".")
+                b = host_b.lower().strip(".")
+                if a == b:
+                    return True
+                pa = a.split(".")
+                pb = b.split(".")
+                ra = ".".join(pa[-2:]) if len(pa) >= 2 else a
+                rb = ".".join(pb[-2:]) if len(pb) >= 2 else b
+                return ra == rb
+
+            try:
+                from curl_cffi import requests as cf_requests  # type: ignore[import-untyped]
+            except Exception as exc:
+                return {"status": 502, "headers": {}, "body_b64": "", "error": str(exc)}
+
+            current_url = raw_url
+            initial_host = urlsplit(raw_url).hostname or ""
+            forward_keys = (
+                "content-type",
+                "content-length",
+                "content-range",
+                "accept-ranges",
+                "cache-control",
+                "etag",
+                "last-modified",
+            )
+
+            for _ in range(6):
+                validate_url_security(current_url)
+                target_host = urlsplit(current_url).hostname or ""
+                hop_headers = dict(req_headers)
+                if (
+                    isinstance(cookie_header, str)
+                    and cookie_header.strip()
+                    and _same_site(initial_host, target_host)
+                ):
+                    hop_headers["Cookie"] = cookie_header.strip()
+
+                resp = cf_requests.request(
+                    method,
+                    current_url,
+                    headers=hop_headers,
+                    impersonate="chrome",
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=15,
+                )
+                try:
+                    status = int(resp.status_code)
+                    location = resp.headers.get("location") or resp.headers.get("Location")
+                    if status in (301, 302, 303, 307, 308) and location:
+                        current_url = urljoin(current_url, str(location))
+                        continue
+
+                    out_headers: dict[str, str] = {}
+                    lower_resp_headers = {
+                        str(k).lower(): str(v) for k, v in (resp.headers or {}).items()
+                    }
+                    for fk in forward_keys:
+                        val = lower_resp_headers.get(fk)
+                        if val:
+                            out_headers[fk] = val
+
+                    if method == "HEAD":
+                        return {"status": status, "headers": out_headers, "body_b64": ""}
+
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=128 * 1024):
+                        if not chunk:
+                            continue
+                        remaining = max_slice - len(buf)
+                        if remaining <= 0:
+                            break
+                        buf.extend(chunk[:remaining])
+                        if len(buf) >= max_slice:
+                            break
+
+                    if "content-length" in out_headers and len(buf) > 0:
+                        out_headers["content-length"] = str(len(buf))
+                    return {
+                        "status": status,
+                        "headers": out_headers,
+                        "body_b64": base64.b64encode(bytes(buf)).decode("ascii"),
+                    }
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+            return {"status": 502, "headers": {}, "body_b64": ""}
 
         def get_cookie_header_handler(params: dict[str, Any]) -> dict[str, Any]:
             url = params.get("url")
@@ -1561,6 +1695,7 @@ class RpcDispatcher:
         self.register("set_domain_headers", set_domain_headers_handler)
         self.register("delete_domain_headers", delete_domain_headers_handler)
         self.register("get_cookie_header", get_cookie_header_handler)
+        self.register("fetch_preview_range", fetch_preview_range_handler)
         self.register("save_source", save_source_handler)
         self.register("get_saved_sources", get_saved_sources_handler)
         self.register("get_source", get_source_handler)

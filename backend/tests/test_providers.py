@@ -3145,5 +3145,34 @@ def test_other_video_provider_falls_back_to_web_on_gallery_page(
     assert posts[0].media_items[0].original_url == "https://cdn.example.org/album-1.jpg"
 
 
+def test_gallerydl_picazor_video_thumbnail_and_referer() -> None:
+    """Picazor videos derive 300px poster thumbnails and default Referer headers."""
+    from xakumedia.providers.gallerydl import _derive_video_thumbnail_url, _http_headers
+
+    video_url = (
+        "https://picazor.com/uploads/s2/n26/th5/creator/set/clip-01.mp4"
+    )
+    assert (
+        _derive_video_thumbnail_url("picazor", video_url, {"extension": "mp4"})
+        == "https://picazor.com/uploads/s2/n26/th5/creator/set/300px_clip-01.mp4.jpg"
+    )
+    assert (
+        _derive_video_thumbnail_url(
+            "picazor",
+            video_url,
+            {"poster": "https://cdn.example.com/custom-poster.jpg"},
+        )
+        == "https://cdn.example.com/custom-poster.jpg"
+    )
+    assert _http_headers({}, default_referer="https://picazor.com/en/creator") == {
+        "Referer": "https://picazor.com/en/creator"
+    }
+    assert _http_headers(
+        {"_http_headers": {"referer": "https://custom.example/"}},
+        default_referer="https://picazor.com/en/creator",
+    ) == {"referer": "https://custom.example/"}
+
+
+
 
 
