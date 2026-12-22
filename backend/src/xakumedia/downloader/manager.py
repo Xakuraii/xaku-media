@@ -1266,17 +1266,26 @@ class DownloadManager:
 
             # Facebook reels sometimes have no audio stream at all (silent
             # clips, or the page exposes only a video-only DASH rendition).
-            # gallery-dl reports that honestly; failing the download would leave
-            # the user with nothing to play. Other providers keep the strict
-            # check because a missing audio partner there usually means a bad
-            # extraction, not a silent source.
-            if (
-                (media_item.provider or "").lower() == "gallerydl"
+            # Likewise, standalone direct gallery-dl video files (format_id="original",
+            # requires_merge=False) are already the source's complete file even
+            # when the extractor omits audio codec metadata. Other providers keep
+            # the strict check because a missing audio partner there usually means
+            # a bad extraction, not a silent or unannotated progressive source.
+            is_gallerydl = (media_item.provider or "").lower() == "gallerydl"
+            is_gallerydl_facebook = (
+                is_gallerydl
                 and media_item.metadata_extra.get("extractor") == "facebook"
-            ):
+            )
+            is_gallerydl_direct_original = (
+                is_gallerydl
+                and selected.is_direct_stream
+                and not selected.requires_merge
+                and selected.format_id == "original"
+            )
+            if is_gallerydl_facebook or is_gallerydl_direct_original:
                 logger.info(
-                    f"Facebook video {selected.format_id} has no audio track; "
-                    "downloading the silent stream."
+                    f"gallery-dl video {selected.format_id} has no declared audio track; "
+                    "downloading the standalone stream."
                 )
                 return selected, None, selected.url or media_item.original_url
 

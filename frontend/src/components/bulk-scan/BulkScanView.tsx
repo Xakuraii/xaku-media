@@ -840,6 +840,25 @@ export function BulkScanView({
     }
   };
 
+  const scanJobUrlByItemId = useMemo(() => {
+    const jobUrls = new Map<string, string>();
+    for (const job of activeJobs) {
+      if (job.snapshot.job_id && job.snapshot.url) {
+        jobUrls.set(job.snapshot.job_id, job.snapshot.url);
+      }
+    }
+    const map = new Map<string, string>();
+    for (const post of allPosts) {
+      const parentUrl = (jobUrls.get(post._job_id) || post.source_url || "").trim();
+      for (const item of post.media_items || []) {
+        if (item.id) {
+          map.set(item.id, parentUrl || (item.source_url || "").trim());
+        }
+      }
+    }
+    return map;
+  }, [activeJobs, allPosts]);
+
   const applyAlbumRulesToItems = useCallback(
     (
       items: DiscoveredMediaItem[],
@@ -848,7 +867,20 @@ export function BulkScanView({
       const rules = rulesOverride ?? sourceAlbumRules;
       return items.map((item) => {
         if (item.metadata_extra?.album_folder) return item;
-        const key = canonicalAlbumKey(item.source_url || "");
+        const scanUrl = (scanJobUrlByItemId.get(item.id) || item.source_url || "").trim();
+        // When scanning a user/profile URL, always route downloads into the creator root
+        // (Images/Videos) even if an individual post inside that scan is an album.
+        if (!scanUrl || !isAlbumSourceUrl(scanUrl, [item])) {
+          if (item.metadata_extra?.album_mode === "direct") return item;
+          return {
+            ...item,
+            metadata_extra: {
+              ...(item.metadata_extra || {}),
+              album_mode: "direct",
+            },
+          };
+        }
+        const key = canonicalAlbumKey(scanUrl);
         const rule = key ? rules[key] : undefined;
         if (rule && rule.mode === "album" && rule.name) {
           return {
@@ -862,7 +894,7 @@ export function BulkScanView({
         return item;
       });
     },
-    [sourceAlbumRules]
+    [scanJobUrlByItemId, sourceAlbumRules]
   );
 
   const enqueueResolvedItems = async (
@@ -934,35 +966,36 @@ export function BulkScanView({
       return false;
     }
 
-    // Check if any album/gallery/playlist sources do not yet have a saved folder choice.
+    // Prompt for an album subfolder ONLY when the scan job URL itself is an
+    // album/gallery/playlist. User-profile scans always save to the creator root.
     const unconfiguredByKey = new Map<string, AlbumDestinationPromptEntry>();
     if (window.api?.setSourceAlbumRule) {
-      const itemsBySource = new Map<string, DiscoveredMediaItem[]>();
+      const itemsByScanUrl = new Map<string, DiscoveredMediaItem[]>();
       for (const item of activeItems) {
-        const srcUrl = (item.source_url || "").trim();
-        if (!srcUrl) continue;
-        const list = itemsBySource.get(srcUrl) || [];
+        const scanUrl = (scanJobUrlByItemId.get(item.id) || item.source_url || "").trim();
+        if (!scanUrl) continue;
+        const list = itemsByScanUrl.get(scanUrl) || [];
         list.push(item);
-        itemsBySource.set(srcUrl, list);
+        itemsByScanUrl.set(scanUrl, list);
       }
 
-      for (const [srcUrl, srcItems] of itemsBySource.entries()) {
+      for (const [scanUrl, srcItems] of itemsByScanUrl.entries()) {
         if (srcItems.every((it) => Boolean(it.metadata_extra?.album_folder))) continue;
-        if (!isAlbumSourceUrl(srcUrl, srcItems)) continue;
-        const key = canonicalAlbumKey(srcUrl);
+        if (!isAlbumSourceUrl(scanUrl, srcItems)) continue;
+        const key = canonicalAlbumKey(scanUrl);
         if (!key || sourceAlbumRules[key]) continue;
         const existing = unconfiguredByKey.get(key);
         const countToAdd = srcItems.filter((it) => !it.metadata_extra?.album_folder).length;
         if (existing) {
           existing.itemCount += countToAdd;
         } else {
-          const postTitle = allPosts.find((p) => p.source_url === srcUrl)?.title;
+          const postTitle = allPosts.find((p) => p.source_url === scanUrl)?.title;
           unconfiguredByKey.set(key, {
             key,
-            sourceUrl: srcUrl,
-            platformLabel: platformLabelForUrl(srcUrl),
+            sourceUrl: scanUrl,
+            platformLabel: platformLabelForUrl(scanUrl),
             userLabel: srcItems[0]?.author || "media",
-            suggestedName: suggestAlbumFolderName(srcUrl, postTitle),
+            suggestedName: suggestAlbumFolderName(scanUrl, postTitle),
             itemCount: countToAdd,
           });
         }

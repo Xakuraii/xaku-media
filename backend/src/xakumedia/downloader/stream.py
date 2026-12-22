@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -37,6 +37,101 @@ from .throttler import BandwidthThrottler
 logger = get_logger("downloader.stream")
 
 
+class _CurlCffiStreamAdapter:
+    """Thin httpx-compatible wrapper around a streaming curl_cffi response."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self.status_code: int = int(response.status_code)
+        self.reason_phrase: str = str(getattr(response, "reason", "") or "")
+        self.is_error: bool = self.status_code >= 400
+        self.headers: dict[str, str] = {
+            str(k).lower(): str(v) for k, v in (response.headers or {}).items()
+        }
+
+    def iter_bytes(self, chunk_size: int = 512 * 1024) -> Iterator[bytes]:
+        yield from self._response.iter_content(chunk_size=chunk_size)
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        except Exception:
+            pass
+
+
+def _same_registrable_site(host_a: str, host_b: str) -> bool:
+    a = host_a.lower().strip(".")
+    b = host_b.lower().strip(".")
+    if a == b:
+        return True
+    parts_a = a.split(".")
+    parts_b = b.split(".")
+    root_a = ".".join(parts_a[-2:]) if len(parts_a) >= 2 else a
+    root_b = ".".join(parts_b[-2:]) if len(parts_b) >= 2 else b
+    return root_a == root_b
+
+
+@contextmanager
+def _open_curl_cffi_stream(
+    url: str,
+    headers: dict[str, str],
+    cookies: dict[str, str] | None = None,
+    timeout_seconds: float = 30.0,
+    dns_cache: DnsCache | None = None,
+) -> Iterator[_CurlCffiStreamAdapter | None]:
+    """Open a Chrome-TLS streaming GET via curl_cffi with SSRF-checked redirects."""
+    try:
+        from curl_cffi import requests as cf_requests  # type: ignore[import-untyped]
+    except Exception:
+        yield None
+        return
+
+    current_url = url
+    initial_host = urlsplit(url).hostname or ""
+    resp: Any = None
+    try:
+        for _ in range(6):
+            validate_url_security(current_url, dns_cache=dns_cache)
+            target_host = urlsplit(current_url).hostname or ""
+            req_headers = {
+                k: v for k, v in headers.items() if k.lower() not in ("host", "connection")
+            }
+            req_cookies = (
+                cookies if cookies and _same_registrable_site(initial_host, target_host) else None
+            )
+            resp = cf_requests.get(
+                current_url,
+                headers=req_headers,
+                cookies=req_cookies,
+                impersonate="chrome",
+                stream=True,
+                allow_redirects=False,
+                timeout=max(5.0, float(timeout_seconds)),
+            )
+            location = resp.headers.get("location") or resp.headers.get("Location")
+            if resp.status_code in (301, 302, 303, 307, 308) and location:
+                next_url = urljoin(current_url, str(location))
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                resp = None
+                current_url = next_url
+                continue
+            yield _CurlCffiStreamAdapter(resp)
+            return
+        yield None
+    except Exception as exc:
+        logger.debug(f"curl_cffi TLS fallback failed for {url}: {exc}")
+        yield None
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
 @contextmanager
 def _open_media_stream(
     client: httpx.Client,
@@ -44,7 +139,7 @@ def _open_media_stream(
     headers: dict[str, str],
     cookies: dict[str, str] | None = None,
     timeout: httpx.Timeout | float | None = None,
-) -> Iterator[httpx.Response]:
+) -> Iterator[Any]:
     """Open a GET stream, retrying once with an alternate UA when blocked (403).
 
     A number of hosts (e.g. Wikimedia's upload CDN) deny browser-spoofing UAs
@@ -85,10 +180,11 @@ def _open_accessible_stream(
     headers: dict[str, str],
     cookie_candidates: list[dict[str, str]],
     timeout: httpx.Timeout | float | None = None,
-) -> Iterator[httpx.Response]:
-    """Open a stream, failing over across alternate saved cookie profiles on 401/403."""
+    dns_cache: DnsCache | None = None,
+) -> Iterator[Any]:
+    """Open a stream, failing over across alternate cookies and Chrome TLS on 403."""
     with ExitStack() as stack:
-        response: httpx.Response | None = None
+        response: Any = None
         for idx, candidate in enumerate(cookie_candidates):
             stack.close()
             response = stack.enter_context(
@@ -101,6 +197,26 @@ def _open_accessible_stream(
                 continue
             break
         assert response is not None
+        if response.status_code == 403:
+            timeout_val = (
+                float(timeout.read)
+                if isinstance(timeout, httpx.Timeout) and timeout.read is not None
+                else (float(timeout) if isinstance(timeout, (int, float)) else 30.0)
+            )
+            primary_cookies = cookie_candidates[0] if cookie_candidates else None
+            logger.info(f"HTTP 403 from httpx, retrying with curl_cffi Chrome TLS: {url}")
+            cf_resp = stack.enter_context(
+                _open_curl_cffi_stream(
+                    url,
+                    headers,
+                    primary_cookies,
+                    timeout_seconds=timeout_val,
+                    dns_cache=dns_cache,
+                )
+            )
+            if cf_resp is not None and cf_resp.status_code < 400:
+                yield cf_resp
+                return
         yield response
 
 CHUNK_SIZE = 512 * 1024  # 512 KB streaming buffer (tuned across 256 KB-1 MB sweeps)
@@ -341,7 +457,7 @@ def download_stream(
                 "Waiting for server response...",
             )
             with _open_accessible_stream(
-                http_client, url, req_headers, cookie_candidates, timeout
+                http_client, url, req_headers, cookie_candidates, timeout, dns_cache=dns_cache
             ) as response:
                 if response.status_code in (401, 403):
                     unlink_part_on_error = True

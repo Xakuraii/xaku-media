@@ -48,6 +48,7 @@ import {
   sortLibraryItems,
   sortLibraryPlatforms,
   sortLibraryUsers,
+  summarizeLibraryUserFolders,
   type LibrarySortField,
   type LibrarySortOrder,
   type ResolvedLibraryAvatar,
@@ -1072,8 +1073,11 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                       <h3 className="truncate text-sm font-bold text-ink" title={user.name}>
                         {user.name}
                       </h3>
-                      <p className="font-mono text-[11px] text-muted">
-                        {user.folders.map((f) => f.name).join(" · ")}
+                      <p
+                        className="truncate font-mono text-[11px] text-muted"
+                        title={summarizeLibraryUserFolders(user.folders).title}
+                      >
+                        {summarizeLibraryUserFolders(user.folders).label}
                       </p>
                     </div>
                     {mergeMode ? (
@@ -1196,21 +1200,23 @@ export const DownloadLibraryView: React.FC<DownloadLibraryViewProps> = ({
                       setSelectedFolder(folder.name);
                       setFilter("all");
                     }}
-                    className="group flex items-center justify-between rounded-xl border border-hairline bg-surface p-4 text-left transition-all hover:border-accent/40 hover:bg-raised/40"
+                    className="group flex min-w-0 items-center justify-between gap-2 rounded-xl border border-hairline bg-surface p-4 text-left transition-all hover:border-accent/40 hover:bg-raised/40"
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-hairline bg-raised text-accent">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-hairline bg-raised text-accent">
                         <Icon className="h-5 w-5" />
                       </div>
-                      <div>
-                        <p className="text-sm font-bold text-ink">{folder.name}/</p>
-                        <p className="font-mono text-[11px] text-muted">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-bold text-ink" title={`${folder.name}/`}>
+                          {folder.name}/
+                        </p>
+                        <p className="truncate font-mono text-[11px] text-muted">
                           {folder.downloaded_count} files
                           {folder.skipped_count > 0 ? ` · ${folder.skipped_count} skipped` : ""}
                         </p>
                       </div>
                     </div>
-                    <ChevronRight className="h-4 w-4 text-faint group-hover:text-accent" />
+                    <ChevronRight className="h-4 w-4 shrink-0 text-faint group-hover:text-accent" />
                   </button>
                 );
               })}

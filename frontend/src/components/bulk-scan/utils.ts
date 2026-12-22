@@ -695,6 +695,21 @@ export function platformLabelForUrl(sourceUrl: string): string {
   return "Others";
 }
 
+const PROFILE_PATH_RE =
+  /\/(?:model|models|profile|profiles|user|users|creator|creators|artist|artists|channel|channels|performer|performers|star|stars|pornstar|pornstars|u)\/[^/]+/i;
+
+function isProfileLikeUrl(host: string, path: string): boolean {
+  if (PROFILE_PATH_RE.test(path)) return true;
+  if (/^\/@[^/]+/.test(path)) return true;
+  // Picazor creator profile URLs use /<lang>/<username> or /<username>
+  if (host === "picazor.com" || host.endsWith(".picazor.com")) {
+    const segs = path.split("/").filter(Boolean);
+    if (segs.length === 1) return true;
+    if (segs.length === 2 && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(segs[0])) return true;
+  }
+  return false;
+}
+
 /**
  * Return true when a scan source represents an album/gallery/playlist/post set
  * rather than a direct user/channel profile across all 5 main platforms & Others.
@@ -705,9 +720,6 @@ export function isAlbumSourceUrl(
 ): boolean {
   const raw = (sourceUrl || "").trim();
   if (!raw) return false;
-  if (items?.some((it) => String(it.metadata_extra?.extractor || "").toLowerCase() === "web")) {
-    return true;
-  }
   try {
     const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
     const host = parsed.hostname.toLowerCase().replace(/^(www|m|mobile)\./, "");
@@ -749,10 +761,19 @@ export function isAlbumSourceUrl(
         path.includes("/stories/highlights/")
       );
     }
-    return (
+    if (
       /\/(album|albums|gallery|galleries|set|sets|artworks|post|posts|photo-set|photoset)\//i.test(path) ||
       (isHost("imgur.com") && (path.startsWith("/a/") || path.startsWith("/gallery/")))
-    );
+    ) {
+      return true;
+    }
+    if (isProfileLikeUrl(host, path)) {
+      return false;
+    }
+    if (items?.some((it) => String(it.metadata_extra?.extractor || "").toLowerCase() === "web")) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

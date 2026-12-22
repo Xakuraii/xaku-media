@@ -13,6 +13,7 @@ import {
   sortLibraryItems,
   sortLibraryPlatforms,
   sortLibraryUsers,
+  summarizeLibraryUserFolders,
 } from "../src/components/downloadLibraryUtils";
 
 const makeItem = (
@@ -197,4 +198,41 @@ test("applyShiftRangeSelection selects forward, reverse, and single toggles clea
   const s4 = applyShiftRangeSelection(keys, s3.next, keys[3], keys[1], false);
   assert.equal(s4.next.has(keys[1]), false);
   assert.equal(s4.anchor, keys[1]);
+});
+
+test("summarizeLibraryUserFolders keeps creator cards compact when many subfolders exist", () => {
+  const mkFolder = (name: string) => ({
+    name,
+    media_type: "image" as const,
+    path: `C:/Downloads/Others/creator/${name}`,
+    downloaded_count: 1,
+    skipped_count: 0,
+    video_count: 0,
+    image_count: 1,
+    size_bytes: 100,
+    items: [],
+  });
+
+  const manyAlbums = summarizeLibraryUserFolders([
+    mkFolder("Images"),
+    mkFolder("Videos"),
+    mkFolder("Album A/Images"),
+    mkFolder("Album A/Videos"),
+    mkFolder("Album B/Images"),
+    mkFolder("Album C/Images"),
+  ]);
+  assert.equal(manyAlbums.label, "3 albums · Images · Videos");
+  assert.ok(manyAlbums.title.includes("Album A/Images"));
+  assert.ok(manyAlbums.title.includes("Album C/Images"));
+
+  const basicFolders = summarizeLibraryUserFolders([mkFolder("Images"), mkFolder("Videos")]);
+  assert.equal(basicFolders.label, "Images · Videos");
+
+  const manyPlain = summarizeLibraryUserFolders([
+    mkFolder("Images"),
+    mkFolder("Videos"),
+    mkFolder("Audio"),
+    mkFolder("Clips"),
+  ]);
+  assert.equal(manyPlain.label, "4 subfolders");
 });

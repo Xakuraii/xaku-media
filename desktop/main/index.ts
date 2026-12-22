@@ -272,6 +272,47 @@ function sameRegistrableSite(hostA: string, hostB: string): boolean {
   return root(a) === root(b);
 }
 
+async function fetchRemotePreviewViaPython(
+  entry: PreviewStreamEntry,
+  method: string,
+  rangeHeader: string | null,
+  headers: Record<string, string>
+): Promise<Response | null> {
+  try {
+    const resp = await pythonBridge.sendRequest<{
+      status?: number;
+      headers?: Record<string, string>;
+      body_b64?: string;
+    }>(
+      "fetch_preview_range",
+      {
+        url: entry.url,
+        method,
+        headers,
+        range_header: rangeHeader,
+        cookie_header: entry.cookieHeader || null,
+      },
+      20000
+    );
+    if (!resp || typeof resp.status !== "number") return null;
+    const outHeaders = new Headers();
+    if (resp.headers && typeof resp.headers === "object") {
+      for (const [k, v] of Object.entries(resp.headers)) {
+        if (typeof v === "string" && v) {
+          outHeaders.set(k, v);
+        }
+      }
+    }
+    if (method.toUpperCase() === "HEAD") {
+      return new Response(null, { status: resp.status, headers: outHeaders });
+    }
+    const body = resp.body_b64 ? Buffer.from(resp.body_b64, "base64") : new Uint8Array(0);
+    return new Response(body, { status: resp.status, headers: outHeaders });
+  } catch {
+    return null;
+  }
+}
+
 async function fetchRemoteStreamViaNode(
   entry: PreviewStreamEntry,
   method: string,
@@ -310,6 +351,7 @@ async function fetchRemoteStreamViaNode(
 
     const result = await new Promise<
       | { kind: "redirect"; location: string }
+      | { kind: "forbidden" }
       | { kind: "response"; response: Response }
     >((resolve, reject) => {
       const client = parsedTarget.protocol === "https:" ? https : http;
@@ -328,6 +370,11 @@ async function fetchRemoteStreamViaNode(
           if (location && [301, 302, 303, 307, 308].includes(status)) {
             incoming.resume();
             resolve({ kind: "redirect", location: Array.isArray(location) ? location[0] : location });
+            return;
+          }
+          if (status === 403) {
+            incoming.resume();
+            resolve({ kind: "forbidden" });
             return;
           }
 
@@ -391,6 +438,14 @@ async function fetchRemoteStreamViaNode(
       });
       req.end();
     });
+
+    if (result.kind === "forbidden") {
+      const cfResp = await fetchRemotePreviewViaPython(entry, currentMethod, rangeHeader, outHeaders);
+      if (cfResp && cfResp.status < 400) {
+        return cfResp;
+      }
+      return cfResp ?? new Response("Forbidden", { status: 403 });
+    }
 
     if (result.kind === "response") {
       return result.response;
