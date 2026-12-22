@@ -124,6 +124,43 @@ export function sortLibraryFolders(
     );
 }
 
+/**
+ * Summarize a creator's subfolders as a compact single line so creator cards
+ * stay uniform in height even when they contain many album subfolders.
+ */
+export function summarizeLibraryUserFolders(folders: LibraryKindFolder[]): {
+  label: string;
+  title: string;
+} {
+  if (!folders || folders.length === 0) {
+    return { label: "Empty", title: "No subfolders" };
+  }
+  const fullTitle = folders.map((f) => f.name).join(" · ");
+  const albumNames = new Set<string>();
+  const rootKinds = new Set<string>();
+  for (const folder of folders) {
+    const slashIdx = folder.name.indexOf("/");
+    if (slashIdx > 0) {
+      albumNames.add(folder.name.slice(0, slashIdx));
+    } else {
+      rootKinds.add(folder.name);
+    }
+  }
+  if (albumNames.size > 0) {
+    const parts: string[] = [
+      `${albumNames.size} ${albumNames.size === 1 ? "album" : "albums"}`,
+    ];
+    for (const kind of rootKinds) {
+      parts.push(kind);
+    }
+    return { label: parts.join(" · "), title: fullTitle };
+  }
+  if (folders.length > 3) {
+    return { label: `${folders.length} subfolders`, title: fullTitle };
+  }
+  return { label: fullTitle, title: fullTitle };
+}
+
 export function sortLibraryItems<T extends { item: LibraryEntryItem }>(
   entries: T[],
   field: LibrarySortField,
