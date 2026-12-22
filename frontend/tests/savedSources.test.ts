@@ -391,6 +391,45 @@ test("album source detection, canonical keys, and folder sanitization behave cle
   assert.equal(isAlbumSourceUrl("https://www.instagram.com/creator/"), false);
   assert.equal(isAlbumSourceUrl("https://www.facebook.com/creator"), false);
   assert.equal(
+    isAlbumSourceUrl("https://picazor.com/en/h___rvn", [
+      {
+        id: "1",
+        source_url: "https://picazor.com/en/h___rvn",
+        media_type: "video",
+        original_url: "https://picazor.com/uploads/clip.mp4",
+        available_formats: [],
+        metadata_extra: { extractor: "web" },
+      },
+    ]),
+    false
+  );
+  assert.equal(
+    isAlbumSourceUrl("https://example.com/model/creator-name", [
+      {
+        id: "1",
+        source_url: "https://example.com/model/creator-name",
+        media_type: "image",
+        original_url: "https://cdn.example.com/1.jpg",
+        available_formats: [],
+        metadata_extra: { extractor: "web" },
+      },
+    ]),
+    false
+  );
+  assert.equal(
+    isAlbumSourceUrl("https://example.com/user/alice", [
+      {
+        id: "1",
+        source_url: "https://example.com/user/alice",
+        media_type: "image",
+        original_url: "https://cdn.example.com/1.jpg",
+        available_formats: [],
+        metadata_extra: { extractor: "web" },
+      },
+    ]),
+    false
+  );
+  assert.equal(
     isAlbumSourceUrl("https://x.com/creator/status/123", [
       { id: "1", source_url: "https://x.com/creator/status/123", media_type: "image", original_url: "https://a", available_formats: [] },
     ]),

@@ -2702,7 +2702,9 @@ class MediaRepository:
 
         for item in items:
             extra = getattr(item, "metadata_extra", None)
-            if isinstance(extra, dict) and extra.get("album_folder"):
+            if isinstance(extra, dict) and (
+                extra.get("album_folder") or extra.get("album_mode") == "direct"
+            ):
                 continue
             src = getattr(item, "source_url", None) or ""
             key = album_rule_key(src)
