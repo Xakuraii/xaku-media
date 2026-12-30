@@ -803,7 +803,7 @@ export interface SmartMediaAssetRecord {
 export interface SmartScanSessionRecord {
   id: string;
   collection_id: string;
-  scan_type: "initial" | "incremental";
+  scan_type: "initial" | "incremental" | "rescan";
   status: string;
   phase: string;
   discovered_files: number;
@@ -1654,6 +1654,7 @@ export interface DesktopApi {
     collection_id: string;
     retry_failed_only?: boolean;
     force_reanalyze?: boolean;
+    rescan_all?: boolean;
   }) => Promise<{ session: SmartScanSessionRecord }>;
   scPauseScan?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;
   scResumeScan?: (collectionId: string) => Promise<{ session: SmartScanSessionRecord | null }>;

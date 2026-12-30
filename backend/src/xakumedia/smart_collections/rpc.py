@@ -172,11 +172,13 @@ def register_smart_collections_handlers(dispatcher: Any) -> None:
             raise TypeError("Parameter 'collection_id' is required.")
         retry_failed = bool(params.get("retry_failed_only", False))
         force = bool(params.get("force_reanalyze", False))
+        rescan_all = bool(params.get("rescan_all", False))
         mgr = _manager_for_dispatcher(dispatcher)
         session = mgr.start_scan(
             col_id,
             retry_failed_only=retry_failed,
             force_reanalyze=force,
+            rescan_all=rescan_all,
             background=True,
         )
         return {"session": session}

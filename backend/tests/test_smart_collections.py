@@ -695,3 +695,110 @@ def test_smart_collection_categories_crud_manifest_and_backup(tmp_path: Path) ->
     updated = mgr.update_settings(col["id"], category="Cosplay")
     assert updated is not None
     assert updated["category"] == "Cosplay"
+
+
+def test_rescan_all_detects_existing_archive_duplicates_and_cleans_dropped_item(
+    tmp_path: Path,
+) -> None:
+    """Rescan All checks existing Collection items against each other and removes dropped dups."""
+    dl_dir, _, _, mgr = _init_env(tmp_path)
+    fb_img = dl_dir / "Facebook" / "rescan_user" / "images"
+    ig_img = dl_dir / "Instagram" / "rescan_user" / "images"
+    fb_img.mkdir(parents=True, exist_ok=True)
+    ig_img.mkdir(parents=True, exist_ok=True)
+
+    # First import 1 original photo + 1 unique photo cleanly
+    orig_p = _make_patterned_image(fb_img / "a_orig.png", width=640, height=480, seed=44)
+    _make_patterned_image(fb_img / "unique_keep.png", width=480, height=360, seed=91)
+
+    col = mgr.create_collection(
+        name="Rescan Star",
+        storage_mode="copy",
+        source_folders=[
+            {
+                "platform": "Facebook",
+                "source_name": "rescan_user",
+                "relative_path": "Facebook/rescan_user",
+            },
+            {
+                "platform": "Instagram",
+                "source_name": "rescan_user",
+                "relative_path": "Instagram/rescan_user",
+            },
+        ],
+    )
+    s1 = mgr.start_scan(col["id"], background=False)
+    assert s1["unique_auto_imported"] == 2
+    assert s1["duplicate_groups"] == 0
+
+    # Simulate an older missed duplicate already imported into Collections/Rescan Star/images/
+    # (e.g. a mirrored/flipped copy of a_orig.png that slipped through before v3)
+    dup_src = ig_img / "a_mirrored.jpg"
+    with Image.open(orig_p) as im:
+        im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(dup_src, format="JPEG", quality=82)
+
+    from xakumedia.smart_collections.models import SmartMediaAsset
+    from xakumedia.smart_collections.recovery import import_unique_or_keeper_asset
+    from xakumedia.utils.stable_ids import stable_id
+
+    dup_rel = "Instagram/rescan_user/images/a_mirrored.jpg"
+    dup_asset = SmartMediaAsset(
+        id=stable_id("sc_asset", col["id"], dup_rel),
+        collection_id=col["id"],
+        source_id=col["linked_sources"][1]["id"],
+        origin="source",
+        platform="Instagram",
+        relative_path=dup_rel,
+        filename=dup_src.name,
+        media_type="image",
+        extension="jpg",
+        file_size=dup_src.stat().st_size,
+        mtime_ns=int(dup_src.stat().st_mtime_ns),
+        analysis_status="ok",
+    )
+    mgr.repo.upsert_assets_batch([dup_asset])
+    import_unique_or_keeper_asset(
+        mgr.repo,
+        col["id"],
+        dup_asset,
+        storage_mode="copy",
+        download_dir=dl_dir,
+    )
+    assert len(mgr.list_collection_items(col["id"])) == 3
+
+    # Run Rescan All -> MUST compare existing Collection archive items against each other!
+    s_rescan = mgr.start_scan(col["id"], rescan_all=True, background=False)
+    assert s_rescan["status"] == "completed"
+    assert s_rescan["scan_type"] == "rescan"
+    assert s_rescan["duplicate_groups"] == 1
+
+    groups = mgr.list_duplicate_groups(col["id"], status="pending")
+    assert len(groups) == 1
+    grp = groups[0]
+    assert len(grp["members"]) == 2
+    assert all(m["is_existing_collection"] for m in grp["members"])
+
+    # Resolving with keep_recommended MUST keep the better existing copy and remove the other!
+    mgr.resolve_review_group(
+        collection_id=col["id"],
+        group_id=grp["id"],
+        action="keep_recommended",
+    )
+    remaining = mgr.list_collection_items(col["id"])
+    assert len(remaining) == 2
+
+    # Files on disk must be cleanly resequenced _0001.._0002 with no orphaned duplicate
+    col_dir = Path(col["folder_path"])
+    disk_files = sorted(p.name for p in (col_dir / "images").iterdir() if p.is_file())
+    assert len(disk_files) == 2
+    assert [n.rsplit(".", 1)[0] for n in disk_files] == [
+        "Rescan_Star_img_0001",
+        "Rescan_Star_img_0002",
+    ]
+
+    # Follow-up incremental New Scan must NOT re-import the dropped duplicate source!
+    s_next = mgr.start_scan(col["id"], background=False)
+    assert s_next["unique_auto_imported"] == 0
+    assert s_next["duplicate_groups"] == 0
+    assert len(mgr.list_collection_items(col["id"])) == 2
+

@@ -6,6 +6,7 @@ import {
   Link2,
   Play,
   RefreshCw,
+  RotateCcw,
 } from "lucide-react";
 import type {
   DiscoveredMediaItem,
@@ -136,7 +137,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
 
   const handleStartScan = async (
     collectionId: string,
-    opts?: { retryFailed?: boolean; force?: boolean }
+    opts?: { retryFailed?: boolean; force?: boolean; rescanAll?: boolean }
   ) => {
     if (startingScanId === collectionId) return;
     setBanner(null);
@@ -146,6 +147,7 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
         collection_id: collectionId,
         retry_failed_only: Boolean(opts?.retryFailed),
         force_reanalyze: Boolean(opts?.force),
+        rescan_all: Boolean(opts?.rescanAll),
       });
       if (res?.session) {
         setActiveScans((prev) => ({ ...prev, [collectionId]: res.session }));
@@ -297,7 +299,10 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
           onStartScan={(cid, opts) => {
             setSelectedCollectionId(cid);
             setDetailTab("overview");
-            void handleStartScan(cid, { force: opts?.force });
+            void handleStartScan(cid, {
+              force: opts?.force,
+              rescanAll: opts?.rescanAll,
+            });
           }}
           onManageSources={(col) => setManageSourcesTarget(col)}
           onRecoverStorage={(cid) => setRecoveryTargetId(cid)}
@@ -400,6 +405,23 @@ export const SmartCollectionsView: React.FC<SmartCollectionsViewProps> = ({
                   <Play className="h-3.5 w-3.5" />
                 )}
                 <span>New Scan</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void handleStartScan(activeCollection.id, { rescanAll: true })
+                }
+                disabled={
+                  startingScanId === activeCollection.id ||
+                  activeScans[activeCollection.id]?.status === "running" ||
+                  activeScans[activeCollection.id]?.status === "queued"
+                }
+                title="Re-scan all existing Collection archive items & linked folders to detect any missed duplicates"
+                className="px-3 py-1.5 rounded-xl bg-raised border border-hairline text-xs font-medium text-ink hover:border-[#e53945]/40 hover:text-[#e53945] flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Rescan All</span>
               </button>
 
               <button
