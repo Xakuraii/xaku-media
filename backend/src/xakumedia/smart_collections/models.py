@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-SC_ALGO_VERSION = 2
+SC_ALGO_VERSION = 3
 SC_MANIFEST_SCHEMA_VERSION = 1
 
 StorageMode = Literal["hardlink", "copy", "move"]
@@ -166,7 +166,7 @@ class SmartScanSession(BaseModel):
 
     id: str
     collection_id: str
-    scan_type: Literal["initial", "incremental"] = "incremental"
+    scan_type: Literal["initial", "incremental", "rescan"] = "incremental"
     status: str = "queued"
     phase: str = "idle"
     discovered_files: int = 0

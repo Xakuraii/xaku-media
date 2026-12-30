@@ -8,8 +8,8 @@
 *Hybrid Rust + Python engine · Multi-platform discovery · Quality-aware FFmpeg muxing · Zero telemetry*
 
 <p>
-  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.4.0">
-    <img src="https://img.shields.io/badge/release-v2.4.0-e11d48?style=flat-square" alt="Release v2.4.0" />
+  <a href="https://github.com/Xakuraii/xaku-media/releases/tag/v2.5.0">
+    <img src="https://img.shields.io/badge/release-v2.5.0-e11d48?style=flat-square" alt="Release v2.5.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
 <p>
   <a href="#what-is-xakumedia">What is XakuMedia?</a> •
   <a href="#download--installation">Download</a> •
-  <a href="#whats-new-in-v240">What&apos;s New in v2.4.0</a> •
+  <a href="#whats-new-in-v250">What&apos;s New in v2.5.0</a> •
   <a href="#supported-platforms">Supported Platforms</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#development--build-from-source">Build from Source</a> •
@@ -48,10 +48,14 @@ Downloading videos or photos from a specific creator or channel **one by one** w
 
 ---
 
-## What's New in v2.4.0
+## What's New in v2.5.0
 
-Version **2.4.0** adds **Universal Public Website Scanning**, **Direct Progressive MP4 Previews**, **Album Subfolder Prompt & Persistent Routing** across all 5 main platforms and `Others`, **Download Library Shift+Click Multi-Select & Live Rescan Sync**, and **Markdown Release Notes Preview** inside the desktop Update popup on top of **Smart Collections** and the **Rust** transfer core:
+Version **2.5.0** upgrades **Smart Collections** to the **v3 Visual & Temporal Accuracy Engine** and adds **Rescan All** archive deduplication & cleanup on top of **Universal Web Scanning**, **Album Subfolder Routing**, and the **Rust** transfer core:
 
+- **🎯 Smart Collections v3 Visual & Temporal Accuracy (`engine-rs`, `SC_ALGO_VERSION = 3`):** Catches mirrored flips, portrait/landscape aspect crops, Instagram Story frames, border/caption trims, and B&W/color-graded reposts (with EXIF orientation normalization and per-scan `GrayThumbCache`); matches still/same-picture videos across any duration even with different audio or fade-in/out; detects speed-shifted clips via harmonic FFmpeg sampling and constant-rate sequence alignment; and eliminates burst-photo/same-shoot false positives with interior-block `center_intact` verification.
+- **🔄 Smart Collections `Rescan All` (`manager.py`, `SmartCollectionsView.tsx`):** Re-scans existing `Collections/<Name>/` archive items against each other and linked folders in one unified review flow, permanently deleting resolved dropped items from disk and SQLite and resequencing remaining collection filenames.
+
+### Foundation Highlights (v2.0 – v2.4)
 - **🌐 Universal Web Scanning (`GenericWebProvider` / `OtherWebProvider`):** Scans any public video site, multi-page image gallery, or HTML5/HLS webpage (plus ~1,750+ dedicated `yt-dlp` extractors) into `Others/` while keeping `Facebook`, `Instagram`, `Tiktok`, `X`, and `Youtube` strictly separate—enforcing SSRF protections and respecting HTTP 401/403/CAPTCHA walls.
 - **▶️ Direct Progressive MP4 Previews (`extractors/video.py`, `App.tsx`):** Preserves direct progressive HTTPS MP4 formats even when `vcodec`/`acodec` metadata is omitted (fixing third-party video previews) with Range streaming through Electron's secure preview proxy.
 - **🗂️ Album Subfolder Prompt & Persistent Routing (`AlbumDestinationModal`, `layout.py`):** When downloading from albums, playlists, carousels, or web galleries across all 5 main platforms and `Others`, choose **Album subfolder** (`<Platform>/<user>/<Album Name>/{Images,Videos}`) or **Direct in root folder** (`<Platform>/<user>/{Images,Videos}`). Choices persist per URL (including portable Backup & Restore) with independent per-album `xakumedia-library.json` manifests.
@@ -93,10 +97,10 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.4.0.exe` | ~177 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.4.0.exe` | ~156 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.5.0.exe` | ~177.3 MiB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.5.0.exe` | ~156.5 MiB | Single-file zero-install binary |
 
-Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.4.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
+Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.5.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 
 ### Windows SmartScreen Notice
 Releases are currently unsigned open-source binaries, so Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**, or build directly from source below.
@@ -215,9 +219,9 @@ npm run build
 npm run package:win
 ```
 
-Output installers are written to versioned directory `dist-package/v2.4.0/`:
-- `XakuMedia-Setup-2.4.0.exe` (NSIS Installer)
-- `XakuMedia-Portable-2.4.0.exe` (Portable Executable)
+Output installers are written to versioned directory `dist-package/v2.5.0/`:
+- `XakuMedia-Setup-2.5.0.exe` (NSIS Installer)
+- `XakuMedia-Portable-2.5.0.exe` (Portable Executable)
 - `win-unpacked/XakuMedia.exe` (Unpacked runtime directory)
 
 ---
@@ -227,11 +231,11 @@ Output installers are written to versioned directory `dist-package/v2.4.0/`:
 | Document | Description |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Three-tier desktop architecture, IPC boundaries, and core data flows |
-| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.4.0 changes, and verified test benchmarks |
+| **[docs/CURRENT_STATE.md](docs/CURRENT_STATE.md)** | Complete milestone log, v2.5.0 changes, and verified test benchmarks |
 | **[docs/DATABASE.md](docs/DATABASE.md)** | SQLite database schema, migrations, portable JSON backup, and maintenance CLI |
 | **[docs/IPC_API.md](docs/IPC_API.md)** | Stdio JSON-RPC 2.0 specification and Electron preload contracts |
 | **[docs/SECURITY.md](docs/SECURITY.md)** | Threat model, SSRF multi-format IP guards, NTFS ADS & path safety |
-| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.4.0 changelog, architecture highlights, and installer artifacts |
+| **[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)** | v2.5.0 changelog, architecture highlights, and installer artifacts |
 | **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** | Vercel landing page deployment and GitHub Releases distribution |
 | **[docs/SETUP.md](docs/SETUP.md)** | Detailed local environment and packaging instructions |
 

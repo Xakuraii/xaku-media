@@ -64,7 +64,11 @@ export const ScanProgressPanel: React.FC<ScanProgressPanelProps> = ({
           )}
           <div>
             <div className="text-xs font-bold text-ink flex items-center space-x-2">
-              <span className="capitalize">{session.scan_type} Scan</span>
+              <span className="capitalize">
+                {session.scan_type === "rescan"
+                  ? "Rescan All"
+                  : `${session.scan_type} Scan`}
+              </span>
               <span className="px-1.5 py-0.5 rounded bg-raised border border-hairline text-[10px] font-mono uppercase text-muted">
                 {session.status}
               </span>

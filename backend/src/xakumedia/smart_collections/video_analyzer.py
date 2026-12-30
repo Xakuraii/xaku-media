@@ -189,17 +189,21 @@ def probe_video_metadata(
 
 
 def _choose_sample_step(duration_seconds: float) -> tuple[float, int]:
-    """Choose adaptive sampling interval (seconds) capped at <= 42 representative frames."""
+    """Choose harmonic sampling intervals (0.25s / 0.5s / 1.0s / Ns) capped at <= 48 frames.
+
+    Harmonic intervals keep short cut clips (0.25s) in phase with medium (0.5s) and long
+    (1.0s+) source videos so trimmed reposts align without sample-grid phase drift.
+    """
     if duration_seconds <= 0.5:
         return 0.25, 2
-    if duration_seconds <= 4.0:
-        step = max(0.35, duration_seconds / 10.0)
-        return step, 12
-    if duration_seconds <= 32.0:
-        step = max(0.75, duration_seconds / 32.0)
-        return step, 34
-    step = max(1.0, duration_seconds / 42.0)
-    return step, 42
+    if duration_seconds <= 6.0:
+        return 0.25, 24
+    if duration_seconds <= 24.0:
+        return 0.5, 48
+    if duration_seconds <= 48.0:
+        return 1.0, 48
+    step = float(max(2, round(duration_seconds / 48.0)))
+    return step, 48
 
 
 def extract_video_frame_fingerprints(
@@ -216,8 +220,13 @@ def extract_video_frame_fingerprints(
 
     dur = float(duration_seconds or 0.0)
     step_sec, max_frames = _choose_sample_step(dur)
-    sample_fps = 1.0 / max(step_sec, 0.1)
 
+    # Use `select` + `-vsync 0` instead of `fps=` so sampled frames land directly on
+    # exact harmonic timestamps (0.0, step, 2*step...) instead of anti-phase midpoints.
+    vf_expr = (
+        f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{step_sec:.4f}),"
+        f"scale={FRAME_ANALYSIS_SIZE}:{FRAME_ANALYSIS_SIZE}:flags=bilinear"
+    )
     cmd = [
         ffmpeg_bin,
         "-v",
@@ -230,7 +239,9 @@ def extract_video_frame_fingerprints(
         "-sn",
         "-dn",
         "-vf",
-        f"fps={sample_fps:.6f},scale={FRAME_ANALYSIS_SIZE}:{FRAME_ANALYSIS_SIZE}:flags=bilinear",
+        vf_expr,
+        "-vsync",
+        "0",
         "-frames:v",
         str(max_frames),
         "-f",

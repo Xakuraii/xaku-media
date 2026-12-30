@@ -86,7 +86,21 @@ fn build_clusters_for_edges<'a>(
                 }
             }
             let ratio = verified_links as f64 / group.len() as f64;
-            if exact_link || ratio >= 0.60 {
+            let anchor_key = if anchor < cand {
+                (anchor, cand)
+            } else {
+                (cand, anchor)
+            };
+            let anchor_edge_sim = edge_lookup
+                .get(&anchor_key)
+                .map(|e| e.similarity_score)
+                .unwrap_or(0.0);
+            // Candidate is already directly verified against `anchor` (depth-1 star edge,
+            // never a transitive hop). High-confidence direct matches to `anchor` (>= 0.90)
+            // always join `anchor`'s album so multi-transform siblings (e.g. flip + crop + B&W
+            // + letterbox of the same original) stay unified without enabling A-B-C chaining.
+            let min_ratio = if group.len() <= 3 { 0.50 } else { 0.60 };
+            if exact_link || anchor_edge_sim >= 0.90 || ratio >= min_ratio {
                 group.push(cand);
                 assigned.insert(cand);
             }

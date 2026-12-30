@@ -355,11 +355,14 @@ class SmartCollectionsManager:
         *,
         retry_failed_only: bool = False,
         force_reanalyze: bool = False,
+        rescan_all: bool = False,
         background: bool = True,
     ) -> dict[str, Any]:
         col = self.repo.get_collection(collection_id, download_dir=self.download_dir)
         if col is None:
             raise ValueError(f"Smart Collection '{collection_id}' not found.")
+
+        effective_rescan_all = bool(rescan_all or force_reanalyze)
 
         with self._lock:
             existing_rt = self._active_scans.get(collection_id)
@@ -368,7 +371,10 @@ class SmartCollectionsManager:
 
             existing_items = self.repo.list_collection_items(collection_id, status="approved")
             is_initial = not existing_items and col.last_scan_at is None
-            scan_type = "initial" if is_initial else "incremental"
+            if effective_rescan_all and not is_initial:
+                scan_type: Any = "rescan"
+            else:
+                scan_type = "initial" if is_initial else "incremental"
             scan_id = f"scscan_{uuid.uuid4().hex[:12]}"
             session = SmartScanSession(
                 id=scan_id,
@@ -390,6 +396,7 @@ class SmartCollectionsManager:
                 rt,
                 retry_failed_only=retry_failed_only,
                 force_reanalyze=force_reanalyze,
+                rescan_all=effective_rescan_all,
             )
             return final_session.model_dump()
 
@@ -399,6 +406,7 @@ class SmartCollectionsManager:
             kwargs={
                 "retry_failed_only": retry_failed_only,
                 "force_reanalyze": force_reanalyze,
+                "rescan_all": effective_rescan_all,
             },
             name=f"sc-scan-{collection_id[:8]}",
             daemon=True,
@@ -491,6 +499,7 @@ class SmartCollectionsManager:
         *,
         retry_failed_only: bool = False,
         force_reanalyze: bool = False,
+        rescan_all: bool = False,
     ) -> SmartScanSession:
         t0 = time.monotonic()
         base_dl = self.download_dir
@@ -550,10 +559,16 @@ class SmartCollectionsManager:
             existing_fps_map = self.repo.get_fingerprints_map(col_id)
 
             # Build lookup by exact_blake3 for zero-decode reuse on renamed/moved files
+            # (only reuse fingerprints built with the current algorithm version!)
             fp_by_exact: dict[str, tuple[SmartMediaAsset, SmartMediaFingerprint]] = {}
             for ea in existing_assets_list:
                 efp = existing_fps_map.get(ea.id)
-                if efp and efp.exact_blake3 and ea.analysis_status == "ok":
+                if (
+                    efp
+                    and efp.exact_blake3
+                    and efp.algo_version == SC_ALGO_VERSION
+                    and ea.analysis_status == "ok"
+                ):
                     fp_by_exact.setdefault(efp.exact_blake3, (ea, efp))
 
             present_keys = {(str(e["origin"]), str(e["relative_path"])) for e in scanned}
@@ -932,12 +947,15 @@ class SmartCollectionsManager:
                 if a.origin == "source" and a.relative_path in excluded_keys:
                     continue
 
-                is_query = (a.origin == "source") and (
+                is_source_candidate = (a.origin == "source") and (
                     a.id in newly_ok_asset_ids
                     or a.id in pending_source_ids
                     or a.relative_path not in approved_source_paths
                 )
-                if is_query:
+                # In Rescan All mode, every active Collection archive item is ALSO queried so
+                # duplicates that slipped through earlier scans are detected across the archive.
+                is_query = is_source_candidate or (rescan_all and a.origin == "collection")
+                if is_source_candidate:
                     incoming_candidate_ids.add(a.id)
 
                 try:
@@ -975,13 +993,16 @@ class SmartCollectionsManager:
                     }
                 )
 
+            should_run_detection = bool(incoming_candidate_ids) or (
+                rescan_all and len(pool_payload) >= 2
+            )
             dup_resp = (
                 detect_duplicates(
                     pool_payload,
                     suppressed_pairs=sorted(suppressed_asset_pairs),
                     verify_ssim_on_disk=True,
                 )
-                if incoming_candidate_ids
+                if should_run_detection
                 else {"groups": [], "duplicate_asset_ids": [], "candidate_pairs_evaluated": 0}
             )
 
@@ -1257,7 +1278,7 @@ class SmartCollectionsManager:
         selected_set = set(selected_ids)
         imported_items: list[SmartCollectionItem] = []
 
-        # Safely replace existing Collection asset if selected replacement drops existing one
+        # Safely replace or remove dropped existing Collection archive items
         existing_members = [m for m in grp.members if m.is_existing_collection]
         existing_items = {
             it.asset_id: it
@@ -1267,36 +1288,91 @@ class SmartCollectionsManager:
             it.collection_relative_path: it for it in existing_items.values()
         }
 
+        dropped_existing = [
+            em for em in existing_members if em.asset_id not in selected_set
+        ]
+        extra_dropped_existing: list[SmartDuplicateMember] = []
+
         if (
             action in ("replace_existing", "keep_selected", "keep_recommended")
-            and existing_members
-            and all(em.asset_id not in selected_set for em in existing_members)
+            and dropped_existing
         ):
-            # Replace first dropped existing collection member safely using first chosen new keeper
-            first_new_id = next(
-                (aid for aid in selected_ids if aid in assets and assets[aid].origin == "source"),
-                None,
-            )
-            if first_new_id:
-                for em in existing_members:
-                    old_item = existing_items.get(em.asset_id) or existing_by_col_rel.get(
-                        em.relative_path
-                    )
-                    if old_item:
-                        new_asset = assets[first_new_id]
-                        fp = fps.get(first_new_id)
-                        replaced = safe_replace_collection_item(
-                            self.repo,
-                            collection_id=collection_id,
-                            old_item=old_item,
-                            replacement_asset=new_asset,
-                            exact_blake3=fp.exact_blake3 if fp else "",
-                            storage_mode=col.storage_mode,
-                            download_dir=self.download_dir,
+            if all(em.asset_id not in selected_set for em in existing_members):
+                # Replace first dropped existing member safely using the first new keeper
+                first_new_id = next(
+                    (
+                        aid
+                        for aid in selected_ids
+                        if aid in assets and assets[aid].origin == "source"
+                    ),
+                    None,
+                )
+                replaced_first = False
+                if first_new_id:
+                    for idx_em, em in enumerate(dropped_existing):
+                        old_item = existing_items.get(em.asset_id) or existing_by_col_rel.get(
+                            em.relative_path
                         )
-                        imported_items.append(replaced)
-                        selected_set.add(first_new_id)
-                        break
+                        if old_item:
+                            new_asset = assets[first_new_id]
+                            fp = fps.get(first_new_id)
+                            replaced = safe_replace_collection_item(
+                                self.repo,
+                                collection_id=collection_id,
+                                old_item=old_item,
+                                replacement_asset=new_asset,
+                                exact_blake3=fp.exact_blake3 if fp else "",
+                                storage_mode=col.storage_mode,
+                                download_dir=self.download_dir,
+                            )
+                            imported_items.append(replaced)
+                            selected_set.add(first_new_id)
+                            extra_dropped_existing = (
+                                dropped_existing[:idx_em] + dropped_existing[idx_em + 1 :]
+                            )
+                            replaced_first = True
+                            break
+                if not replaced_first:
+                    extra_dropped_existing = dropped_existing
+            else:
+                # At least one existing collection version is being kept -> remove every other
+                # dropped duplicate existing collection item cleanly from Collections/<Name>/.
+                extra_dropped_existing = dropped_existing
+
+        removed_existing_source_rels: list[str] = []
+        removed_existing_bytes = 0
+        if extra_dropped_existing:
+            to_remove_items: list[SmartCollectionItem] = []
+            for em in extra_dropped_existing:
+                old_item = existing_items.get(em.asset_id) or existing_by_col_rel.get(
+                    em.relative_path
+                )
+                if old_item is not None:
+                    to_remove_items.append(old_item)
+            if to_remove_items:
+                deleted_existing = self.repo.delete_collection_items_batch(
+                    collection_id,
+                    [it.id for it in to_remove_items],
+                )
+                allowed_prefix = f"Collections/{col.folder_name}/".lower()
+                for it in deleted_existing:
+                    rel_norm = it.collection_relative_path.replace("\\", "/")
+                    if rel_norm.lower().startswith(allowed_prefix):
+                        try:
+                            target = resolve_safe_relative(rel_norm, self.download_dir)
+                            if target.is_file():
+                                target.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    removed_existing_bytes += int(it.file_size or 0)
+                    if it.source_relative_path:
+                        removed_existing_source_rels.append(it.source_relative_path)
+                if deleted_existing:
+                    self._resequence_remaining_items_after_delete(
+                        collection_id=collection_id,
+                        col=col,
+                        affected_types={it.media_type for it in deleted_existing},
+                    )
 
         # Import any newly kept source versions
         already_approved_rels = {
@@ -1323,7 +1399,7 @@ class SmartCollectionsManager:
                 already_approved_rels.add(asset.relative_path)
 
         member_decisions: dict[str, str] = {}
-        excluded_bytes_delta = 0
+        excluded_bytes_delta = removed_existing_bytes
         for m in grp.members:
             if m.asset_id in selected_set:
                 member_decisions[m.asset_id] = "keep"
@@ -1349,9 +1425,12 @@ class SmartCollectionsManager:
         kept_keys = [
             member_by_id[aid].relative_path for aid in selected_ids if aid in member_by_id
         ]
-        excl_keys = [
-            m.relative_path for m in grp.members if m.asset_id not in selected_set
-        ]
+        excl_keys = sorted(
+            {
+                *[m.relative_path for m in grp.members if m.asset_id not in selected_set],
+                *removed_existing_source_rels,
+            }
+        )
         decisions_to_save: list[SmartReviewDecision] = []
         m_list = grp.members
         for i in range(len(m_list)):
