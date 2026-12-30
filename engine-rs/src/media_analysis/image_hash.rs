@@ -3,8 +3,10 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use image::imageops::{crop_imm, resize, rotate180, rotate270, rotate90, FilterType};
-use image::{DynamicImage, GrayImage, ImageReader, Limits};
+use image::imageops::{
+    crop_imm, flip_horizontal, resize, rotate180, rotate270, rotate90, FilterType,
+};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits};
 use rayon::prelude::*;
 
 use super::exact_hash::stream_blake3_file;
@@ -51,10 +53,9 @@ fn median_f32(values: &mut [f32]) -> f32 {
     }
 }
 
-/// 64-bit separable DCT perceptual hash on an arbitrary grayscale image.
-pub fn compute_phash_64(gray: &GrayImage) -> u64 {
+/// 64-bit separable DCT perceptual hash on a pre-resized 32x32 grayscale image.
+pub fn compute_phash_64_from_32(small: &GrayImage) -> u64 {
     let tables = dct_tables();
-    let small = resize(gray, 32, 32, FilterType::Triangle);
     let raw = small.as_raw();
 
     // 1D DCT rows -> 32x8 intermediate
@@ -95,6 +96,12 @@ pub fn compute_phash_64(gray: &GrayImage) -> u64 {
         }
     }
     bits
+}
+
+/// 64-bit separable DCT perceptual hash on an arbitrary grayscale image.
+pub fn compute_phash_64(gray: &GrayImage) -> u64 {
+    let small = resize(gray, 32, 32, FilterType::Triangle);
+    compute_phash_64_from_32(&small)
 }
 
 /// 64-bit horizontal gradient difference hash (9x8).
@@ -241,9 +248,200 @@ pub fn compute_color_histogram(rgb: &image::RgbImage) -> Vec<f32> {
     bins
 }
 
+/// Trim solid letterbox/pillarbox bars or 4-sided smooth-gradient Story frames (including
+/// small `@username` border text) when margins occupy >= 4% and >= 40% content remains.
+pub fn trim_uniform_borders(gray: &GrayImage) -> Option<GrayImage> {
+    let (w, h) = gray.dimensions();
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let raw = gray.as_raw();
+    let max_trim_y = (h as f32 * 0.28) as u32;
+    let max_trim_x = (w as f32 * 0.28) as u32;
+
+    // Pass 1: Strict flat letterbox/pillarbox bars (top+bottom or left+right with similar flat color)
+    let flat_row_avg = |y: u32| -> Option<u8> {
+        let row = &raw[(y * w) as usize..((y + 1) * w) as usize];
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        let mut sum = 0u32;
+        let mut cnt = 0u32;
+        let step = (w as usize / 32).max(1);
+        let mut x = 0usize;
+        while x < w as usize {
+            let v = row[x];
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            if max_v - min_v > 14 {
+                return None;
+            }
+            sum += v as u32;
+            cnt += 1;
+            x += step;
+        }
+        Some((sum / cnt.max(1)) as u8)
+    };
+    let flat_col_avg = |x: u32, y0: u32, y1: u32| -> Option<u8> {
+        let span = y1.saturating_sub(y0);
+        let step = (span as usize / 32).max(1) as u32;
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        let mut sum = 0u32;
+        let mut cnt = 0u32;
+        let mut y = y0;
+        while y < y1 {
+            let v = raw[(y * w + x) as usize];
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            if max_v - min_v > 14 {
+                return None;
+            }
+            sum += v as u32;
+            cnt += 1;
+            y += step;
+        }
+        Some((sum / cnt.max(1)) as u8)
+    };
+
+    let mut top = 0u32;
+    while top < max_trim_y && flat_row_avg(top).is_some() {
+        top += 1;
+    }
+    let mut bottom = h;
+    while bottom > h.saturating_sub(max_trim_y)
+        && bottom > top + 16
+        && flat_row_avg(bottom - 1).is_some()
+    {
+        bottom -= 1;
+    }
+    let tb_pair = if top * 25 >= h && (h - bottom) * 25 >= h {
+        match (flat_row_avg(0), flat_row_avg(h - 1)) {
+            (Some(a), Some(b)) if a.abs_diff(b) <= 24 => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if !tb_pair {
+        top = 0;
+        bottom = h;
+    }
+
+    let mut left = 0u32;
+    while left < max_trim_x && flat_col_avg(left, top, bottom).is_some() {
+        left += 1;
+    }
+    let mut right = w;
+    while right > w.saturating_sub(max_trim_x)
+        && right > left + 16
+        && flat_col_avg(right - 1, top, bottom).is_some()
+    {
+        right -= 1;
+    }
+    let lr_pair = if left * 25 >= w && (w - right) * 25 >= w {
+        match (
+            flat_col_avg(0, top, bottom),
+            flat_col_avg(w - 1, top, bottom),
+        ) {
+            (Some(a), Some(b)) if a.abs_diff(b) <= 24 => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if !lr_pair {
+        left = 0;
+        right = w;
+    }
+
+    if tb_pair || lr_pair {
+        let new_w = right.saturating_sub(left);
+        let new_h = bottom.saturating_sub(top);
+        if new_w * 5 >= w * 2 && new_h * 5 >= h * 2 {
+            return Some(crop_imm(gray, left, top, new_w, new_h).to_image());
+        }
+    }
+
+    // Pass 2: 4-sided smooth-gradient Story frame (requires >= 4% margins on ALL 4 sides)
+    let is_smooth_row = |y: u32| -> bool {
+        let row = &raw[(y * w) as usize..((y + 1) * w) as usize];
+        let step = (w as usize / 64).max(1);
+        let mut total = 0usize;
+        let mut ok = 0usize;
+        let mut x = 0usize;
+        while x + step < w as usize {
+            if row[x].abs_diff(row[x + step]) <= 5 {
+                ok += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        total > 0 && ok * 100 >= total * 88
+    };
+    let is_smooth_col = |x: u32, y0: u32, y1: u32| -> bool {
+        let span = y1.saturating_sub(y0) as usize;
+        if span < 8 {
+            return false;
+        }
+        let step = (span / 64).max(1);
+        let mut total = 0usize;
+        let mut ok = 0usize;
+        let mut y = y0 as usize;
+        while y + step < y1 as usize {
+            let v1 = raw[y * w as usize + x as usize];
+            let v2 = raw[(y + step) * w as usize + x as usize];
+            if v1.abs_diff(v2) <= 5 {
+                ok += 1;
+            }
+            total += 1;
+            y += step;
+        }
+        total > 0 && ok * 100 >= total * 88
+    };
+
+    let mut s_top = 0u32;
+    while s_top < max_trim_y && is_smooth_row(s_top) {
+        s_top += 1;
+    }
+    let mut s_bottom = h;
+    while s_bottom > h.saturating_sub(max_trim_y)
+        && s_bottom > s_top + 16
+        && is_smooth_row(s_bottom - 1)
+    {
+        s_bottom -= 1;
+    }
+    let mut s_left = 0u32;
+    while s_left < max_trim_x && is_smooth_col(s_left, s_top, s_bottom) {
+        s_left += 1;
+    }
+    let mut s_right = w;
+    while s_right > w.saturating_sub(max_trim_x)
+        && s_right > s_left + 16
+        && is_smooth_col(s_right - 1, s_top, s_bottom)
+    {
+        s_right -= 1;
+    }
+
+    let four_sides = s_top * 25 >= h
+        && (h - s_bottom) * 25 >= h
+        && s_left * 25 >= w
+        && (w - s_right) * 25 >= w;
+    if !four_sides {
+        return None;
+    }
+
+    let new_w = s_right.saturating_sub(s_left);
+    let new_h = s_bottom.saturating_sub(s_top);
+    if new_w * 5 < w * 2 || new_h * 5 < h * 2 {
+        return None;
+    }
+
+    Some(crop_imm(gray, s_left, s_top, new_w, new_h).to_image())
+}
+
 fn compute_region_and_rotation_hashes(gray: &GrayImage) -> Vec<String> {
     let (w, h) = gray.dimensions();
-    let mut out = Vec::with_capacity(8);
+    let mut out = Vec::with_capacity(11);
 
     // 1. Center 72% crop (handles borders, captions, TikTok/IG watermarks)
     let cw = ((w as f32 * 0.72) as u32).clamp(16, w);
@@ -253,7 +451,15 @@ fn compute_region_and_rotation_hashes(gray: &GrayImage) -> Vec<String> {
     let center_img = crop_imm(gray, cx, cy, cw, ch).to_image();
     out.push(format!("crop_center:{}", u64_to_hex(compute_phash_64(&center_img))));
 
-    // 2-5. Four overlapping 68% corner crops (handles asymmetrical cropping & banner overlays)
+    // 2. Mild 84% center crop (handles thin frames and 4:5 vs 9:16 slight crops)
+    let mw = ((w as f32 * 0.84) as u32).clamp(16, w);
+    let mh = ((h as f32 * 0.84) as u32).clamp(16, h);
+    let mx = (w - mw) / 2;
+    let my = (h - mh) / 2;
+    let mid_img = crop_imm(gray, mx, my, mw, mh).to_image();
+    out.push(format!("crop_mid:{}", u64_to_hex(compute_phash_64(&mid_img))));
+
+    // 3-6. Four overlapping 68% corner crops (handles asymmetrical cropping & banner overlays)
     let qw = ((w as f32 * 0.68) as u32).clamp(16, w);
     let qh = ((h as f32 * 0.68) as u32).clamp(16, h);
     let tl = crop_imm(gray, 0, 0, qw, qh).to_image();
@@ -265,14 +471,50 @@ fn compute_region_and_rotation_hashes(gray: &GrayImage) -> Vec<String> {
     out.push(format!("crop_bl:{}", u64_to_hex(compute_phash_64(&bl))));
     out.push(format!("crop_br:{}", u64_to_hex(compute_phash_64(&br))));
 
-    // 6-8. Dihedral rotations (90, 180, 270 deg) on small normalized 64x64 luma
-    let base64 = resize(gray, 64, 64, FilterType::Triangle);
-    let r90 = rotate90(&base64);
-    let r180 = rotate180(&base64);
-    let r270 = rotate270(&base64);
-    out.push(format!("rot90:{}", u64_to_hex(compute_phash_64(&r90))));
-    out.push(format!("rot180:{}", u64_to_hex(compute_phash_64(&r180))));
-    out.push(format!("rot270:{}", u64_to_hex(compute_phash_64(&r270))));
+    // 7-10. Dihedral rotations (90, 180, 270 deg) + horizontal flip directly on 32x32 luma
+    // (avoids double-downsampling blur so flip_h(img) matches phash(flip(img)) within ~0-2 bits)
+    let base32 = resize(gray, 32, 32, FilterType::Triangle);
+    let r90 = rotate90(&base32);
+    let r180 = rotate180(&base32);
+    let r270 = rotate270(&base32);
+    let fh = flip_horizontal(&base32);
+    out.push(format!("rot90:{}", u64_to_hex(compute_phash_64_from_32(&r90))));
+    out.push(format!("rot180:{}", u64_to_hex(compute_phash_64_from_32(&r180))));
+    out.push(format!("rot270:{}", u64_to_hex(compute_phash_64_from_32(&r270))));
+    out.push(format!("flip_h:{}", u64_to_hex(compute_phash_64_from_32(&fh))));
+
+    // 11. Aspect-ratio crops (catches 9:16 TikTok/Reels <-> 4:5 or 1:1 IG crops & 16:9 <-> 1:1)
+    let ar = w as f32 / h.max(1) as f32;
+    if ar < 0.72 && h >= 32 {
+        // Tall portrait: full-width 4:5 and 1:1 center crops
+        let h_45 = ((w as f32 * 1.25).round() as u32).clamp(16, h);
+        if h_45 < h {
+            let c45 = crop_imm(gray, 0, (h - h_45) / 2, w, h_45).to_image();
+            out.push(format!("crop_a1:{}", u64_to_hex(compute_phash_64(&c45))));
+        }
+        let h_11 = w.clamp(16, h);
+        if h_11 < h {
+            let c11 = crop_imm(gray, 0, (h - h_11) / 2, w, h_11).to_image();
+            out.push(format!("crop_a2:{}", u64_to_hex(compute_phash_64(&c11))));
+        }
+    } else if ar > 1.38 && w >= 32 {
+        // Wide landscape: full-height 4:3 and 1:1 center crops
+        let w_43 = ((h as f32 * 1.333).round() as u32).clamp(16, w);
+        if w_43 < w {
+            let c43 = crop_imm(gray, (w - w_43) / 2, 0, w_43, h).to_image();
+            out.push(format!("crop_a1:{}", u64_to_hex(compute_phash_64(&c43))));
+        }
+        let w_11 = h.clamp(16, w);
+        if w_11 < w {
+            let c11 = crop_imm(gray, (w - w_11) / 2, 0, w_11, h).to_image();
+            out.push(format!("crop_a2:{}", u64_to_hex(compute_phash_64(&c11))));
+        }
+    }
+
+    // 12. Auto-trimmed border hash when solid letterbox/pillarbox bars are detected
+    if let Some(trimmed) = trim_uniform_borders(gray) {
+        out.push(format!("trim:{}", u64_to_hex(compute_phash_64(&trimmed))));
+    }
 
     out
 }
@@ -288,9 +530,16 @@ pub fn decode_image_safe(path: &Path) -> Result<DynamicImage, String> {
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(256 * 1024 * 1024);
     img_reader.limits(limits);
-    img_reader
-        .decode()
-        .map_err(|e| format!("Image decode failed '{}': {e}", path.display()))
+    let mut decoder = img_reader
+        .into_decoder()
+        .map_err(|e| format!("Image decoder init failed '{}': {e}", path.display()))?;
+    let orientation = decoder.orientation().ok();
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Image decode failed '{}': {e}", path.display()))?;
+    if let Some(ori) = orientation {
+        dyn_img.apply_orientation(ori);
+    }
+    Ok(dyn_img)
 }
 
 pub fn analyze_single_image(asset_id: String, abs_path: String) -> ImageAnalysisOutput {
@@ -441,11 +690,14 @@ pub fn hash_video_frames_raw_bytes(
             .map(|&c| ((c * 255) / px_total).min(255) as u8)
             .collect();
 
+        let flip_gray = flip_horizontal(&gray);
+
         out.push(super::VideoFrameFingerprint {
             t: timestamps[idx],
             phash_64: u64_to_hex(compute_phash_64(&gray)),
             dhash_64: u64_to_hex(compute_dhash_64(&gray)),
             center_phash_64: u64_to_hex(compute_phash_64(&center_gray)),
+            flip_phash_64: u64_to_hex(compute_phash_64(&flip_gray)),
             pdq_256: pdq_to_hex(&compute_pdq_256(&gray)),
             luma_12x12: luma_hex,
             color_16,

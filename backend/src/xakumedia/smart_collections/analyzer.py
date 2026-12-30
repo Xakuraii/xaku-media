@@ -117,12 +117,18 @@ def compute_frame_hashes_python(
         cy = (height - ch) // 2
         center_img = img.crop((cx, cy, cx + cw, cy + ch))
         c32 = list(center_img.resize((32, 32), Image.Resampling.BILINEAR).getdata())
+        f32 = list(
+            img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            .resize((32, 32), Image.Resampling.BILINEAR)
+            .getdata()
+        )
         out.append(
             {
                 "t": timestamps[i],
                 "phash_64": f"{_compute_dct_hash_bits(g32, 32, 32, 8):016x}",
                 "dhash_64": _compute_dhash_64_py(g9x8),
                 "center_phash_64": f"{_compute_dct_hash_bits(c32, 32, 32, 8):016x}",
+                "flip_phash_64": f"{_compute_dct_hash_bits(f32, 32, 32, 8):016x}",
                 "pdq_256": pdq_hex,
                 "luma_12x12": luma_hex,
                 "color_16": color_16,
@@ -347,7 +353,23 @@ def _analyze_image_python(asset_id: str, abs_path: Path) -> dict[str, Any]:
                 .resize((32, 32), Image.Resampling.BILINEAR)
                 .getdata()
             )
-            regions = [f"crop_center:{_compute_dct_hash_bits(c32, 32, 32, 8):016x}"]
+            mw, mh = max(16, int(w * 0.84)), max(16, int(h * 0.84))
+            mx, my = (w - mw) // 2, (h - mh) // 2
+            m32 = list(
+                gray.crop((mx, my, mx + mw, my + mh))
+                .resize((32, 32), Image.Resampling.BILINEAR)
+                .getdata()
+            )
+            fh32 = list(
+                gray.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                .resize((32, 32), Image.Resampling.BILINEAR)
+                .getdata()
+            )
+            regions = [
+                f"crop_center:{_compute_dct_hash_bits(c32, 32, 32, 8):016x}",
+                f"crop_mid:{_compute_dct_hash_bits(m32, 32, 32, 8):016x}",
+                f"flip_h:{_compute_dct_hash_bits(fh32, 32, 32, 8):016x}",
+            ]
 
             # Normalized 256x256 Laplacian sharpness variance
             s_px = list(gray.resize((256, 256), Image.Resampling.BILINEAR).getdata())

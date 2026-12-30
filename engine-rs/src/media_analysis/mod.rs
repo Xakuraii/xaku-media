@@ -12,7 +12,7 @@ pub mod video_match;
 
 use serde::{Deserialize, Serialize};
 
-pub const SC_ALGO_VERSION: u32 = 2;
+pub const SC_ALGO_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDirSpec {
@@ -42,6 +42,8 @@ pub struct VideoFrameFingerprint {
     pub phash_64: String,
     pub dhash_64: String,
     pub center_phash_64: String,
+    #[serde(default)]
+    pub flip_phash_64: String,
     #[serde(default)]
     pub pdq_256: String,
     #[serde(default)]
@@ -217,8 +219,10 @@ pub fn detect_duplicates(req: DuplicateDetectionRequest) -> Result<DuplicateDete
             .collect()
     });
 
-    let candidates = candidate_index::generate_candidate_pairs(&req.assets, &signals, &suppressed);
+    let candidates =
+        candidate_index::generate_candidate_pairs(&req.assets, &signals, &suppressed, &pool);
     let candidate_pairs_evaluated = candidates.len();
+    let thumb_cache = image_match::GrayThumbCache::new();
 
     let edges: Vec<MatchEdge> = pool.install(|| {
         candidates
@@ -237,6 +241,7 @@ pub fn detect_duplicates(req: DuplicateDetectionRequest) -> Result<DuplicateDete
                         sa,
                         sb,
                         req.verify_ssim_on_disk,
+                        &thumb_cache,
                     )
                 } else if a.media_type == "video" && b.media_type == "video" {
                     video_match::verify_video_pair(a_idx, b_idx, a, b, sa, sb)
@@ -249,6 +254,7 @@ pub fn detect_duplicates(req: DuplicateDetectionRequest) -> Result<DuplicateDete
                         sa,
                         sb,
                         req.verify_ssim_on_disk,
+                        &thumb_cache,
                     )
                 }
             })
@@ -450,6 +456,7 @@ mod tests {
                 phash_64: image_hash::u64_to_hex(p_u64),
                 dhash_64: image_hash::u64_to_hex(p_u64 ^ 0x0F0F_0F0F_0F0F_0F0F),
                 center_phash_64: image_hash::u64_to_hex(p_u64),
+                flip_phash_64: String::new(),
                 pdq_256: String::new(),
                 luma_12x12: String::new(),
                 color_16: Vec::new(),

@@ -646,3 +646,197 @@ def test_one_frame_still_video_matches_photo_and_trimmed_cut_video_accuracy(
     )
     assert len(trim_resp["groups"]) == 1
     assert {m["asset_id"] for m in trim_resp["groups"][0]["members"]} == {"v_full", "v_cut"}
+
+
+def test_enhanced_photo_transforms_flip_aspect_crop_border_and_bw_filter(
+    tmp_path: Path,
+) -> None:
+    """Verify mirrored flip, 4:5 vs 9:16 aspect crop, letterbox borders, and B&W/color filters."""
+    base = _base_photo(seed=55, w=360, h=640)  # 9:16 portrait original
+    orig_p = tmp_path / "orig_9_16.png"
+    base.save(orig_p, format="PNG")
+
+    # 1. Horizontally mirrored (front-camera TikTok vs IG selfie)
+    flip_p = tmp_path / "mirrored.jpg"
+    base.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(flip_p, format="JPEG", quality=82)
+
+    # 2. 4:5 Instagram center crop (360x450) of the 9:16 original
+    crop_p = tmp_path / "crop_4_5.jpg"
+    base.crop((0, 95, 360, 545)).save(crop_p, format="JPEG", quality=82)
+
+    # 3. Solid black letterbox bars added (top & bottom 70px bars)
+    bordered = Image.new("RGB", (360, 780), (6, 6, 6))
+    bordered.paste(base, (0, 70))
+    border_p = tmp_path / "letterboxed.jpg"
+    bordered.save(border_p, format="JPEG", quality=82)
+
+    # 4. Black & white + contrast filter repost
+    bw = ImageEnhance.Contrast(base.convert("L").convert("RGB")).enhance(1.30)
+    bw_p = tmp_path / "bw_filter.jpg"
+    bw.save(bw_p, format="JPEG", quality=82)
+
+    # 5. Completely unrelated portrait photo (must NOT match)
+    neg_p = tmp_path / "unrelated_portrait.png"
+    _base_photo(seed=142, w=360, h=640).save(neg_p, format="PNG")
+
+    inputs = [
+        {"asset_id": "orig", "abs_path": str(orig_p)},
+        {"asset_id": "flip", "abs_path": str(flip_p)},
+        {"asset_id": "crop", "abs_path": str(crop_p)},
+        {"asset_id": "border", "abs_path": str(border_p)},
+        {"asset_id": "bw", "abs_path": str(bw_p)},
+        {"asset_id": "neg", "abs_path": str(neg_p)},
+    ]
+    outs = analyze_images_batch(inputs)
+    path_by_id = {x["asset_id"]: x["abs_path"] for x in inputs}
+    pool = [
+        {
+            "asset_id": o["asset_id"],
+            "origin": "source",
+            "platform": "TikTok" if o["asset_id"] != "orig" else "Instagram",
+            "relative_path": f"Test/{o['asset_id']}.jpg",
+            "abs_path": path_by_id[o["asset_id"]],
+            "filename": f"{o['asset_id']}.jpg",
+            "media_type": "image",
+            "extension": "jpg",
+            "file_size": Path(path_by_id[o["asset_id"]]).stat().st_size,
+            "width": o["width"],
+            "height": o["height"],
+            "has_audio": False,
+            "sharpness_score": o["sharpness_score"],
+            "exact_blake3": o["exact_blake3"],
+            "decoded_pixel_blake3": o["decoded_pixel_blake3"],
+            "phash_64": o["phash_64"],
+            "dhash_64": o["dhash_64"],
+            "pdq_256": o["pdq_256"],
+            "region_hashes": o["region_hashes"],
+            "color_hist": o["color_hist"],
+            "video_frames": [],
+            "is_query": True,
+        }
+        for o in outs
+        if o["ok"]
+    ]
+    resp = detect_duplicates(pool, verify_ssim_on_disk=True)
+    grouped = {m["asset_id"] for g in resp["groups"] for m in g["members"]}
+    assert "neg" not in grouped
+    assert {"orig", "flip", "crop", "border", "bw"}.issubset(grouped)
+
+
+def test_same_pic_diff_audio_long_still_video_mirror_and_speed_shift(
+    tmp_path: Path,
+) -> None:
+    """Detect same-picture videos with different audio/length, mirrored video, and 1.25x speed."""
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg, "FFmpeg is expected in test environment"
+
+    # Part A: Same picture rendered as 4s video (440Hz audio) vs 20s video (880Hz audio + fade-in)
+    pic_p = tmp_path / "cover_pic.png"
+    _base_photo(seed=73, w=320, h=420).save(pic_p, format="PNG")
+
+    v_pic_a = tmp_path / "pic_song_a_4s.mp4"
+    v_pic_b = tmp_path / "pic_song_b_20s_fade.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-loop", "1", "-i", str(pic_p),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-t", "4", "-r", "24", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(v_pic_a),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-loop", "1", "-i", str(pic_p),
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=20",
+            "-vf", "fade=t=in:st=0:d=0.6",
+            "-t", "20", "-r", "24", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(v_pic_b),
+        ],
+        check=True,
+    )
+
+    ra = analyze_single_video("pic_vid_a", v_pic_a, "hash_pva")
+    rb = analyze_single_video("pic_vid_b", v_pic_b, "hash_pvb")
+    assert ra["ok"] and rb["ok"]
+
+    def _vid_entry(aid: str, vp: Path, r: dict) -> dict:
+        return {
+            "asset_id": aid,
+            "origin": "source",
+            "platform": "TikTok",
+            "relative_path": f"TikTok/{vp.name}",
+            "abs_path": str(vp),
+            "filename": vp.name,
+            "media_type": "video",
+            "extension": "mp4",
+            "file_size": vp.stat().st_size,
+            "width": r.get("width"),
+            "height": r.get("height"),
+            "duration_seconds": r.get("duration_seconds"),
+            "fps": r.get("fps"),
+            "bitrate_bps": r.get("bitrate_bps"),
+            "has_audio": bool(r.get("has_audio")),
+            "exact_blake3": r["exact_blake3"],
+            "video_frames": r["video_frames"],
+            "is_query": True,
+        }
+
+    pic_vid_resp = detect_duplicates(
+        [_vid_entry("pic_vid_a", v_pic_a, ra), _vid_entry("pic_vid_b", v_pic_b, rb)],
+        verify_ssim_on_disk=False,
+    )
+    assert len(pic_vid_resp["groups"]) == 1
+    assert pic_vid_resp["groups"][0]["match_kind"] == "visual"
+    assert {m["asset_id"] for m in pic_vid_resp["groups"][0]["members"]} == {
+        "pic_vid_a",
+        "pic_vid_b",
+    }
+
+    # Part B: Motion video vs horizontally mirrored copy AND 1.25x sped-up copy
+    v_mot = tmp_path / "motion_orig.mp4"
+    v_flip = tmp_path / "motion_flipped.mp4"
+    v_fast = tmp_path / "motion_1_25x.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+            "-i", "testsrc2=size=320x240:rate=24:duration=12",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", str(v_mot),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-i", str(v_mot),
+            "-vf", "hflip",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", str(v_flip),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-v", "error", "-i", str(v_mot),
+            "-vf", "setpts=0.8*PTS",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", str(v_fast),
+        ],
+        check=True,
+    )
+
+    rm = analyze_single_video("v_mot", v_mot, "hash_vmot")
+    rf = analyze_single_video("v_flip", v_flip, "hash_vflip")
+    rs = analyze_single_video("v_fast", v_fast, "hash_vfast")
+    assert rm["ok"] and rf["ok"] and rs["ok"]
+
+    mot_resp = detect_duplicates(
+        [
+            _vid_entry("v_mot", v_mot, rm),
+            _vid_entry("v_flip", v_flip, rf),
+            _vid_entry("v_fast", v_fast, rs),
+        ],
+        verify_ssim_on_disk=False,
+    )
+    mot_grouped = {m["asset_id"] for g in mot_resp["groups"] for m in g["members"]}
+    assert {"v_mot", "v_flip", "v_fast"}.issubset(mot_grouped)
+
