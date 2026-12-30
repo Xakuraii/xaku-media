@@ -97,8 +97,8 @@ Pre-built 64-bit Windows packages include a standalone **Python 3.12** runtime, 
 
 | Artifact | Format | Verified Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **Setup Installer** | `XakuMedia-Setup-2.5.0.exe` | ~177 MB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
-| **Portable Executable** | `XakuMedia-Portable-2.5.0.exe` | ~156 MB | Single-file zero-install binary |
+| **Setup Installer** | `XakuMedia-Setup-2.5.0.exe` | ~177.3 MiB | NSIS wizard, Start Menu & Desktop shortcuts, uninstaller |
+| **Portable Executable** | `XakuMedia-Portable-2.5.0.exe` | ~156.5 MiB | Single-file zero-install binary |
 
 Download the latest release from **[GitHub Releases](https://github.com/Xakuraii/xaku-media/releases/tag/v2.5.0)** or the **[XakuMedia Landing Page](https://github.com/Xakuraii/xaku-media)**.
 

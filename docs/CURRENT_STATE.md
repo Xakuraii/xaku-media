@@ -397,7 +397,7 @@ The system relies on a secure 3-tier desktop architecture:
   - **Version 2.5.0 Release — Smart Collections v3 Accuracy & Rescan All (`engine-rs/src/media_analysis/`, `smart_collections/`, `frontend/src/components/smart-collections/`):**
     - Upgraded Smart Collections Rust/Python engine to `SC_ALGO_VERSION = 3`: EXIF normalization, single-step `compute_phash_64_from_32`, aspect/crop MIH indexing, 2-pass letterbox & Story frame trimming (`trim_uniform_borders`), horizontal flip & B&W/color matching, `GrayThumbCache`, full-duration medoid still-video detection (`detect_still_video_representative`), harmonic FFmpeg sampling (`video_analyzer.py`), constant-rate speed-shifted video alignment (`longest_rate_consistent_chain`), and `center_intact` / linearity gates preventing burst-photo false positives.
     - Added **Rescan All** (`rescan_all`, `scan_type = "rescan"`) across manager, RPC, and Smart Collections UI to re-check existing archive items against each other and linked folders, deleting resolved dropped archive files from disk and SQLite and resequencing remaining collection filenames.
-    - **Verification & Packaging:** Pending full pre-packaging suite and `dist-package/v2.5.0/` build.
+    - **Verification & Packaging:** `cargo test --manifest-path engine-rs/Cargo.toml --lib media_analysis` (**3 passed**), `ruff check backend/src backend/tests` clean, `pytest backend/tests/test_smart_collections*.py` (**17 passed**, `Precision=1.000`, `Recall=1.000`, `MIH_20k+100=0.453s`, `MIH_100k+100=1.683s`), `pytest backend/tests -k "not test_other_video_provider_falls_back_to_web_on_gallery_page"` (**398 passed, 1 deselected** in `152.76s`), `npm run typecheck` clean, `npm run test:frontend` (**37 passed**), `npm run build` clean, `npm run test:desktop` smoke test passed (`v2.5.0`), and `npm run package:win` built `dist-package/v2.5.0/XakuMedia-Setup-2.5.0.exe` (`185,883,618` bytes), `dist-package/v2.5.0/XakuMedia-Portable-2.5.0.exe` (`164,130,339` bytes), and `dist-package/v2.5.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes) with portable Python verified (`native=True`).
 
 ---
 
@@ -413,7 +413,7 @@ The system relies on a secure 3-tier desktop architecture:
 
 ## 5. Project Completion & Release Sign-Off
 
-**Status:** **v2.5.0 Production Release In Progress**
+**Status:** **v2.5.0 Production Release Ready**
 
 ### Release Verification Summary:
 1. **End-to-End Functionality:** Complete 5-platform & web URL discovery, `yt-dlp`/`gallery-dl` + Rust accelerated transfers, lossless FFmpeg muxing, Universal Scan Cache (`Only New` acceleration), Cross-Device Portable Backup & Restore, and **Smart Collections** local media deduplication & unified archive management.

@@ -29,20 +29,23 @@
 ## 3. Distribution Artifacts (`dist-package/v2.5.0/`)
 
 1. **Windows NSIS Setup Installer:**
-   - File: `dist-package/v2.5.0/XakuMedia-Setup-2.5.0.exe` (pending build)
+   - File: `dist-package/v2.5.0/XakuMedia-Setup-2.5.0.exe` (`185,883,618` bytes / ~177.3 MiB)
    - Features: Standard Windows installation wizard, Start Menu & Desktop shortcuts, uninstaller.
 2. **Windows Portable Executable:**
-   - File: `dist-package/v2.5.0/XakuMedia-Portable-2.5.0.exe` (pending build)
+   - File: `dist-package/v2.5.0/XakuMedia-Portable-2.5.0.exe` (`164,130,339` bytes / ~156.5 MiB)
    - Features: Single-file zero-install executable suitable for portable drives or ad-hoc runs.
 3. **Unpacked Application Bundle:**
-   - Folder: `dist-package/v2.5.0/win-unpacked/XakuMedia.exe` (pending build)
+   - Folder: `dist-package/v2.5.0/win-unpacked/XakuMedia.exe` (`188,875,776` bytes / ~180.1 MiB)
    - Features: Bundled standalone Electron 33 + Python 3.12 + `_xaku_native.pyd` / `xakumedia-worker.exe` + FFmpeg/FFprobe binaries.
 
 ---
 
 ## 4. Verification Summary
 
-- Pending final pre-packaging suite and Windows build.
+- **Rust Native Engine:** `cargo test --manifest-path engine-rs/Cargo.toml --lib media_analysis` (3 passed, 0 failed); `cargo build --release` clean.
+- **Python Backend:** `ruff check backend/src backend/tests` (0 errors); Smart Collections accuracy/perf/functional suite (`17 passed` in `59.88s`, `Precision=1.000`, `Recall=1.000`, `MIH_20k+100=0.453s`, `MIH_100k+100=1.683s`); `pytest backend/tests -k "not test_other_video_provider_falls_back_to_web_on_gallery_page"` (**398 passed, 1 deselected** in `152.76s`).
+- **Frontend & TypeScript:** `npm run typecheck` (0 errors); `npm run test:frontend` (**37 passed**, 0 failed).
+- **Desktop & Packaging:** `npm run build` clean; `npm run test:desktop` passed (`v2.5.0` ping round-trip + SSRF/DB/FFmpeg/IPC smoke checks); `npm run package:win` built `dist-package/v2.5.0/` cleanly with portable Python verified (`native=True`).
 
 ---
 
