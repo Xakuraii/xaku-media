@@ -4,11 +4,11 @@ import { RELEASE_CONFIG } from "./downloadConfig";
 
 export const ReleaseChangelogSection: React.FC = () => {
   const highlights = [
-    "Universal Web Scanning: scan other public video sites, multi-page image galleries, or HTML5/HLS webpages via GenericWebProvider and ~1,750+ dedicated yt-dlp extractors — automatically organized under Others/ while keeping Facebook, Instagram, TikTok, X & YouTube separate",
-    "Direct Progressive MP4 Previews: preserves direct HTTPS MP4 streams when codec metadata is omitted (fixing third-party video previews) with Range streaming through the secure Electron preview proxy",
-    "Album Subfolder Prompt & Persistent Routing: when scanning albums, playlists, carousels, or web galleries across all 5 main platforms and Others, choose Direct vs Album subfolder with its own Images/Videos and xakumedia-library.json — remembered across rescans and portable backups",
-    "Download Library Shift+Click Multi-Select & Live Rescan Sync: Scan-Media-style Shift+Click range selection, batch delete updating xakumedia-library.json by identity and filename, automatic download_tasks + settled cache purging so deleted files immediately return as New, and formatted Markdown release notes in the Update popup",
-    "Built on Smart Collections local Rust + FFmpeg deduplication, NTFS hard links, nested collection folders, Chrome TLS impersonation, and cross-device JSON backup & restore",
+    "Smart Collections v3 Visual & Video Accuracy: catches mirrored flips, portrait/landscape aspect crops, Instagram Story frames, border/caption trims, and color-graded or B&W reposts with EXIF orientation normalization and per-scan GrayThumbCache",
+    "Same-Pic Video & Sequence Matching: detects music-only/still-image videos across durations even with different audio tracks, alongside constant-rate speed-shifted videos, harmonic FFmpeg frame sampling, and mirrored clips",
+    "Zero Burst/Same-Shoot False Positives: interior-block center-intact verification and linear temporal sequence validation keep distinct burst shots and same-room poses separate while grouping genuine multi-transform reposts cleanly",
+    "Rescan All Archive Check & Cleanup: re-scans existing Collection Archive media against itself and linked sources in one unified review flow, permanently deleting resolved dropped items from disk and SQLite",
+    "Universal Web Scanning, Album Subfolders, Download Library Shift+Click Multi-Select, and Cross-Device JSON Backup & Restore built on Hybrid Rust + Python & FFmpeg",
   ];
 
   return (
@@ -17,7 +17,7 @@ export const ReleaseChangelogSection: React.FC = () => {
         <div className="max-w-xl">
           <h2 className="section-title">Release notes</h2>
           <p className="section-lead">
-            Latest v2.4.0 Universal Web Scanning, Album Subfolders, Library Multi-Select &amp; Progressive MP4 Previews release.
+            Latest v2.5.0 Smart Collections v3 Accuracy Engine &amp; Archive Rescan release.
           </p>
         </div>
 
@@ -34,7 +34,7 @@ export const ReleaseChangelogSection: React.FC = () => {
                     XakuMedia {RELEASE_CONFIG.latestTag}
                   </h3>
                   <span className="rounded-full bg-brand-red/10 text-accent px-2.5 py-0.5 font-mono text-[10px] font-medium">
-                    Universal Web &amp; Albums
+                    Smart Collections v3
                   </span>
                 </div>
                 <p className="mt-1 font-mono text-xs text-faint">
